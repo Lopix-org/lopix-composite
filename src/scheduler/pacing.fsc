@@ -3,7 +3,6 @@ import x11.manager
 import scene.stack
 import scene.damage
 import render.xrender
-import std.collections
 import std.io
 
 struct PollFd { fd:i32, events:i16, ready:i16 }
@@ -28,6 +27,7 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
     io_print(" rebuilds=") io_print_i64(rebuilds)
+    io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
     io_println("")
@@ -37,9 +37,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
     var fds:[2]PollFd
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
     fds[1] = PollFd { fd:stop,events:1 }
-    var layers:Vec[Layer]
-    vec_init(&layers,16)
-    defer vec_free(&layers)
+    var layers:Stack
+    let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
     // clients tearing down their own windows during session shutdown.
@@ -75,6 +74,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
             if e.kind==base {
                 damages += 1
                 consume(d,&layers,&e,&dirty)
+            } else if e.kind==28 && e.detail==opacity {
+                structural = true
             } else if e.kind==12 {
                 dirty = target.bounds
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
@@ -91,7 +92,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
             resized = false
         }
         if structural {
-            if !rebuild(d,root,overlay,&layers) { return 1 }
+            if !rebuild(d,root,overlay,&layers,opacity) { return 1 }
             rebuilds += 1
             structural = false
             dirty = target.bounds

@@ -11,12 +11,13 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if strcmp(argv[i],"--stats")==0 { stats = true }
         else if strcmp(argv[i],"--display")==0 && i+1<argc { i += 1 name = argv[i] }
         else if strcmp(argv[i],"--help")==0 {
-            io_println("lopix-composite [--display DISPLAY] [--stats] [--version]")
+            io_println("lopix-composite [-n] [--display DISPLAY] [--stats] [--version]")
+            io_println("  -n  Basic composition without effects (default)")
             return 0
         } else if strcmp(argv[i],"--version")==0 {
             io_println("lopix-composite 0.1.0")
             return 0
-        } else { io_println("Invalid arguments. Try --help.") return 2 }
+        } else if strcmp(argv[i],"-n")!=0 { io_println("Invalid arguments. Try --help.") return 2 }
         i += 1
     }
     let stop = stopDescriptor()
@@ -27,7 +28,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     defer XCloseDisplay(d)
     XSetErrorHandler(recordError)
     var base:i32 = 0
-    if !extensions(d,&base) { io_println("Requires Composite 0.3, DAMAGE, RENDER and XFixes 2") return 1 }
+    if !extensions(d,&base) { io_println("Requires Composite 0.3, DAMAGE, RENDER 0.10 and XFixes 2") return 1 }
     let root = XRootWindow(d,XDefaultScreen(d))
     if !acquire(d,root) { io_println("Cannot acquire compositor selection or manual redirection") return 3 }
     defer XCompositeUnredirectSubwindows(d,root,1)

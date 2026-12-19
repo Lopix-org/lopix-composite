@@ -1,0 +1,58 @@
+import std.os
+import std.io
+
+type Arg = *const u8
+extern "libc.so.6" fn fork() -> i32
+extern "libc.so.6" fn execvp(file:Arg,args:*const Arg) -> i32
+extern "libc.so.6" fn dup2(fd:i32,target:i32) -> i32
+extern "libc.so.6" fn waitpid(pid:i32,status:*i32,options:i32) -> i32
+extern "libc.so.6" fn kill(pid:i32,sig:i32) -> i32
+extern "libc.so.6" fn access(path:Arg,mode:i32) -> i32
+extern "libc.so.6" fn getenv(name:Arg) -> Arg
+
+fn spawn(args:[]const Arg,input:i32,log:Arg) -> i32 {
+    if args.len<2 || args[args.len-1]!=null { return -1 }
+    let pid = fork()
+    if pid!=0 { return pid }
+    if input>=0 && dup2(input,0)<0 { os_exit(126) }
+    if log!=null {
+        let fd = os_open(log,OS_O_WRONLY_CREAT_TRUNC,384)
+        if fd<0 { os_exit(126) }
+        let result = dup2(fd as i32,1)
+        os_close(fd)
+        if result<0 || dup2(1,2)<0 { os_exit(126) }
+    }
+    execvp(args[0],args.ptr)
+    os_exit(127)
+    return -1
+}
+
+fn finish(pid:i32,seconds:i64,want:i32) -> bool {
+    if pid<=0 { return false }
+    let deadline = os_clock_ns()+seconds*1000000000
+    var status:i32
+    loop {
+        let rc = waitpid(pid,&status,1)
+        if rc<0 { return false }
+        if rc==pid {
+            if status==want*256 { return true }
+            if (status & 127)!=0 { io_print("child signal=") io_print_i64((status & 127) as i64) }
+            else { io_print("unexpected exit=") io_print_i64((status>>8) as i64) }
+            io_println("")
+            return false
+        }
+        if os_clock_ns()>=deadline {
+            io_println("child timed out")
+            kill(pid,9)
+            waitpid(pid,&status,0)
+            return false
+        }
+        os_sleep_ms(10)
+    }
+}
+
+fn command(args:[]const Arg,seconds:i64) -> bool {
+    if finish(spawn(args,-1,null),seconds,0) { return true }
+    io_print("failed command ") io_println(args[0])
+    return false
+}

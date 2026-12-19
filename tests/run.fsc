@@ -1,0 +1,69 @@
+import x11.api
+import process
+import std.io
+
+// Every run has a private PID namespace. Even a trapped or wedged session
+// loses its whole process tree and tmpfs when the namespace exits.
+fn isolate(mode:Arg,server:Arg) -> bool {
+    io_print("Testing ") io_println(mode)
+    var cm:Arg = "build/lopix-composite"
+    var observer:Arg = "build/observer"
+    var session:Arg = "build/session"
+    when memory=="strict" {
+        cm = "build/strict/lopix-composite"
+        observer = "build/strict/observer"
+        session = "build/strict/session"
+    }
+    let base = ["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session","--clearenv",
+        "--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin",
+        "--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--dev","/dev","--proc","/proc",
+        "--tmpfs","/tmp","--perms","1777","--dir","/tmp/.X11-unix","--perms","0700","--dir","/tmp/home",
+        "--setenv","PATH","/usr/bin:/bin","--setenv","HOME","/tmp/home","--setenv","LANG","C.UTF-8",
+        "--setenv","LIBGL_ALWAYS_SOFTWARE","1","--tmpfs","/work","--dir","/work/build",
+        "--ro-bind",cm,"/fixtures/xcompmgr","--chdir","/work"]
+    var args:[128]Arg
+    for i,arg in base { args[i] = arg }
+    var n = base[..].len
+    let live = strcmp(mode,"live")==0
+    if live || strcmp(mode,"lopix")==0 {
+        let host = ["--ro-bind",server,"/work/build/lopix-server"]
+        for arg in host { args[n] = arg n += 1 }
+    }
+    if live {
+        let clients = ["--ro-bind","../lopix-server/build/test-compositor_live","/work/build/test-compositor_live",
+            "--ro-bind","../lopix-server/build/test-latency_live","/work/build/test-latency_live",
+            "--","timeout","40","build/test-compositor_live","/fixtures/xcompmgr"]
+        for arg in clients { args[n] = arg n += 1 }
+        if !command(args[..n+1],45) { return false }
+        n -= 3
+        let latency = ["120","build/test-latency_live","--refresh","144","--composited"]
+        for arg in latency { args[n] = arg n += 1 }
+        return command(args[..n+1],125)
+    }
+    let inner = ["--ro-bind",observer,"/work/observer","--ro-bind",session,"/work/session",
+        "--setenv","DISPLAY",":73","--setenv","XAUTHORITY","/tmp/home/auth",
+        "--setenv","XDG_RUNTIME_DIR","/tmp/home","--setenv","KWIN_COMPOSE","N",
+        "--setenv","QT_QPA_PLATFORM","xcb","--","timeout","-k","2","45","./session",mode]
+    for arg in inner { args[n] = arg n += 1 }
+    return command(args[..n+1],50)
+}
+
+fn main(argc:i64,argv:**u8) -> i64 {
+    var server = getenv("LOPIX_SERVER")
+    if server==null { server = "../lopix-server/build/lopix-server" }
+    if argc==2 {
+        if (strcmp(argv[1],"wm")==0 || strcmp(argv[1],"live")==0) && isolate(argv[1],server) { return 0 }
+        return 1
+    }
+    var ran = false
+    if access(server,1)==0 {
+        if !isolate("lopix",server) { return 1 }
+        ran = true
+    } else { io_println("Skipping Lopix (missing executable)") }
+    if access("/usr/bin/Xvfb",1)==0 {
+        if !isolate("xvfb",server) { return 1 }
+        ran = true
+    } else { io_println("Skipping Xvfb (missing executable)") }
+    if !ran { return 1 }
+    return 0
+}

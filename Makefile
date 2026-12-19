@@ -1,5 +1,6 @@
 FICSHC ?= $(if $(wildcard ../../FicshScript/build/ficshc),../../FicshScript/build/ficshc,ficshc)
-FLAGS = -I src --mem-warnings-as-errors -O2
+FLAGS = -I src --mem-warnings-as-errors --mem-strict-static -Wmem-unchecked-alloc -O2
+TESTFLAGS = $(FLAGS) -I tests
 SOURCES = $(wildcard src/*/*.fsc) src/main.fsc
 .PHONY: all check test strict clean compiler
 all: build/lopix-composite
@@ -9,22 +10,30 @@ build:
 	mkdir -p build
 build/lopix-composite: $(SOURCES) Makefile | compiler build
 	$(FICSHC) $(FLAGS) src/main.fsc -o $@
-build/observer: tests/observer.fsc src/x11/api.fsc Makefile | compiler build
-	$(FICSHC) $(FLAGS) $< -o $@
+TESTS = observer session run
+TOOLS = $(addprefix build/,$(TESTS))
+build/%: tests/%.fsc tests/process.fsc src/x11/api.fsc Makefile | compiler build
+	$(FICSHC) $(TESTFLAGS) $< -o $@
 check: compiler
 	$(FICSHC) $(FLAGS) --check src/main.fsc
-	$(FICSHC) $(FLAGS) --check tests/observer.fsc
-test: all build/observer
-	bash tests/run.sh build
+	$(FICSHC) $(TESTFLAGS) --check tests/observer.fsc
+	$(FICSHC) $(TESTFLAGS) --check tests/session.fsc
+	$(FICSHC) $(TESTFLAGS) --check tests/run.fsc
+test: all $(TOOLS)
+	build/run
 strict: check | build
 	mkdir -p build/strict
 	$(FICSHC) $(FLAGS) --memory=strict src/main.fsc -o build/strict/lopix-composite
-	$(FICSHC) $(FLAGS) --memory=strict tests/observer.fsc -o build/strict/observer
-	bash tests/run.sh build/strict
+	$(FICSHC) $(TESTFLAGS) --memory=strict tests/observer.fsc -o build/strict/observer
+	$(FICSHC) $(TESTFLAGS) --memory=strict tests/session.fsc -o build/strict/session
+	$(FICSHC) $(TESTFLAGS) --memory=strict tests/run.fsc -o build/strict/run
+	build/strict/run
 clean:
 	rm -rf build
 
-.PHONY: test-wm test-strict
-test-wm: all build/observer
-	bash tests/run.sh build wm
+.PHONY: test-wm test-strict test-live
+test-wm: all $(TOOLS)
+	build/run wm
+test-live: all build/run
+	build/run live
 test-strict: strict

@@ -57,3 +57,7 @@ extern "libXrender.so.1" fn XRenderFreePicture(d:Display,p:Xid)
 extern "libXrender.so.1" fn XRenderFillRectangle(d:Display,op:i32,p:Xid,c:*Color,x:i32,y:i32,w:u32,h:u32)
 extern "libXrender.so.1" fn XRenderComposite(d:Display,op:i32,src:Xid,mask:Xid,dst:Xid,sx:i32,sy:i32,mx:i32,my:i32,x:i32,y:i32,w:u32,h:u32)
 extern "libc.so.6" fn strcmp(a:*const u8,b:*const u8) -> i32
+extern "libX11.so.6" fn XGetWindowProperty(d:Display,w:Xid,atom:Xid,offset:i64,n:i64,remove:i32,want:Xid,actual:*Xid,format:*i32,count:*u64,left:*u64,data:**u8) -> i32
+extern "libX11.so.6" fn XQueryExtension(d:Display,name:*const u8,opcode:*i32,event:*i32,error:*i32) -> i32
+extern "libX11.so.6" fn XNextRequest(d:Display) -> u64
+extern "libXrender.so.1" fn XRenderCreateSolidFill(d:Display,color:*Color) -> Xid

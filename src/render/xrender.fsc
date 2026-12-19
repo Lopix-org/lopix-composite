@@ -1,7 +1,6 @@
 import x11.api
 import scene.stack
 import scene.damage
-import std.collections
 
 struct Target { front:Xid, back:Xid, buffer:Xid, bounds:Rect }
 fn release(d:Display,t:*Target) {
@@ -24,7 +23,7 @@ fn resize(d:Display,overlay:Xid,t:*Target) -> bool {
     return true
 }
 
-fn paint(d:Display,t:*Target,layers:*Vec[Layer],r:Rect) {
+fn paint(d:Display,t:*Target,layers:*Stack,r:Rect) {
     let w = (r.right-r.x) as u32
     let h = (r.bottom-r.y) as u32
     var black = Color { alpha:65535 }
@@ -34,7 +33,7 @@ fn paint(d:Display,t:*Target,layers:*Vec[Layer],r:Rect) {
         let b = layer.bounds
         let q = clip(b,r)
         if valid(q) {
-            XRenderComposite(d,3,layer.picture,0,t.back,q.x-b.x,q.y-b.y,0,0,
+            XRenderComposite(d,3,layer.picture,layer.mask,t.back,q.x-b.x,q.y-b.y,0,0,
                 q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
         }
     }

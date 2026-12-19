@@ -49,7 +49,7 @@ fn translucent(d:Display,root:Xid,x:i32,y:i32) -> Xid {
 fn stackTest(d:Display,root:Xid,red:Xid) -> i64 {
     let blue = translucent(d,root,30,30)
     if blue==0 { return 5 }
-    XMapWindow(d,blue)
+    if !opacityTest(d,root,red,blue) { return 40 }
     if !expect(d,root,40,40,0x7f0080) { return 6 }
     XRaiseWindow(d,red)
     if !expect(d,root,40,40,0xff0000) { return 7 }
@@ -128,6 +128,23 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if d==null { return 1 }
     defer XCloseDisplay(d)
     let root = XRootWindow(d,XDefaultScreen(d))
+    if strcmp(argv[1],"probe")==0 { return 0 }
+    if strcmp(argv[1],"messages")==0 {
+        for i in 0..300 {
+            let n = countMessages(d,root)
+            if n==12 { return 0 }
+            os_sleep_ms(5)
+        }
+        return 41
+    }
+    if strcmp(argv[1],"survivor")==0 {
+        let w = XCreateSimpleWindow(d,root,20,300,80,80,0,0,0x123456)
+        XMapWindow(d,w)
+        if !expect(d,root,30,310,0x123456) { return 42 }
+        XDestroyWindow(d,w)
+        if !expect(d,root,30,310,0) { return 43 }
+        return 0
+    }
     if strcmp(argv[1],"retained")==0 { return retained(d,root) }
     if strcmp(argv[1],"replace")==0 {
         let atom = XInternAtom(d,"_NET_WM_CM_S1",0)
@@ -167,4 +184,53 @@ fn main(argc:i64,argv:**u8) -> i64 {
     io_print(" p99=") io_print_i64(samples[98]) io_println("")
     if active { return stackTest(d,root,red) }
     return 0
+}
+
+extern "libX11.so.6" fn XChangeProperty(d:Display,w:Xid,atom:Xid,kind:Xid,format:i32,mode:i32,data:*u64,n:i32) -> i32
+extern "libX11.so.6" fn XDeleteProperty(d:Display,w:Xid,atom:Xid) -> i32
+
+fn opacityTest(d:Display,root:Xid,red:Xid,blue:Xid) -> bool {
+    let atom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    var half:u64 = 0x80808080
+    var zero:u64 = 0
+    XChangeProperty(d,red,atom,6,32,0,&half,1)
+    if !expect(d,root,20,20,0x800000) { return false }
+    XChangeProperty(d,red,atom,6,8,0,&zero,1)
+    if !expect(d,root,20,20,0xff0000) { return false }
+    XChangeProperty(d,red,atom,6,32,0,&half,1)
+    if !expect(d,root,20,20,0x800000) { return false }
+    XDeleteProperty(d,red,atom)
+    if !expect(d,root,20,20,0xff0000) { return false }
+    XChangeProperty(d,blue,atom,6,32,0,&half,1)
+    XMapWindow(d,blue)
+    if !expect(d,root,40,40,0xbf0040) { return false }
+    XChangeProperty(d,blue,atom,6,32,0,&zero,1)
+    if !expect(d,root,40,40,0xff0000) { return false }
+    XChangeProperty(d,blue,atom,6,32,0,&half,1)
+    if !expect(d,root,40,40,0xbf0040) { return false }
+    XDeleteProperty(d,blue,atom)
+    return expect(d,root,40,40,0x7f0080)
+}
+
+extern "libX11.so.6" fn XFetchName(d:Display,w:Xid,name:**u8) -> i32
+
+fn countMessages(d:Display,root:Xid) -> i64 {
+    XGrabServer(d)
+    defer { XUngrabServer(d) XSync(d,0) }
+    var parent:Xid
+    var screen:Xid
+    var children:*Xid
+    var count:u32
+    if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return -1 }
+    defer XFree(children as *u8)
+    var found:i64
+    for i in 0..(count as i64) {
+        var a:Attr
+        var name:*u8
+        if XGetWindowAttributes(d,children[i],&a)!=0 && a.mapped==2 && XFetchName(d,children[i],&name)!=0 && name!=null {
+            if strcmp(name,"churn")==0 { found += 1 }
+            XFree(name)
+        }
+    }
+    return found
 }

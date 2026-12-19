@@ -1,0 +1,225 @@
+import x11.api
+import process
+import std.io
+import std.os
+
+extern "libc.so.6" fn pipe2(fds:*i32,flags:i32) -> i32
+extern "libc.so.6" fn getrandom(buf:*u8,len:u64,flags:u32) -> i64
+extern "libc.so.6" fn mkdir(path:Arg,mode:u32) -> i32
+extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
+extern "libc.so.6" fn strtol(s:Arg,end:**u8,base:i32) -> i64
+extern "libc.so.6" fn setenv(name:Arg,value:Arg,overwrite:i32) -> i32
+
+const CM = "/fixtures/xcompmgr"
+const AUTH = "/tmp/home/auth"
+const LOG = "/tmp/cm"
+const CLIENT = "/tmp/client"
+
+fn save(path:Arg,data:[]const u8) -> bool {
+    let fd = os_open(path,OS_O_WRONLY_CREAT_TRUNC,384)
+    if fd<0 { return false }
+    defer os_close(fd)
+    return os_write(fd,data.ptr,data.len)==data.len
+}
+
+fn load(path:Arg,buf:[]u8) -> i64 {
+    let fd = os_open(path,OS_O_RDONLY,0)
+    if fd<0 { return -1 }
+    defer os_close(fd)
+    let n = os_read(fd,buf.ptr,buf.len-1)
+    if n>=0 { buf[n] = 0 }
+    return n
+}
+
+fn dump(path:Arg) {
+    var buf:[8192]u8
+    if load(path,buf[..])>0 { io_print(&buf) }
+}
+
+fn awaitText(path:Arg,part:Arg) -> bool {
+    var buf:[8192]u8
+    for i in 0..300 {
+        if load(path,buf[..])>0 && strstr(&buf,part)!=null { return true }
+        os_sleep_ms(10)
+    }
+    io_print("timeout waiting for ") io_println(part)
+    dump(path)
+    return false
+}
+
+fn cookie() -> bool {
+    var bytes:[16]u8
+    var hex:[33]u8
+    if getrandom(&bytes,16,0)!=16 || !save(AUTH,""[..]) { return false }
+    let digits = "0123456789abcdef"
+    for i,c in bytes {
+        hex[2*i] = digits[c>>4]
+        hex[2*i+1] = digits[c&15]
+    }
+    let add = ["xauth","add",":73",".",&hex as Arg,null as Arg]
+    return command(add[..],3)
+}
+
+fn host(lopix:bool) -> bool {
+    var pid:i32
+    if lopix {
+        let args = ["build/lopix-server",":73","--headless","--software","--no-reset","--width","640","--height","480","--auth-out",AUTH,null as Arg]
+        pid = spawn(args[..],-1,"/tmp/server")
+    } else {
+        if !cookie() { return false }
+        let args = ["Xvfb",":73","-auth",AUTH,"-nolisten","tcp","-noreset","-screen","0","640x480x24","-screen","1","640x480x24",null as Arg]
+        pid = spawn(args[..],-1,"/tmp/server")
+    }
+    if pid<=0 { return false }
+    let probe = ["./observer","probe",null as Arg]
+    for i in 0..150 {
+        os_sleep_ms(20)
+        if access(AUTH,4)==0 && finish(spawn(probe[..],-1,"/tmp/probe"),2,0) { return true }
+    }
+    io_println("private X server did not become ready")
+    dump("/tmp/server")
+    return false
+}
+
+fn windowManager() -> bool {
+    let config = "[Compositing]\nEnabled=false\n"[..]
+    if mkdir("/tmp/home/.config",448)!=0 || !save("/tmp/home/.config/kwinrc",config)
+        || !save("/tmp/home/.config/sonic-winrc",config) { return false }
+    let args = ["dbus-run-session","--","sonic-win",null as Arg]
+    if spawn(args[..],-1,"/tmp/wm")<=0 { return false }
+    let check = ["xprop","-root","_NET_SUPPORTING_WM_CHECK",null as Arg]
+    var buf:[512]u8
+    for i in 0..100 {
+        os_sleep_ms(50)
+        if finish(spawn(check[..],-1,"/tmp/property"),2,0) && load("/tmp/property",buf[..])>0
+            && strstr(&buf,"window id")!=null { return true }
+    }
+    dump("/tmp/wm")
+    return false
+}
+
+fn observe(mode:Arg) -> bool {
+    let args = ["./observer",mode,null as Arg]
+    return command(args[..],8)
+}
+
+fn snapshot(cm:i32,buf:[]u8) -> i64 {
+    let before = load(LOG,buf)
+    if before<0 || kill(cm,10)!=0 { return -1 }
+    for i in 0..200 {
+        os_sleep_ms(10)
+        let n = load(LOG,buf)
+        if n>before && buf[n-1]==10 {
+            let line = buf.ptr+before
+            if strstr(line,"frames=")!=line || strstr(line," errors=0\n")==null { return -1 }
+            return strtol(line+7,null,10)
+        }
+    }
+    return -1
+}
+
+fn counters(cm:i32,control:i32) -> bool {
+    var a:[8192]u8
+    var b:[8192]u8
+    os_sleep_ms(100)
+    let first = snapshot(cm,a[..])
+    os_sleep_ms(300)
+    let second = snapshot(cm,b[..])
+    let left = strstr(&a,"frames=")
+    let right = strstr(&b,"frames=")
+    if first<0 || second!=first || left==null || right==null { return false }
+    let latest = strstr(right+1,"frames=")
+    if latest==null || strcmp(left,latest)!=0 { return false }
+    if os_write(control as i64,"a",1)!=1 || !awaitText(CLIENT,"burst") { return false }
+    os_sleep_ms(100)
+    let delta = snapshot(cm,b[..])-second
+    io_print("idle stable, 256 clears, frames=") io_print_i64(delta) io_println("")
+    return delta>=1 && delta<=3
+}
+
+fn secondScreen() -> bool {
+    let args = [CM,"--display",":73.1",null as Arg]
+    let pid = spawn(args[..],-1,"/tmp/other")
+    if pid<=0 || !awaitText("/tmp/other","ready") || setenv("DISPLAY",":73.1",1)!=0 { return false }
+    defer setenv("DISPLAY",":73",1)
+    return observe("replace") && finish(pid,3,0)
+}
+
+fn messages(pids:*i32) -> bool {
+    let args = ["xmessage","-title","churn","-geometry","100x60+20+300","batch",null as Arg]
+    for i in 0..12 {
+        pids[i] = spawn(args[..],-1,"/dev/null")
+        if pids[i]<=0 { return false }
+    }
+    let check = ["./observer","messages",null as Arg]
+    let pid = spawn(check[..],-1,null)
+    var status:i32
+    return pid>0 && waitpid(pid,&status,0)==pid && status==0
+}
+
+fn dismiss(pids:*i32) -> bool {
+    for i in 0..12 { if kill(pids[i],9)!=0 { return false } }
+    for i in 0..12 {
+        var status:i32
+        if waitpid(pids[i],&status,0)!=pids[i] || status!=9 { return false }
+    }
+    return true
+}
+
+fn main(argc:i64,argv:**u8) -> i64 {
+    if argc!=2 || access(CM,1)!=0 || access("/work/session",1)!=0 { return 1 }
+    let wm = strcmp(argv[1],"wm")==0
+    let xvfb = strcmp(argv[1],"xvfb")==0
+    if !host(strcmp(argv[1],"lopix")==0) { return 2 }
+    var client:i32
+    var pipe:[2]i32
+    var pids:[12]i32
+    if wm {
+        if !windowManager() { return 3 }
+    } else {
+        if pipe2(&pipe,524288)!=0 { return 4 }
+        let retained = ["./observer","retained",null as Arg]
+        client = spawn(retained[..],pipe[0],CLIENT)
+        if client<=0 || !awaitText(CLIENT,"mapped") || !observe("baseline") { return 5 }
+        if xvfb && !messages(&pids) { return 6 }
+    }
+    var monitor:Display
+    var selection:Xid
+    if xvfb {
+        monitor = XOpenDisplay(":73")
+        if monitor==null { return 7 }
+        selection = XInternAtom(monitor,"_NET_WM_CM_S0",0)
+    }
+    let args = [CM,"--display",":73","--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    defer dump(LOG)
+    if cm<=0 { return 7 }
+    if xvfb {
+        let start = os_clock_ns()
+        while XGetSelectionOwner(monitor,selection)==0 {
+            if os_clock_ns()-start>3000000000 { return 7 }
+        }
+        if !dismiss(&pids) { return 7 }
+        XCloseDisplay(monitor)
+    }
+    if !awaitText(LOG,"ready") { return 7 }
+    let rival = [CM,"-n",null as Arg]
+    if !finish(spawn(rival[..],-1,null),3,3) { return 8 }
+    if wm {
+        if !observe("managed") { return 9 }
+    } else {
+        if !observe("composite") || !counters(cm,pipe[1]) { return 10 }
+        if xvfb {
+            if !secondScreen() { return 11 }
+            for i in 0..6 {
+                if !messages(&pids) || !dismiss(&pids) || !observe("survivor") { return 12 }
+            }
+            io_println("startup and six 12-client churn batches passed")
+        }
+    }
+    if kill(cm,15)!=0 || !finish(cm,3,0) || !observe("released") { return 13 }
+    if !wm && (os_write(pipe[1] as i64,"b",1)!=1 || !finish(client,3,0)) { return 14 }
+    var buf:[8192]u8
+    if load(LOG,buf[..])<=0 || strstr(&buf,"X error=")!=null || strstr(&buf," errors=0\n")==null { return 15 }
+    return 0
+}

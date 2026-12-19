@@ -1,23 +1,30 @@
 import x11.api
-import std.fmt
 import std.io
 
 var errors:i64 = 0
 var staleDamage:i64 = 0
 var damageError:i32 = -1
 fn recordError(d:Display,e:*Error) -> i32 {
-    // Another client can destroy a drawable between our last event and
-    // DamageDestroy or DamageSubtract. Its Damage resource is already gone.
-    if e.code as i32==damageError && (e.minor==2 || e.minor==3) {
-        staleDamage += 1
-        return 0
+    if importing!=0 && e.resource==importing && e.serial>=firstRequest {
+        // Only requests against this root child during its synchronous import.
+        let core = e.request==2 || e.request==3 || e.request==20
+        let name = e.request as i32==compositeOpcode && e.minor==6
+        if (e.code==3 && (core || name)) || (e.code==9 && e.request==14) {
+            if name { nameFailed = true }
+            vanished = true
+            staleWindows += 1
+            return 0
+        }
     }
+    if e.code as i32==damageError && e.request as i32==damageOpcode { staleDamage += 1 }
     errors += 1
     io_print("X error=")
     io_print_i64(e.code as i64)
     io_print(" request=")
     io_print_i64(e.request as i64)
     io_print(" minor=") io_print_i64(e.minor as i64)
+    io_print(" resource=") io_print_i64(e.resource as i64)
+    io_print(" serial=") io_print_i64(e.serial as i64)
     io_println("")
     return 0
 }
@@ -25,19 +32,28 @@ fn recordError(d:Display,e:*Error) -> i32 {
 fn extensions(d:Display,base:*i32) -> bool {
     var major:i32 = 0
     var minor:i32 = 0
+    if XQueryExtension(d,"Composite",&compositeOpcode,base,&damageError)==0 { return false }
+    if XQueryExtension(d,"DAMAGE",&damageOpcode,base,&damageError)==0 { return false }
     return XCompositeQueryVersion(d,&major,&minor)!=0 && (major>0 || minor>=3)
         && XDamageQueryExtension(d,base,&damageError)!=0 && XDamageQueryVersion(d,&major,&minor)!=0
-        && XRenderQueryVersion(d,&major,&minor)!=0
+        && XRenderQueryVersion(d,&major,&minor)!=0 && (major>0 || minor>=10)
         && XFixesQueryVersion(d,&major,&minor)!=0 && major>=2
 }
 
 fn selection(d:Display) -> Xid {
-    var name:StrBuf
-    strbuf_init(&name,32)
-    defer strbuf_free(&name)
-    strbuf_push_cstr(&name,"_NET_WM_CM_S")
-    strbuf_push_i64(&name,XDefaultScreen(d) as i64)
-    return XInternAtom(d,strbuf_cstr(&name),0)
+    var name:[32]u8
+    let prefix = "_NET_WM_CM_S"[..]
+    for i,c in prefix { name[i] = c }
+    var screen = XDefaultScreen(d)
+    var end = prefix.len+1
+    var tmp = screen
+    while tmp>=10 { end += 1 tmp /= 10 }
+    for i in prefix.len..end rev {
+        name[i] = 48 + (screen%10) as u8
+        screen /= 10
+    }
+    name[end] = 0
+    return XInternAtom(d,&name,0)
 }
 
 extern "libX11.so.6" fn XStoreName(d:Display,w:Xid,name:*const u8) -> i32
@@ -82,3 +98,19 @@ fn openOverlay(d:Display,root:Xid) -> Xid {
     XSync(d,0)
     return win
 }
+
+var compositeOpcode:i32 = -1
+var staleWindows:i64 = 0
+var importing:Xid = 0
+var firstRequest:u64 = 0
+var vanished:bool = false
+var nameFailed:bool = false
+var damageOpcode:i32 = -1
+
+fn beginImport(d:Display,w:Xid) {
+    importing = w
+    firstRequest = XNextRequest(d)
+    vanished = false
+    nameFailed = false
+}
+fn endImport() { importing = 0 }

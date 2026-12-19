@@ -1,6 +1,5 @@
 import x11.api
 import scene.stack
-import std.collections
 
 fn smaller(a:i32,b:i32) -> i32 { if a<b { return a } return b }
 fn larger(a:i32,b:i32) -> i32 { if a>b { return a } return b }
@@ -11,10 +10,10 @@ fn clip(a:Rect,b:Rect) -> Rect {
 
 // NonEmpty reports a transition, not the union of all subsequent writes.
 // Repair the entire affected layer, coalescing into one rectangle per batch.
-fn consume(d:Display,layers:*Vec[Layer],e:*Event,dirty:*Rect) {
+fn consume(d:Display,layers:*Stack,e:*Event,dirty:*Rect) {
     for i in 0..layers.len {
         let layer = layers.data[i]
-        if layer.damage!=e.detail || layer.window!=e.window { continue }
+        if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
         XDamageSubtract(d,layer.damage,0,0)
         let b = layer.bounds
         if !valid(*dirty) { *dirty = b }

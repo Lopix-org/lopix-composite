@@ -9,9 +9,13 @@ tool = "GNU Make"
 
 [runtime]
 libraries = ["libc.so.6", "libX11.so.6", "libXrender.so.1", "libXdamage.so.1", "libXcomposite.so.1", "libXfixes.so.3"]
-extensions = ["Composite >= 0.3", "DAMAGE", "RENDER", "XFIXES >= 2"]
+extensions = ["Composite >= 0.3", "DAMAGE", "RENDER >= 0.10", "XFIXES >= 2"]
 
 [test]
-tools = ["bash", "coreutils", "grep", "xdpyinfo"]
-servers = ["lopix-server (existing executable)", "Xvfb (xauth and mcookie)"]
+runner = "tests/run.fsc"
+session = "tests/session.fsc"
+observer = "tests/observer.fsc"
+tools = ["bubblewrap", "coreutils (timeout)"]
+servers = ["lopix-server (existing executable)", "Xvfb (xauth and xmessage)"]
 optional_wm = ["sonic-win", "dbus-run-session", "xprop", "Xvfb"]
+optional_live = ["lopix-server", "test-compositor_live", "test-latency_live"]
