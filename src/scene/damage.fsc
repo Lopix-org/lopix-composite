@@ -1,0 +1,29 @@
+import x11.api
+import scene.stack
+import std.collections
+
+fn smaller(a:i32,b:i32) -> i32 { if a<b { return a } return b }
+fn larger(a:i32,b:i32) -> i32 { if a>b { return a } return b }
+fn valid(r:Rect) -> bool { return r.x<r.right && r.y<r.bottom }
+fn clip(a:Rect,b:Rect) -> Rect {
+    return Rect { x:larger(a.x,b.x),y:larger(a.y,b.y),right:smaller(a.right,b.right),bottom:smaller(a.bottom,b.bottom) }
+}
+
+// NonEmpty reports a transition, not the union of all subsequent writes.
+// Repair the entire affected layer, coalescing into one rectangle per batch.
+fn consume(d:Display,layers:*Vec[Layer],e:*Event,dirty:*Rect) {
+    for i in 0..layers.len {
+        let layer = layers.data[i]
+        if layer.damage!=e.detail || layer.window!=e.window { continue }
+        XDamageSubtract(d,layer.damage,0,0)
+        let b = layer.bounds
+        if !valid(*dirty) { *dirty = b }
+        else {
+            dirty.x = smaller(dirty.x,b.x)
+            dirty.y = smaller(dirty.y,b.y)
+            dirty.right = larger(dirty.right,b.right)
+            dirty.bottom = larger(dirty.bottom,b.bottom)
+        }
+        return
+    }
+}

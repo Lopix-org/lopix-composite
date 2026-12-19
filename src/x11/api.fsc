@@ -1,0 +1,59 @@
+// Xlib LP64 ABI. Keep XIDs and longs at native width.
+type Display = *u8
+type Xid = u64
+struct Attr {
+    x:i32, y:i32, w:i32, h:i32, border:i32, depth:i32, visual:*u8,
+    root:Xid, kind:i32, bitGravity:i32, gravity:i32, backing:i32,
+    planes:u64, pixel:u64, save:i32, colormap:Xid, installed:i32,
+    mapped:i32, masks:[3]i64, overrideRedirect:i32, screen:*u8,
+}
+struct Event {
+    kind:i32, serial:u64, synthetic:i32, display:Display, window:Xid,
+    detail:Xid, tail:[18]u64,
+}
+struct Error { kind:i32, display:Display, resource:Xid, serial:u64, code:u8, request:u8, minor:u8 }
+struct Color { red:u16, green:u16, blue:u16, alpha:u16 }
+extern "libX11.so.6" fn XOpenDisplay(name:*const u8) -> Display
+extern "libX11.so.6" fn XCloseDisplay(d:Display) -> i32
+extern "libX11.so.6" fn XDefaultScreen(d:Display) -> i32
+extern "libX11.so.6" fn XRootWindow(d:Display,s:i32) -> Xid
+extern "libX11.so.6" fn XConnectionNumber(d:Display) -> i32
+extern "libX11.so.6" fn XSetErrorHandler(cb:fn(Display,*Error)->i32) -> *u8
+extern "libX11.so.6" fn XCreateSimpleWindow(d:Display,p:Xid,x:i32,y:i32,w:u32,h:u32,b:u32,edge:u64,bg:u64) -> Xid
+extern "libX11.so.6" fn XInternAtom(d:Display,name:*const u8,only:i32) -> Xid
+extern "libX11.so.6" fn XGetSelectionOwner(d:Display,a:Xid) -> Xid
+extern "libX11.so.6" fn XSetSelectionOwner(d:Display,a:Xid,w:Xid,t:u64) -> i32
+extern "libX11.so.6" fn XSendEvent(d:Display,w:Xid,prop:i32,mask:i64,e:*Event) -> i32
+extern "libX11.so.6" fn XGrabServer(d:Display) -> i32
+extern "libX11.so.6" fn XUngrabServer(d:Display) -> i32
+extern "libX11.so.6" fn XSync(d:Display,discard:i32) -> i32
+extern "libX11.so.6" fn XSelectInput(d:Display,w:Xid,mask:i64) -> i32
+extern "libX11.so.6" fn XPending(d:Display) -> i32
+extern "libX11.so.6" fn XNextEvent(d:Display,e:*Event) -> i32
+extern "libX11.so.6" fn XGetWindowAttributes(d:Display,w:Xid,a:*Attr) -> i32
+extern "libX11.so.6" fn XQueryTree(d:Display,w:Xid,root:*Xid,parent:*Xid,children:**Xid,n:*u32) -> i32
+extern "libX11.so.6" fn XFree(p:*u8) -> i32
+extern "libX11.so.6" fn XCreatePixmap(d:Display,w:Xid,width:u32,height:u32,depth:u32) -> Xid
+extern "libX11.so.6" fn XFreePixmap(d:Display,p:Xid) -> i32
+extern "libXcomposite.so.1" fn XCompositeQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+extern "libXcomposite.so.1" fn XCompositeRedirectSubwindows(d:Display,w:Xid,mode:i32)
+extern "libXcomposite.so.1" fn XCompositeUnredirectSubwindows(d:Display,w:Xid,mode:i32)
+extern "libXcomposite.so.1" fn XCompositeNameWindowPixmap(d:Display,w:Xid) -> Xid
+extern "libXcomposite.so.1" fn XCompositeGetOverlayWindow(d:Display,w:Xid) -> Xid
+extern "libXcomposite.so.1" fn XCompositeReleaseOverlayWindow(d:Display,w:Xid)
+extern "libXfixes.so.3" fn XFixesQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+extern "libXfixes.so.3" fn XFixesCreateRegion(d:Display,rects:*u8,n:i32) -> Xid
+extern "libXfixes.so.3" fn XFixesDestroyRegion(d:Display,r:Xid)
+extern "libXfixes.so.3" fn XFixesSetWindowShapeRegion(d:Display,w:Xid,kind:i32,x:i32,y:i32,r:Xid)
+extern "libXdamage.so.1" fn XDamageQueryExtension(d:Display,event:*i32,error:*i32) -> i32
+extern "libXdamage.so.1" fn XDamageQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+extern "libXdamage.so.1" fn XDamageCreate(d:Display,w:Xid,level:i32) -> Xid
+extern "libXdamage.so.1" fn XDamageDestroy(d:Display,id:Xid)
+extern "libXdamage.so.1" fn XDamageSubtract(d:Display,id:Xid,repair:Xid,parts:Xid)
+extern "libXrender.so.1" fn XRenderQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+extern "libXrender.so.1" fn XRenderFindVisualFormat(d:Display,v:*u8) -> *u8
+extern "libXrender.so.1" fn XRenderCreatePicture(d:Display,p:Xid,fmt:*u8,mask:u64,a:*u8) -> Xid
+extern "libXrender.so.1" fn XRenderFreePicture(d:Display,p:Xid)
+extern "libXrender.so.1" fn XRenderFillRectangle(d:Display,op:i32,p:Xid,c:*Color,x:i32,y:i32,w:u32,h:u32)
+extern "libXrender.so.1" fn XRenderComposite(d:Display,op:i32,src:Xid,mask:Xid,dst:Xid,sx:i32,sy:i32,mx:i32,my:i32,x:i32,y:i32,w:u32,h:u32)
+extern "libc.so.6" fn strcmp(a:*const u8,b:*const u8) -> i32

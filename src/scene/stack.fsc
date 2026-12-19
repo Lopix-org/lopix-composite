@@ -1,0 +1,74 @@
+import x11.api
+import std.collections
+
+struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
+struct Layer { window:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect }
+
+fn clear(d:Display,layers:*Vec[Layer]) {
+    while layers.len>0 {
+        let layer = vec_pop(layers)
+        if layer.damage!=0 { XDamageDestroy(d,layer.damage) }
+        if layer.picture==0 { continue }
+        XRenderFreePicture(d,layer.picture)
+        XFreePixmap(d,layer.pixmap)
+    }
+}
+
+// An unmap/remap or resize round trip may end at the original geometry
+// with different backing storage. Never reuse a name across that boundary.
+fn invalidate(layers:*Vec[Layer],e:*Event) {
+    for i in 0..layers.len {
+        if layers.data[i].window==e.detail {
+            layers.data[i].stale = true
+        }
+        if e.kind==17 && layers.data[i].window==e.detail {
+            // The server destroys a drawable's Damage object along with it.
+            layers.data[i].damage = 0
+        }
+    }
+}
+
+// Structural notifications invalidate both stacking and named pixmap lifetimes.
+// QueryTree returns siblings bottom first. Never subscribe to the output.
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Vec[Layer]) -> bool {
+    var parent:Xid = 0
+    var screen:Xid = 0
+    var children:*Xid = null
+    var count:u32 = 0
+    if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return false }
+    defer XFree(children as *u8)
+    var prior:MapI64[i64]
+    map_init(&prior,32)
+    defer map_free(&prior)
+    var next:Vec[Layer]
+    vec_init(&next,16)
+    for i in 0..layers.len {
+        if !layers.data[i].stale { map_put(&prior,layers.data[i].window as i64,i) }
+    }
+    for i in 0..(count as i64) {
+        let w = children[i]
+        var a:Attr
+        if w==overlay || XGetWindowAttributes(d,w,&a)==0 || a.mapped!=2 || a.kind!=1 { continue }
+        let r = Rect { x:a.x,y:a.y,right:a.x+a.w+2*a.border,bottom:a.y+a.h+2*a.border }
+        var index:i64 = 0
+        if map_get(&prior,w as i64,&index) {
+            var old = layers.data[index]
+            if old.bounds.right-old.bounds.x==r.right-r.x && old.bounds.bottom-old.bounds.y==r.bottom-r.y {
+                old.bounds = r
+                vec_push(&next,old)
+                layers.data[index] = Layer {}
+                continue
+            }
+        }
+        let fmt = XRenderFindVisualFormat(d,a.visual)
+        if fmt==null { continue }
+        let id = XDamageCreate(d,w,3)
+        let p = XCompositeNameWindowPixmap(d,w)
+        let image = XRenderCreatePicture(d,p,fmt,0,null)
+        vec_push(&next,Layer { window:w,pixmap:p,picture:image,damage:id,bounds:r })
+    }
+    clear(d,layers)
+    vec_free(layers)
+    *layers = next
+    return true
+}

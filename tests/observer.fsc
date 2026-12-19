@@ -1,0 +1,170 @@
+import x11.api
+import std.io
+import std.os
+extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XUnmapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XResizeWindow(d:Display,w:Xid,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XRaiseWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XSetWindowBackground(d:Display,w:Xid,pixel:u64) -> i32
+extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XGetImage(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,planes:u64,fmt:i32) -> *u8
+extern "libX11.so.6" fn XGetPixel(image:*u8,x:i32,y:i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image:*u8) -> i32
+
+fn expect(d:Display,root:Xid,x:i32,y:i32,color:u64) -> bool {
+    let start = os_clock_ns()
+    var pixel:u64 = 0
+    loop {
+        let image = XGetImage(d,root,x,y,1,1,4294967295,2)
+        if image==null { return false }
+        pixel = XGetPixel(image,0,0) & 16777215
+        XDestroyImage(image)
+        if pixel==color { return true }
+        if os_clock_ns()-start>1000000000 { break }
+    }
+    io_print("expected=") io_print_i64(color as i64)
+    io_print(" got=") io_print_i64(pixel as i64) io_println("")
+    return false
+}
+struct VisualInfo { visual:*u8, id:Xid, screen:i32, depth:i32, kind:i32, masks:[3]u64, size:i32, bits:i32 }
+struct Settings {
+    bgPixmap:Xid, background:u64, edgePixmap:Xid, edge:u64,
+    gravity:i32, winGravity:i32, backing:i32, planes:u64, pixel:u64,
+    save:i32, events:i64, propagate:i64, bypass:i32, colormap:Xid, cursor:Xid,
+}
+extern "libX11.so.6" fn XMatchVisualInfo(d:Display,s:i32,depth:i32,kind:i32,v:*VisualInfo) -> i32
+extern "libX11.so.6" fn XCreateColormap(d:Display,w:Xid,v:*u8,alloc:i32) -> Xid
+extern "libX11.so.6" fn XCreateWindow(d:Display,p:Xid,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,kind:u32,v:*u8,mask:u64,a:*Settings) -> Xid
+
+fn translucent(d:Display,root:Xid,x:i32,y:i32) -> Xid {
+    var v:VisualInfo
+    if XMatchVisualInfo(d,0,32,4,&v)==0 { return 0 }
+    var a = Settings { bypass:1,background:0x80000080,colormap:XCreateColormap(d,root,v.visual,0) }
+    // CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWColormap
+    return XCreateWindow(d,root,x,y,100,100,0,32,1,v.visual,8714,&a)
+}
+
+fn stackTest(d:Display,root:Xid,red:Xid) -> i64 {
+    let blue = translucent(d,root,30,30)
+    if blue==0 { return 5 }
+    XMapWindow(d,blue)
+    if !expect(d,root,40,40,0x7f0080) { return 6 }
+    XRaiseWindow(d,red)
+    if !expect(d,root,40,40,0xff0000) { return 7 }
+    XRaiseWindow(d,blue)
+    if !expect(d,root,40,40,0x7f0080) { return 8 }
+    XMoveWindow(d,blue,80,30)
+    if !expect(d,root,40,40,0xff0000) || !expect(d,root,160,40,0x7f0080) { return 9 }
+    XResizeWindow(d,blue,40,40)
+    if !expect(d,root,160,40,0xff0000) || !expect(d,root,90,40,0x7f0080) { return 10 }
+    XUnmapWindow(d,blue)
+    if !expect(d,root,90,40,0xff0000) { return 11 }
+    XMapWindow(d,blue)
+    if !expect(d,root,90,40,0x7f0080) { return 12 }
+    XDestroyWindow(d,blue)
+    if !expect(d,root,90,40,0xff0000) { return 13 }
+    XDestroyWindow(d,red)
+    if !expect(d,root,20,20,0) { return 14 }
+    return 0
+}
+
+extern "libX11.so.6" fn XTranslateCoordinates(d:Display,src:Xid,dst:Xid,x:i32,y:i32,rx:*i32,ry:*i32,child:*Xid) -> i32
+
+fn managed(d:Display,root:Xid,w:Xid) -> i64 {
+    var child:Xid = 0
+    var x:i32 = 0
+    var y:i32 = 0
+    for i in 0..100 {
+        os_sleep_ms(20)
+        if XTranslateCoordinates(d,w,root,20,20,&x,&y,&child)!=0 && child!=0 && child!=w {
+            if !expect(d,root,x,y,0xff0000) { return 21 }
+            XSetWindowBackground(d,w,0x00ff00)
+            XClearWindow(d,w)
+            if !expect(d,root,x,y,0x00ff00) { return 22 }
+            let popup = translucent(d,root,x,y)
+            if popup==0 { return 23 }
+            XMapWindow(d,popup)
+            if !expect(d,root,x+60,y+10,0x007f80) { return 24 }
+            XResizeWindow(d,popup,30,30)
+            if !expect(d,root,x+60,y+10,0x00ff00) || !expect(d,root,x+10,y+10,0x007f80) { return 25 }
+            XDestroyWindow(d,popup)
+            if !expect(d,root,x+10,y+10,0x00ff00) { return 26 }
+            io_println("managed client repaint and translucent popup resize passed")
+            return 0
+        }
+    }
+    return 20
+}
+
+extern "libc.so.6" fn read(fd:i32,buf:*u8,n:u64) -> i64
+
+// Keep one client alive across compositor startup and shutdown.
+fn retained(d:Display,root:Xid) -> i64 {
+    let win = XCreateSimpleWindow(d,root,310,30,90,80,0,0,0x224466)
+    XMapWindow(d,win)
+    if !expect(d,root,320,40,0x224466) { return 30 }
+    io_println("mapped")
+    var cmd:u8 = 0
+    if read(0,&cmd,1)!=1 { return 31 }
+    if !expect(d,root,320,40,0x224466) { return 32 }
+    XGrabServer(d)
+    XSetWindowBackground(d,win,0x664422)
+    for i in 0..256 { XClearWindow(d,win) }
+    XUngrabServer(d)
+    if !expect(d,root,320,40,0x664422) { return 33 }
+    io_println("burst")
+    if read(0,&cmd,1)!=1 { return 34 }
+    XSetWindowBackground(d,win,0x442266)
+    XClearWindow(d,win)
+    if !expect(d,root,320,40,0x442266) { return 35 }
+    return 0
+}
+
+fn main(argc:i64,argv:**u8) -> i64 {
+    if argc!=2 { return 1 }
+    let d = XOpenDisplay(null)
+    if d==null { return 1 }
+    defer XCloseDisplay(d)
+    let root = XRootWindow(d,XDefaultScreen(d))
+    if strcmp(argv[1],"retained")==0 { return retained(d,root) }
+    if strcmp(argv[1],"replace")==0 {
+        let atom = XInternAtom(d,"_NET_WM_CM_S1",0)
+        if XGetSelectionOwner(d,atom)==0 { return 15 }
+        let w = XCreateSimpleWindow(d,root,0,0,1,1,0,0,0)
+        XSetSelectionOwner(d,atom,w,0)
+        if XGetSelectionOwner(d,atom)!=w { return 16 }
+        return 0
+    }
+    let owner = XGetSelectionOwner(d,XInternAtom(d,"_NET_WM_CM_S0",0))
+    let wm = strcmp(argv[1],"managed")==0
+    let active = wm || strcmp(argv[1],"composite")==0
+    if active!=(owner!=0) { return 2 }
+    if strcmp(argv[1],"released")==0 { return 0 }
+    let red = XCreateSimpleWindow(d,root,10,10,240,200,0,0,0xff0000)
+    XMapWindow(d,red)
+    if wm { return managed(d,root,red) }
+    if !expect(d,root,20,20,0xff0000) { return 3 }
+    var samples:[100]i64
+    for i in 0..100 {
+        var color:u64 = 0xff0000
+        if i%2==0 { color = 0x00ff00 }
+        let start = os_clock_ns()
+        XSetWindowBackground(d,red,color)
+        XClearWindow(d,red)
+        if !expect(d,root,20,20,color) { return 4 }
+        let elapsed = (os_clock_ns()-start)/1000
+        var j = i
+        while j>0 && samples[j-1]>elapsed {
+            samples[j] = samples[j-1]
+            j -= 1
+        }
+        samples[j] = elapsed
+    }
+    io_print(argv[1]) io_print(" n=100 us median=") io_print_i64(samples[49])
+    io_print(" p95=") io_print_i64(samples[94])
+    io_print(" p99=") io_print_i64(samples[98]) io_println("")
+    if active { return stackTest(d,root,red) }
+    return 0
+}

@@ -1,0 +1,84 @@
+import x11.api
+import std.fmt
+import std.io
+
+var errors:i64 = 0
+var staleDamage:i64 = 0
+var damageError:i32 = -1
+fn recordError(d:Display,e:*Error) -> i32 {
+    // Another client can destroy a drawable between our last event and
+    // DamageDestroy or DamageSubtract. Its Damage resource is already gone.
+    if e.code as i32==damageError && (e.minor==2 || e.minor==3) {
+        staleDamage += 1
+        return 0
+    }
+    errors += 1
+    io_print("X error=")
+    io_print_i64(e.code as i64)
+    io_print(" request=")
+    io_print_i64(e.request as i64)
+    io_print(" minor=") io_print_i64(e.minor as i64)
+    io_println("")
+    return 0
+}
+
+fn extensions(d:Display,base:*i32) -> bool {
+    var major:i32 = 0
+    var minor:i32 = 0
+    return XCompositeQueryVersion(d,&major,&minor)!=0 && (major>0 || minor>=3)
+        && XDamageQueryExtension(d,base,&damageError)!=0 && XDamageQueryVersion(d,&major,&minor)!=0
+        && XRenderQueryVersion(d,&major,&minor)!=0
+        && XFixesQueryVersion(d,&major,&minor)!=0 && major>=2
+}
+
+fn selection(d:Display) -> Xid {
+    var name:StrBuf
+    strbuf_init(&name,32)
+    defer strbuf_free(&name)
+    strbuf_push_cstr(&name,"_NET_WM_CM_S")
+    strbuf_push_i64(&name,XDefaultScreen(d) as i64)
+    return XInternAtom(d,strbuf_cstr(&name),0)
+}
+
+extern "libX11.so.6" fn XStoreName(d:Display,w:Xid,name:*const u8) -> i32
+extern "libX11.so.6" fn XWindowEvent(d:Display,w:Xid,mask:i64,e:*Event) -> i32
+
+fn acquire(d:Display,root:Xid) -> bool {
+    let atom = selection(d)
+    let owner = XCreateSimpleWindow(d,root,0,0,1,1,0,0,0)
+    // Use the PropertyNotify timestamp for both ownership and MANAGER.
+    XSelectInput(d,owner,4194304)
+    XStoreName(d,owner,"Lopix-Composite")
+    var property:Event
+    XWindowEvent(d,owner,4194304,&property)
+    let timestamp = property.tail[0]
+    let manager = XInternAtom(d,"MANAGER",0)
+    // Serialize the check and claim, including against other starting managers.
+    XGrabServer(d)
+    defer XUngrabServer(d)
+    if XGetSelectionOwner(d,atom)!=0 { return false }
+    XCompositeRedirectSubwindows(d,root,1)
+    XSync(d,0)
+    if errors!=0 { return false }
+    XSetSelectionOwner(d,atom,owner,timestamp)
+    if XGetSelectionOwner(d,atom)!=owner { return false }
+    var msg = Event { kind:33, window:root, detail:manager }
+    msg.tail[0] = 32
+    msg.tail[1] = timestamp
+    msg.tail[2] = atom
+    msg.tail[3] = owner
+    XSendEvent(d,root,0,131072,&msg)
+    XSelectInput(d,root,655360) // StructureNotify | SubstructureNotify
+    return true
+}
+
+fn openOverlay(d:Display,root:Xid) -> Xid {
+    let win = XCompositeGetOverlayWindow(d,root)
+    let empty = XFixesCreateRegion(d,null,0)
+    // ShapeInput is empty so clients below the overlay receive input.
+    XFixesSetWindowShapeRegion(d,win,2,0,0,empty)
+    XFixesDestroyRegion(d,empty)
+    XSelectInput(d,win,32768)
+    XSync(d,0)
+    return win
+}

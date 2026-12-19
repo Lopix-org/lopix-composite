@@ -1,0 +1,17 @@
+name = "lopix-composite"
+version = "0.1.0"
+target = "x86_64-linux"
+entry = "src/main.fsc"
+
+[build]
+compiler = "ficshc 26.3.3.1"
+tool = "GNU Make"
+
+[runtime]
+libraries = ["libc.so.6", "libX11.so.6", "libXrender.so.1", "libXdamage.so.1", "libXcomposite.so.1", "libXfixes.so.3"]
+extensions = ["Composite >= 0.3", "DAMAGE", "RENDER", "XFIXES >= 2"]
+
+[test]
+tools = ["bash", "coreutils", "grep", "xdpyinfo"]
+servers = ["lopix-server (existing executable)", "Xvfb (xauth and mcookie)"]
+optional_wm = ["sonic-win", "dbus-run-session", "xprop", "Xvfb"]
