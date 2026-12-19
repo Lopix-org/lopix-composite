@@ -89,12 +89,11 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
 // ConfigureNotify.above names the sibling immediately below. If it
 // can't prove the visible order unchanged, query the tree as usual.
 fn queueMove(layers:*Stack,c:*Configure) -> bool {
-    var below:Xid = 0
     for i in 0..layers.len {
         let l = layers.data[i]
-        if l.window!=c.window { below = l.window continue }
+        if l.window!=c.window { continue }
         let b = l.bounds
-        if c.above!=below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
+        if c.above!=l.below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
             || c.height+2*c.border!=b.bottom-b.y { return false }
         let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
         layers.data[i].destination = r

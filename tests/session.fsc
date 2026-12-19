@@ -7,6 +7,7 @@ extern "libc.so.6" fn pipe2(fds:*i32,flags:i32) -> i32
 extern "libc.so.6" fn getrandom(buf:*u8,len:u64,flags:u32) -> i64
 extern "libc.so.6" fn mkdir(path:Arg,mode:u32) -> i32
 extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
+extern "libc.so.6" fn strlen(s:Arg) -> i64
 extern "libc.so.6" fn strtol(s:Arg,end:**u8,base:i32) -> i64
 extern "libc.so.6" fn setenv(name:Arg,value:Arg,overwrite:i32) -> i32
 
@@ -135,12 +136,20 @@ fn counters(cm:i32,control:i32) -> bool {
     let delta = snapshot(cm,b[..])-second
     io_print("idle stable, 256 clears, frames=") io_print_i64(delta) io_println("")
     if delta<1 || delta>3 { return false }
-    let before = lastPixels(&b)
+    let before = lastCounter(&b," pixels=")
     if before<0 || os_write(control as i64,"p",1)!=1 || !awaitText(CLIENT,"patches") { return false }
     if snapshot(cm,b[..])<0 { return false }
-    let area = lastPixels(&b)-before
+    let area = lastCounter(&b," pixels=")-before
     io_print("two disjoint 8x8 updates, pixels=") io_print_i64(area) io_println("")
-    return area==128
+    if area!=128 || os_write(control as i64,"f",1)!=1 || !awaitText(CLIENT,"attached") { return false }
+    if snapshot(cm,a[..])<0 || os_write(control as i64,"m",1)!=1 || !awaitText(CLIENT,"moved") { return false }
+    if snapshot(cm,b[..])<0 { return false }
+    let moves = lastCounter(&b," moves=")-lastCounter(&a," moves=")
+    let builds = lastCounter(&b," rebuilds=")-lastCounter(&a," rebuilds=")
+    io_print("attached moves=") io_print_i64(moves) io_print(" rebuilds=") io_print_i64(builds) io_println("")
+    if moves!=20 || builds!=0 { return false }
+    if os_write(control as i64,"r",1)!=1 || !awaitText(CLIENT,"raised") { return false }
+    return snapshot(cm,a[..])>=0 && lastCounter(&a," rebuilds=")>lastCounter(&b," rebuilds=")
 }
 
 fn secondScreen() -> bool {
@@ -230,12 +239,12 @@ fn main(argc:i64,argv:**u8) -> i64 {
     return 0
 }
 
-fn lastPixels(log:Arg) -> i64 {
-    var pos = strstr(log," pixels=")
+fn lastCounter(log:Arg,key:Arg) -> i64 {
+    var pos = strstr(log,key)
     var value:i64 = -1
     while pos!=null {
-        value = strtol(pos+8,null,10)
-        pos = strstr(pos+8," pixels=")
+        value = strtol(pos+strlen(key),null,10)
+        pos = strstr(pos+1,key)
     }
     return value
 }

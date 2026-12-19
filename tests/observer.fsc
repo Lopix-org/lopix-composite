@@ -125,7 +125,32 @@ fn retained(d:Display,root:Xid) -> i64 {
     if !expect(d,root,313,33,0x336699) || !expect(d,root,391,101,0x336699)
         || !expect(d,root,350,70,0x664422) { return 36 }
     io_println("patches")
+    if read(0,&cmd,1)!=1 { return 45 }
+    // The immediate predecessor is unmapped, so it has no render layer.
+    let helper = XCreateSimpleWindow(d,root,0,0,1,1,0,0,0)
+    let frame = XCreateSimpleWindow(d,root,110,30,80,60,0,0,0x113355)
+    let child = XCreateSimpleWindow(d,frame,0,12,80,48,0,0,0x779933)
+    XMapWindow(d,child)
+    XMapWindow(d,frame)
+    if !expect(d,root,115,35,0x113355) || !expect(d,root,115,55,0x779933) { return 46 }
+    io_println("attached")
+    if read(0,&cmd,1)!=1 { return 47 }
+    for i in 1..21 {
+        let x = 110+9*i as i32
+        let y = 30+3*i as i32
+        XMoveWindow(d,frame,x,y)
+        if !expect(d,root,x+78,y+5,0x113355) || !expect(d,root,x+78,y+25,0x779933)
+            || !expect(d,root,x-5,y+25,0) || !expect(d,root,x+10,y-2,0) { return 48 }
+    }
+    if !expect(d,root,320,105,0x779933) { return 51 }
+    io_println("moved")
+    if read(0,&cmd,1)!=1 { return 49 }
+    XRaiseWindow(d,win)
+    if !expect(d,root,320,105,0x664422) { return 50 }
+    io_println("raised")
     if read(0,&cmd,1)!=1 { return 37 }
+    XDestroyWindow(d,frame)
+    XDestroyWindow(d,helper)
     XSetWindowBackground(d,win,0x442266)
     XClearWindow(d,win)
     if !expect(d,root,320,40,0x442266) { return 35 }
