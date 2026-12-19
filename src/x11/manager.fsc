@@ -1,3 +1,5 @@
+import x11.controls
+import control.profile
 import x11.api
 import std.io
 
@@ -62,15 +64,19 @@ fn selection(d:Display) -> Xid {
 extern "libX11.so.6" fn XStoreName(d:Display,w:Xid,name:*const u8) -> i32
 extern "libX11.so.6" fn XWindowEvent(d:Display,w:Xid,mask:i64,e:*Event) -> i32
 
-fn acquire(d:Display,root:Xid) -> bool {
+fn acquire(d:Display,root:Xid,out:*Publisher,p:*Profile) -> bool {
     let atom = selection(d)
     let owner = XCreateSimpleWindow(d,root,0,0,1,1,0,0,0)
+    out.owner = owner
+    out.atom = XInternAtom(d,CAPS,0)
     // Use the PropertyNotify timestamp for both ownership and MANAGER.
     XSelectInput(d,owner,4194304)
     XStoreName(d,owner,"Lopix-Composite")
     var property:Event
     XWindowEvent(d,owner,4194304,&property)
     let timestamp = property.tail[0]
+    XSelectInput(d,owner,0)
+    publish(d,out,p)
     let manager = XInternAtom(d,"MANAGER",0)
     // Serialize the check and claim, including against other starting managers.
     XGrabServer(d)

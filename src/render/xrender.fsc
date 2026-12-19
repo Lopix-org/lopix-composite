@@ -2,7 +2,7 @@ import x11.api
 import scene.stack
 import scene.damage
 
-struct Target { front:Xid, back:Xid, buffer:Xid, bounds:Rect }
+struct Target { front:Xid, back:Xid, buffer:Xid, bounds:Rect, backdrop:Color }
 fn release(d:Display,t:*Target) {
     if t.front!=0 {
         XRenderFreePicture(d,t.front)
@@ -52,8 +52,7 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect) {
         top = false
     }
     if clearArea {
-        var black = Color { alpha:65535 }
-        XRenderFillRectangle(d,1,t.back,&black,r.x,r.y,w,h)
+        XRenderFillRectangle(d,1,t.back,&t.backdrop,r.x,r.y,w,h)
     }
     for i in first..layers.len {
         let layer = layers.data[i]

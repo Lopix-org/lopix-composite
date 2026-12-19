@@ -1,3 +1,5 @@
+import x11.controls
+import control.profile
 import x11.api
 import x11.manager
 import scene.stack
@@ -12,10 +14,10 @@ extern "libc.so.6" fn signalfd(fd:i32,mask:*u64,flags:i32) -> i32
 extern "libc.so.6" fn close(fd:i32) -> i32
 
 fn stopDescriptor() -> i32 {
-    // SIGINT, SIGUSR1 and SIGTERM. Consume via poll so there is no check/sleep race.
+    // SIGHUP, SIGINT, SIGUSR1 and SIGTERM. Consume via poll so there is no check/sleep race.
     var mask:[16]u64
     for i in 0..16 { mask[i] = 0 }
-    mask[0] = 16898
+    mask[0] = 16899
     if sigprocmask(0,&mask[0],null)!=0 { return -1 }
     return signalfd(-1,&mask[0],524288)
 }
@@ -40,7 +42,7 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_println("")
 }
 
-fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
+fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publisher,p:*Profile) -> i64 {
     var fds:[2]PollFd
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
     fds[1] = PollFd { fd:stop,events:1 }
@@ -52,7 +54,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
     // clients tearing down their own windows during session shutdown.
-    var target = Target {}
+    var target = Target { backdrop:backdrop(p.id) }
     defer release(d,&target)
     var structural = true
     var resized = true
@@ -64,14 +66,21 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
         var timeout:i32 = -1
         if structural || XPending(d)>0 { timeout = 0 }
         if poll(&fds[0],2,timeout)<0 { return 1 }
+        var dirty = Repairs { screen:target.bounds }
         if fds[1].ready!=0 {
             var info:[32]u32
             if read(stop,&info[0],128)!=128 { return 1 }
-            if info[0]!=10 { break }
-            report(frames,events,damages,rebuilds)
+            if info[0]==10 { report(frames,events,damages,rebuilds) }
+            else if info[0]==1 {
+                if reload(p) {
+                    target.backdrop = backdrop(p.id)
+                    publish(d,out,p)
+                    add(&dirty,target.bounds)
+                    io_println("reload applied")
+                }
+            } else { break }
         }
         if (fds[0].ready & 56)!=0 { return 1 }
-        var dirty = Repairs { screen:target.bounds }
         var incremental = false
         var batch:i64 = 0
         var lost = false
@@ -131,4 +140,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
     }
     if stats { report(frames,events,damages,rebuilds) }
     return 0
+}
+
+fn backdrop(id:u64) -> Color {
+    if id==1 { return Color { red:0x2222,green:0x3333,blue:0x4444,alpha:65535 } }
+    return Color { alpha:65535 }
 }

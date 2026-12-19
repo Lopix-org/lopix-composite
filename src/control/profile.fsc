@@ -1,0 +1,47 @@
+import std.io
+import std.os
+
+struct Profile { path:*const u8, id:u64, revision:u64 }
+
+// Linux x86-64 struct stat. Inspect the opened descriptor, never a
+// separate pathname lookup that could race an atomic replacement.
+struct FileInfo { device:u64, inode:u64, links:u64, mode:u32, uid:u32, gid:u32, pad:u32,
+    rdev:u64, size:i64, rest:[11]u64 }
+extern "libc.so.6" fn fstat(fd:i32,info:*FileInfo) -> i32
+
+fn same(data:[]const u8,key:[]const u8) -> bool {
+    if data.len!=key.len { return false }
+    for i,c in key { if data[i]!=c { return false } }
+    return true
+}
+
+fn readProfile(path:*const u8) -> i64 {
+    // O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC
+    let fd = os_open(path,0xa0900,0)
+    if fd<0 { io_println("profile cannot open file") return -1 }
+    defer os_close(fd)
+    var info:FileInfo
+    if fstat(fd as i32,&info)!=0 || (info.mode & 0xf000)!=0x8000 {
+        io_println("profile requires a regular file") return -1
+    }
+    var buf:[65]u8
+    let n = os_read(fd,&buf[0],65)
+    if info.size>64 || n>64 { io_println("profile exceeds 64 bytes") return -1 }
+    if n<0 || n!=info.size { io_println("profile incomplete read") return -1 }
+    var end = n
+    if end>0 && buf[end-1]==10 { end -= 1 }
+    if same(buf[..end],"v1 basic"[..]) { return 0 }
+    if same(buf[..end],"v1 slate"[..]) { return 1 }
+    io_println("profile expected 'v1 basic' or 'v1 slate'")
+    return -1
+}
+
+fn reload(p:*Profile) -> bool {
+    if p.path==null { io_println("reload disabled without --profile") return false }
+    let next = readProfile(p.path)
+    if next<0 { io_println("reload rejected") return false }
+    if next as u64==p.id { io_println("reload unchanged") return false }
+    p.id = next as u64
+    p.revision = p.revision%4294967295+1
+    return true
+}

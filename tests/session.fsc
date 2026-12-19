@@ -204,6 +204,12 @@ fn main(argc:i64,argv:**u8) -> i64 {
         return 0
     }
     if argc!=2 || access(CM,1)!=0 || access("/work/session",1)!=0 { return 1 }
+    if strcmp(argv[1],"controls-lopix")==0 || strcmp(argv[1],"controls-xvfb")==0 {
+        let dual = strcmp(argv[1],"controls-xvfb")==0
+        if !host(!dual) { return 2 }
+        if !controls(dual) { dump(LOG) dump("/tmp/query") return 17 }
+        return 0
+    }
     let wm = strcmp(argv[1],"wm")==0
     let xvfb = strcmp(argv[1],"xvfb")==0
     if !host(strcmp(argv[1],"lopix")==0) { return 2 }
@@ -277,4 +283,133 @@ fn realWindow() -> bool {
     if pid<=0 || !observe("app") { dump("/tmp/app") return false }
     var status:i32
     return kill(pid,15)==0 && waitpid(pid,&status,0)==pid && status==15
+}
+
+const PROFILE = "/tmp/profile"
+extern "libc.so.6" fn rename(from:Arg,to:Arg) -> i32
+extern "libc.so.6" fn unlink(path:Arg) -> i32
+extern "libc.so.6" fn mkfifo(path:Arg,mode:u32) -> i32
+
+fn replaceProfile(data:[]const u8) -> bool {
+    return save("/tmp/new",data) && rename("/tmp/new",PROFILE)==0
+}
+
+fn query(screen:Arg,want:Arg) -> bool {
+    let args = [CM,"--query","--display",screen,null as Arg]
+    let pid = spawn(args[..],-1,"/tmp/query")
+    if want==null { return finish(pid,3,1) }
+    var buf:[256]u8
+    return finish(pid,3,0) && load("/tmp/query",buf[..])>0 && strcmp(&buf,want)==0
+}
+
+// Check raw LP64 property words independently of the command-line decoder.
+fn state(d:Display,owner:Xid,id:u64,revision:u64) -> bool {
+    var kind:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var bytes:*u8
+    let atom = XInternAtom(d,"_LOPIX_COMPOSITE_CAPABILITIES",1)
+    if atom==0 || XGetWindowProperty(d,owner,atom,0,4,0,0,&kind,&format,&count,&left,&bytes)!=0 || bytes==null { return false }
+    defer XFree(bytes)
+    if kind!=6 || format!=32 || count!=4 || left!=0 { return false }
+    let words = bytes as *u64
+    if words[0]!=1 || words[1]!=15 || words[2]!=id || words[3]!=revision { return false }
+    let image = XGetImage(d,XRootWindow(d,0),10,10,1,1,4294967295,2)
+    if image==null { return false }
+    defer XDestroyImage(image)
+    return (XGetPixel(image,0,0)&0xffffff)==id*0x223344
+}
+
+fn signalProfile(pid:i32,message:Arg,frames:i64) -> bool {
+    var buf:[8192]u8
+    let before = load(LOG,buf[..])
+    if before<0 || kill(pid,1)!=0 { return false }
+    for i in 0..100 {
+        os_sleep_ms(10)
+        if load(LOG,buf[..])>before && strstr(&buf[before],message)!=null {
+            // SIGUSR1 is serviced on the next batch after the frame fence.
+            return snapshot(pid,buf[..])==frames
+        }
+    }
+    return false
+}
+
+const DEFAULT_STATE = "version=1 capabilities=argb,opacity,backdrop profile=basic revision=1 reload=disabled\n"
+const LIVE_STATE = "version=1 capabilities=argb,opacity,backdrop profile=slate revision=2 reload=sighup\n"
+
+fn controls(dual:bool) -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let selection = XInternAtom(d,"_NET_WM_CM_S0",0)
+    let args = [CM,"-n","--profile",PROFILE,null as Arg]
+    let missing = [CM,"--profile",null as Arg]
+    let conflict = [CM,"--query","--profile",PROFILE,null as Arg]
+    let relative = [CM,"--profile","file",null as Arg]
+    if !query(":73",null) || !finish(spawn(missing[..],-1,null),3,2)
+        || !finish(spawn(conflict[..],-1,null),3,2) || !finish(spawn(relative[..],-1,null),3,2)
+        || !finish(spawn(args[..],-1,null),3,1) || !replaceProfile("v2 slate"[..])
+        || !finish(spawn(args[..],-1,null),3,1) || !query(":73",null) { return false }
+    if !replaceProfile("v1 basic\n"[..]) { return false }
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    let owner = XGetSelectionOwner(d,selection)
+    if owner==0 || !state(d,owner,0,1) { return false }
+    let plain = [CM,"-n",null as Arg]
+    if !finish(spawn(plain[..],-1,null),3,3) || XGetSelectionOwner(d,selection)!=owner { return false }
+    var buf:[8192]u8
+    let subscriber = ["./observer","subscriber",null as Arg]
+    let watcher = spawn(subscriber[..],-1,CLIENT)
+    if watcher<=0 || !awaitText(CLIENT,"subscribed") { return false }
+    let first = snapshot(cm,buf[..])
+    if first<1 || !replaceProfile("v1 slate"[..]) || !signalProfile(cm,"reload applied",first+1)
+        || !state(d,owner,1,2) || !query(":73",LIVE_STATE) { return false }
+    var status:i32
+    if !awaitText(CLIENT,"changed") || kill(watcher,9)!=0 || waitpid(watcher,&status,0)!=watcher || status!=9 { return false }
+    if dual {
+        let other = [CM,"--display",":73.1",null as Arg]
+        let pid = spawn(other[..],-1,"/tmp/other")
+        if pid<=0 || !awaitText("/tmp/other","ready") || !query(":73.1",DEFAULT_STATE)
+            || !query(":73",LIVE_STATE) || kill(pid,15)!=0 || !finish(pid,3,0) || !query(":73.1",null) { return false }
+    }
+    if !signalProfile(cm,"reload unchanged",first+1) { return false }
+    for invalid in ["","v1 basic\nv1 slate","v2 basic","v1 shadow","v1 basic extra"] {
+        if !replaceProfile(invalid[0..strlen(invalid)]) || !signalProfile(cm,"reload rejected",first+1)
+            || !state(d,owner,1,2) { return false }
+    }
+    var huge:[65]u8
+    if !replaceProfile("v1 basic\0"[..]) || !signalProfile(cm,"reload rejected",first+1)
+        || !replaceProfile(huge[..]) || !signalProfile(cm,"exceeds 64 bytes",first+1)
+        || unlink(PROFILE)!=0 || !signalProfile(cm,"cannot open",first+1)
+        || mkfifo(PROFILE,384)!=0 || !signalProfile(cm,"regular file",first+1)
+        || !state(d,owner,1,2) || !query(":73",LIVE_STATE) { return false }
+    if !replaceProfile("v1 basic"[..]) || !signalProfile(cm,"reload applied",first+2)
+        || !state(d,owner,0,3) { return false }
+    XSetSelectionOwner(d,selection,0,0)
+    XSync(d,0)
+    if !finish(cm,3,0) || !query(":73",null) { return false }
+    if unlink(LOG)!=0 || !replaceProfile("v1 slate"[..]) { return false }
+    let foreign = XCreateSimpleWindow(d,XRootWindow(d,0),0,0,1,1,0,0,0)
+    let atom = XInternAtom(d,"_LOPIX_COMPOSITE_CAPABILITIES",0)
+    var words = [2u64,7u64,0u64,1u64,0u64]
+    XSetSelectionOwner(d,selection,foreign,0)
+    XChangeProperty(d,foreign,atom,6,32,0,&words[0],4)
+    if XGetSelectionOwner(d,selection)!=foreign || !query(":73",null) { return false }
+    words[0] = 1
+    XChangeProperty(d,foreign,atom,6,32,0,&words[0],5)
+    XSync(d,0)
+    if !query(":73",null) { return false }
+    XSetSelectionOwner(d,selection,0,0)
+    XSync(d,0)
+    let again = spawn(args[..],-1,LOG)
+    if again<=0 || !awaitText(LOG,"ready") || !state(d,XGetSelectionOwner(d,selection),1,1) || kill(again,15)!=0 || !finish(again,3,0) { return false }
+    if unlink(LOG)!=0 { return false }
+    let basic = spawn(plain[..],-1,LOG)
+    if basic<=0 || !awaitText(LOG,"ready") || !query(":73",DEFAULT_STATE) { return false }
+    let idle = snapshot(basic,buf[..])
+    if idle<1 || !signalProfile(basic,"reload disabled",idle) || kill(basic,15)!=0
+        || !finish(basic,3,0) || !query(":73",null) { return false }
+    io_println("controls passed: discovery, pixels, reload, stable frames, ownership and recovery")
+    return true
 }

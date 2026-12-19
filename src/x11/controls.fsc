@@ -1,0 +1,37 @@
+import x11.api
+import control.profile
+import std.io
+
+const CAPS = "_LOPIX_COMPOSITE_CAPABILITIES"
+struct Publisher { owner:Xid, atom:Xid }
+
+fn publish(d:Display,out:*Publisher,p:*Profile) {
+    var flags:u64 = 7 // ARGB, window opacity, backdrop profiles
+    if p.path!=null { flags += 8 }
+    var data = [1u64,flags,p.id,p.revision]
+    XChangeProperty(d,out.owner,out.atom,6,32,0,&data[0],4)
+}
+
+fn discover(d:Display,selection:Xid) -> bool {
+    let owner = XGetSelectionOwner(d,selection)
+    if owner==0 { return false }
+    let atom = XInternAtom(d,CAPS,1)
+    if atom==0 { return false }
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let rc = XGetWindowProperty(d,owner,atom,0,4,0,6,&actual,&format,&count,&left,&data)
+    if data==null { return false }
+    defer XFree(data)
+    if rc!=0 || actual!=6 || format!=32 || count!=4 || left!=0 || XGetSelectionOwner(d,selection)!=owner { return false }
+    let words = data as *u64
+    let revision = words[3] & 0xffffffffu64
+    if words[0]!=1 || (words[1]!=7 && words[1]!=15) || words[2]>1 || revision==0 { return false }
+    io_print("version=1 capabilities=argb,opacity,backdrop profile=")
+    if words[2]==0 { io_print("basic") } else { io_print("slate") }
+    io_print(" revision=") io_print_i64(revision as i64)
+    if words[1]==15 { io_println(" reload=sighup") } else { io_println(" reload=disabled") }
+    return true
+}

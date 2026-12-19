@@ -204,6 +204,19 @@ fn main(argc:i64,argv:**u8) -> i64 {
         return 0
     }
     let owner = XGetSelectionOwner(d,XInternAtom(d,"_NET_WM_CM_S0",0))
+    if strcmp(argv[1],"subscriber")==0 {
+        if owner==0 { return 1 }
+        let caps = XInternAtom(d,"_LOPIX_COMPOSITE_CAPABILITIES",1)
+        XSelectInput(d,owner,4194304)
+        XSync(d,0)
+        io_println("subscribed")
+        var event:Event
+        XNextEvent(d,&event)
+        if event.kind!=28 || event.window!=owner || event.detail!=caps { return 2 }
+        io_println("changed")
+        XNextEvent(d,&event)
+        return 3
+    }
     let wm = strcmp(argv[1],"managed")==0
     let active = wm || strcmp(argv[1],"composite")==0
     if active!=(owner!=0) { return 2 }
@@ -235,7 +248,6 @@ fn main(argc:i64,argv:**u8) -> i64 {
     return 0
 }
 
-extern "libX11.so.6" fn XChangeProperty(d:Display,w:Xid,atom:Xid,kind:Xid,format:i32,mode:i32,data:*u64,n:i32) -> i32
 extern "libX11.so.6" fn XDeleteProperty(d:Display,w:Xid,atom:Xid) -> i32
 
 fn opacityTest(d:Display,root:Xid,red:Xid,blue:Xid) -> bool {

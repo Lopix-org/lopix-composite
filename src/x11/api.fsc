@@ -72,3 +72,4 @@ extern "libXext.so.6" fn XShapeSelectInput(d:Display,w:Xid,mask:u64)
 extern "libXext.so.6" fn XShapeQueryExtents(d:Display,w:Xid,bounding:*i32,bx:*i32,by:*i32,bw:*u32,bh:*u32,
     clipped:*i32,cx:*i32,cy:*i32,cw:*u32,ch:*u32) -> i32
 extern "libXext.so.6" fn XShapeGetRectangles(d:Display,w:Xid,kind:i32,count:*i32,ordering:*i32) -> *Rectangle
+extern "libX11.so.6" fn XChangeProperty(d:Display,w:Xid,atom:Xid,kind:Xid,format:i32,mode:i32,data:*u64,n:i32) -> i32

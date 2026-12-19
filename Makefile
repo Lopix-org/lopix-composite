@@ -23,6 +23,9 @@ check: compiler
 	$(FICSHC) $(TESTFLAGS) --check tests/run.fsc
 test: all $(TOOLS)
 	build/run
+.PHONY: test-controls
+test-controls: all $(TOOLS)
+	build/run controls
 strict: check | build
 	mkdir -p build/strict
 	$(FICSHC) $(FLAGS) --memory=strict src/main.fsc -o build/strict/lopix-composite
@@ -30,6 +33,7 @@ strict: check | build
 	$(FICSHC) $(TESTFLAGS) --memory=strict tests/session.fsc -o build/strict/session
 	$(FICSHC) $(TESTFLAGS) --memory=strict tests/run.fsc -o build/strict/run
 	build/strict/run
+	build/strict/run controls
 clean:
 	rm -rf build
 

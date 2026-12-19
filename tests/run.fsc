@@ -29,7 +29,7 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     var n = base[..].len
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -146,6 +146,19 @@ fn main(argc:i64,argv:**u8) -> i64 {
         return 0
     }
     if argc==2 {
+        if strcmp(argv[1],"controls")==0 {
+            var tested = false
+            if access(server,1)==0 {
+                if !isolate("controls-lopix",server,null,null) { return 1 }
+                tested = true
+            }
+            if access("/usr/bin/Xvfb",1)==0 {
+                if !isolate("controls-xvfb",server,null,null) { return 1 }
+                tested = true
+            }
+            if tested { return 0 }
+            return 1
+        }
         if strcmp(argv[1],"wm")==0 && isolate("wm",server,null,null) { return 0 }
         if strcmp(argv[1],"live")==0 && isolate("live",server,null,"144") { return 0 }
         return 1
