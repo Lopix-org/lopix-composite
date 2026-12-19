@@ -1,5 +1,7 @@
 import x11.api
 import process
+import scene.stack
+import scene.damage
 import std.io
 
 // Every run has a private PID namespace. Even a trapped or wedged session
@@ -26,7 +28,8 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     for i,arg in base { args[i] = arg }
     var n = base[..].len
     let live = strcmp(mode,"live")==0
-    if live || strcmp(mode,"lopix")==0 {
+    let delivery = !live && rate!=null
+    if live || delivery || strcmp(mode,"lopix")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -46,12 +49,62 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
         "--setenv","XDG_RUNTIME_DIR","/tmp/home","--setenv","KWIN_COMPOSE","N",
         "--setenv","QT_QPA_PLATFORM","xcb","--","timeout","-k","2","45","./session",mode]
     for arg in inner { args[n] = arg n += 1 }
+    if delivery { args[n] = rate n += 1 }
     return command(args[..n+1],50)
 }
 
+// A move and a full pixmap write in one batch must not paint the
+// overlap twice. A crossing update still needs its outside pixels.
+fn checkRepairs() -> bool {
+    var p = Repairs { screen:Rect { right:640,bottom:480 } }
+    let old = Rect { x:20,y:50,right:260,bottom:250 }
+    let crossing = Rect { x:18,y:80,right:22,bottom:88 }
+    let next = Rect { x:21,y:50,right:261,bottom:250 }
+    add(&p,old)
+    add(&p,crossing)
+    repairMove(&p,old,next)
+    var area:i32
+    var kept = false
+    for i in 0..p.len {
+        let r = p.items[i]
+        area += (r.right-r.x)*(r.bottom-r.y)
+        if contains(r,crossing) { kept = true }
+    }
+    return kept && area as i64==241*200+4*8
+}
+
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkRepairs() { io_println("move repair regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
+    if argc==2 && strcmp(argv[1],"delivery")==0 {
+        var external = getenv("XCOMPMGR")
+        if external==null { external = "/usr/bin/xcompmgr" }
+        if access(server,1)!=0 || access(external,1)!=0 {
+            io_println("Set LOPIX_SERVER and XCOMPMGR to executable paths")
+            return 1
+        }
+        let baseline = getenv("LOPIX_BASELINE")
+        var count:i64 = 3
+        if baseline!=null {
+            if access(baseline,1)!=0 { return 1 }
+            count = 4
+        }
+        let modes = ["off","external","standalone","baseline"]
+        for trial in 0..count {
+            for index,rate in ["60","120","144","240"] {
+                for i in 0..count {
+                    let mode = modes[(i+trial+index)%count]
+                    var fixture:Arg
+                    if strcmp(mode,"external")==0 { fixture = external }
+                    if strcmp(mode,"baseline")==0 { fixture = baseline }
+                    io_print("Trial ") io_print_i64(trial+1) io_println("")
+                    if !isolate(mode,server,fixture,rate) { return 1 }
+                }
+            }
+        }
+        return 0
+    }
     if argc==4 && strcmp(argv[1],"compare")==0 {
         let fixtures = [argv[2] as Arg,"build/lopix-composite",argv[3] as Arg]
         for rate in ["144","240"] {
@@ -66,7 +119,8 @@ fn main(argc:i64,argv:**u8) -> i64 {
         return 0
     }
     if argc==2 {
-        if (strcmp(argv[1],"wm")==0 || strcmp(argv[1],"live")==0) && isolate(argv[1],server,null,"144") { return 0 }
+        if strcmp(argv[1],"wm")==0 && isolate("wm",server,null,null) { return 0 }
+        if strcmp(argv[1],"live")==0 && isolate("live",server,null,"144") { return 0 }
         return 1
     }
     var ran = false

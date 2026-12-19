@@ -1,5 +1,6 @@
 import x11.api
 import process
+import delivery
 import std.io
 import std.os
 
@@ -61,6 +62,7 @@ fn cookie() -> bool {
     return command(add[..],3)
 }
 
+var serverPid:i32
 fn host(lopix:bool) -> bool {
     var pid:i32
     if lopix {
@@ -72,6 +74,7 @@ fn host(lopix:bool) -> bool {
         pid = spawn(args[..],-1,"/tmp/server")
     }
     if pid<=0 { return false }
+    serverPid = pid
     let probe = ["./observer","probe",null as Arg]
     for i in 0..150 {
         os_sleep_ms(20)
@@ -182,6 +185,24 @@ fn dismiss(pids:*i32) -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if argc==3 && access("/work/session",1)==0 && access(CM,1)==0 {
+        let hz = strtol(argv[2],null,10)
+        if hz!=60 && hz!=120 && hz!=144 && hz!=240 { return 1 }
+        if !host(true) { return 2 }
+        var cm:i32
+        let local = strcmp(argv[1],"standalone")==0 || strcmp(argv[1],"baseline")==0
+        if local || strcmp(argv[1],"external")==0 {
+            let args = [CM,"-n",null as Arg]
+            cm = spawn(args[..],-1,LOG)
+            if cm<=0 || (local && !awaitText(LOG,"ready")) { return 3 }
+        } else if strcmp(argv[1],"off")!=0 { return 4 }
+        defer dump(LOG)
+        if !measure(argv[1],hz,serverPid,cm,snapshot) { return 5 }
+        if local {
+            if kill(cm,15)!=0 || !finish(cm,3,0) { return 7 }
+        }
+        return 0
+    }
     if argc!=2 || access(CM,1)!=0 || access("/work/session",1)!=0 { return 1 }
     let wm = strcmp(argv[1],"wm")==0
     let xvfb = strcmp(argv[1],"xvfb")==0

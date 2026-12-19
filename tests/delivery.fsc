@@ -1,0 +1,163 @@
+import x11.api
+import process
+import std.os
+import std.io
+
+extern "libc.so.6" fn clock_getcpuclockid(pid:i32,id:*i32) -> i32
+extern "libc.so.6" fn clock_gettime(id:i32,t:*Timespec) -> i32
+extern "libc.so.6" fn clock_nanosleep(id:i32,flags:i32,t:*Timespec,left:*Timespec) -> i32
+extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XGetImage(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,planes:u64,fmt:i32) -> *u8
+extern "libX11.so.6" fn XGetPixel(image:*u8,x:i32,y:i32) -> u64
+extern "libX11.so.6" fn XDestroyImage(image:*u8) -> i32
+
+const COUNT = 200
+const BG = 0x224466
+const FG = 0xff4400
+
+fn cpu(id:i32) -> i64 {
+    var t:Timespec
+    if clock_gettime(id,&t)!=0 { return -1 }
+    return t.tv_sec*1000000000+t.tv_nsec
+}
+
+fn untilTime(ns:i64) -> bool {
+    var t = Timespec { tv_sec:ns/1000000000,tv_nsec:ns%1000000000 }
+    return clock_nanosleep(1,1,&t,null)==0
+}
+
+// A single read covers both newly exposed and newly covered pixels.
+// The increasing right edge has never been covered by a previous position.
+fn observed(d:Display,root:Xid,x:i32,limit:i64) -> i64 {
+    loop {
+        let image = XGetImage(d,root,x-1,100,241,1,4294967295,2)
+        if image==null { return -1 }
+        let hit = (XGetPixel(image,0,0)&16777215)==BG && (XGetPixel(image,240,0)&16777215)==FG
+        XDestroyImage(image)
+        let now = os_clock_ns()
+        if hit { return now }
+        if now>=limit { return 0 }
+    }
+}
+
+fn field(key:Arg,value:i64) {
+    io_print(" ") io_print(key) io_print("=") io_print_i64(value)
+}
+
+fn motion(d:Display,root:Xid,w:Xid,hz:i64,server:i32,cm:i32) -> bool {
+    var sid:i32
+    var cid:i32
+    if clock_getcpuclockid(server,&sid)!=0 || (cm!=0 && clock_getcpuclockid(cm,&cid)!=0) { return false }
+    var times:[COUNT]i64
+    var n:i64
+    var missed:i64
+    var lateStarts:i64
+    let s0 = cpu(sid)
+    var c0:i64
+    if cm!=0 { c0 = cpu(cid) }
+    let epoch = os_clock_ns()
+    for i in 0..COUNT {
+        let slot = epoch+i*1000000000/hz
+        let deadline = epoch+(i+1)*1000000000/hz
+        if i>0 && !untilTime(slot) { return false }
+        let x = 21+i as i32
+        let start = os_clock_ns()
+        XMoveWindow(d,w,x,50)
+        let end = observed(d,root,x,deadline)
+        if end<0 { return false }
+        if start>=deadline { lateStarts += 1 }
+        if end==0 || end>deadline { missed += 1 }
+        if end!=0 {
+            times[n] = end-start
+            n += 1
+        }
+    }
+    if !untilTime(epoch+COUNT*1000000000/hz) { return false }
+    let elapsed = os_clock_ns()-epoch
+    var c1:i64
+    if cm!=0 { c1 = cpu(cid) }
+    let s1 = cpu(sid)
+    if n==0 || s0<0 || c0<0 || s1<s0 || c1<c0 { return false }
+    for i in 1..n {
+        let v = times[i]
+        var j = i
+        while j>0 && times[j-1]>v { times[j] = times[j-1] j -= 1 }
+        times[j] = v
+    }
+    field("hz",hz) field("sent",COUNT) field("seen",n) field("miss",missed) field("late_start",lateStarts)
+    field("p50_us",times[(50*n-1)/100]/1000)
+    field("p95_us",times[(95*n-1)/100]/1000)
+    field("p99_us",times[(99*n-1)/100]/1000)
+    field("wall_us",elapsed/1000) field("server_us",(s1-s0)/1000)
+    if cm!=0 { field("cm_us",(c1-c0)/1000) }
+    return true
+}
+
+fn drain(d:Display,base:i32) -> i64 {
+    XSync(d,0)
+    var n:i64
+    while XPending(d)>0 {
+        var e:Event
+        XNextEvent(d,&e)
+        if e.kind==base && e.synthetic==0 { n += 1 }
+    }
+    return n
+}
+
+fn measure(mode:Arg,hz:i64,server:i32,cm:i32,sample:fn(i32,[]u8)->i64) -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let root = XRootWindow(d,0)
+    let atom = XInternAtom(d,"_NET_WM_CM_S0",0)
+    if cm!=0 {
+        for i in 0..200 {
+            if XGetSelectionOwner(d,atom)!=0 { break }
+            os_sleep_ms(10)
+        }
+    }
+    let owner = XGetSelectionOwner(d,atom)
+    if (owner==0)!=(cm==0) { io_println("selection mismatch") return false }
+    let back = XCreateSimpleWindow(d,root,0,0,640,480,0,0,BG)
+    let w = XCreateSimpleWindow(d,root,20,50,240,200,0,0,FG)
+    XMapWindow(d,back)
+    XMapWindow(d,w)
+    if observed(d,root,20,os_clock_ns()+1000000000)<=0 { return false }
+    os_sleep_ms(100)
+    io_print("delivery ") io_print(mode)
+    if !motion(d,root,w,hz,server,cm) { return false }
+
+    // Attach only after timing. Check sensitivity to a real move first.
+    var base:i32
+    var err:i32
+    var major:i32
+    var minor:i32
+    if XDamageQueryExtension(d,&base,&err)==0 || XDamageQueryVersion(d,&major,&minor)==0 { return false }
+    let watch = XDamageCreate(d,root,0)
+    defer XDamageDestroy(d,watch)
+    drain(d,base)
+    XMoveWindow(d,w,221,50)
+    if observed(d,root,221,os_clock_ns()+1000000000)<=0 { return false }
+    os_sleep_ms(100)
+    let active = drain(d,base)
+    var buf:[8192]u8
+    var first:i64
+    let local = strcmp(mode,"standalone")==0 || strcmp(mode,"baseline")==0
+    if local {
+        first = sample(cm,buf[..])
+        if first<1 { return false }
+    }
+    let start = os_clock_ns()
+    os_sleep_ms(500)
+    let idle = drain(d,base)
+    field("idle_us",(os_clock_ns()-start)/1000)
+    field("control_damage",active) field("idle_damage",idle)
+    if local {
+        let frames = sample(cm,buf[..])-first
+        field("idle_frames",frames)
+        if frames!=0 { return false }
+    }
+    io_println("")
+    return active>0 && XGetSelectionOwner(d,atom)==owner
+}
