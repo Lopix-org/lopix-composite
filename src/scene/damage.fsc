@@ -1,4 +1,5 @@
 import x11.api
+import x11.manager
 import scene.stack
 
 fn smaller(a:i32,b:i32) -> i32 { if a<b { return a } return b }
@@ -8,21 +9,133 @@ fn clip(a:Rect,b:Rect) -> Rect {
     return Rect { x:larger(a.x,b.x),y:larger(a.y,b.y),right:smaller(a.right,b.right),bottom:smaller(a.bottom,b.bottom) }
 }
 
-// NonEmpty reports a transition, not the union of all subsequent writes.
-// Repair the entire affected layer, coalescing into one rectangle per batch.
-fn consume(d:Display,layers:*Stack,e:*Event,dirty:*Rect) {
+
+const MAX_REPAIRS = 64
+struct Repairs { items:[MAX_REPAIRS]Rect, len:i64, screen:Rect, collapsed:bool }
+var hidden:i64 = 0
+var moves:i64 = 0
+var changes:i64 = 0
+var fallbacks:i64 = 0
+
+fn contains(a:Rect,b:Rect) -> bool {
+    return a.x<=b.x && a.y<=b.y && a.right>=b.right && a.bottom>=b.bottom
+}
+
+fn add(p:*Repairs,area:Rect) {
+    let r = clip(area,p.screen)
+    if !valid(r) { return }
+    for i in 0..p.len {
+        if contains(p.items[i],r) { return }
+        if contains(r,p.items[i]) { p.items[i] = r return }
+    }
+    if p.len==MAX_REPAIRS || p.collapsed {
+        var b = r
+        for i in 0..p.len {
+            let a = p.items[i]
+            b = Rect { x:smaller(a.x,b.x),y:smaller(a.y,b.y),right:larger(a.right,b.right),bottom:larger(a.bottom,b.bottom) }
+        }
+        p.items[0] = b
+        p.len = 1
+        p.collapsed = true
+        return
+    }
+    p.items[p.len] = r
+    p.len += 1
+}
+
+fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
+    for i in start..layers.len {
+        let l = layers.data[i]
+        if opaque(l) && contains(l.bounds,r) { return true }
+    }
+    return false
+}
+
+// Subtract snapshots all writes through this request, including writes
+// after the NonEmpty transition. Later writes trigger a new notification.
+fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
     for i in 0..layers.len {
         let layer = layers.data[i]
         if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
-        XDamageSubtract(d,layer.damage,0,0)
         let b = layer.bounds
-        if !valid(*dirty) { *dirty = b }
-        else {
-            dirty.x = smaller(dirty.x,b.x)
-            dirty.y = smaller(dirty.y,b.y)
-            dirty.right = larger(dirty.right,b.right)
-            dirty.bottom = larger(dirty.bottom,b.bottom)
+        let visible = clip(b,p.screen)
+        if layer.alpha==0 || !valid(visible) || covered(layers,i+1,visible) {
+            XDamageSubtract(d,layer.damage,0,0)
+            hidden += 1
+            return
+        }
+        XDamageSubtract(d,layer.damage,0,parts)
+        var n:i32
+        let rects = XFixesFetchRegion(d,parts,&n)
+        defer XFree(rects as *u8)
+        if rects==null || n<=0 || n>MAX_REPAIRS {
+            fallbacks += 1
+            add(p,b)
+            return
+        }
+        for j in 0..(n as i64) {
+            let a = rects[j]
+            let x = b.x+a.x as i32
+            let y = b.y+a.y as i32
+            let r = clip(visible,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
+            if !valid(r) { continue }
+            if covered(layers,i+1,r) { hidden += 1 }
+            else { add(p,r) }
         }
         return
     }
+}
+
+// ConfigureNotify.above names the sibling immediately below. If it
+// can't prove the visible order unchanged, query the tree as usual.
+fn queueMove(layers:*Stack,c:*Configure) -> bool {
+    var below:Xid = 0
+    for i in 0..layers.len {
+        let l = layers.data[i]
+        if l.window!=c.window { below = l.window continue }
+        let b = l.bounds
+        if c.above!=below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
+            || c.height+2*c.border!=b.bottom-b.y { return false }
+        let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
+        layers.data[i].destination = r
+        moves += 1
+        return true
+    }
+    return false
+}
+
+fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs) {
+    for i in 0..layers.len {
+        let destination = layers.data[i].destination
+        if valid(destination) {
+            let old = layers.data[i].bounds
+            layers.data[i].bounds = destination
+            layers.data[i].destination = Rect {}
+            if !contains(old,destination) {
+                add(p,destination)
+                exposeOld(p,old,destination)
+            }
+        }
+        if !layers.data[i].pendingAlpha { continue }
+        layers.data[i].pendingAlpha = false
+        let w = layers.data[i].window
+        beginImport(d,w)
+        let alpha = readAlpha(d,w,atom)
+        endImport()
+        if vanished || alpha==layers.data[i].alpha { continue }
+        updateMask(d,&layers.data[i],alpha)
+        add(p,layers.data[i].bounds)
+        changes += 1
+    }
+}
+
+// Reconstruct the new footprint once. Only the uncovered strips of the
+// old footprint remain, even for a long sequence of intermediate moves.
+fn exposeOld(p:*Repairs,old:Rect,destination:Rect) {
+    let q = clip(old,destination)
+    if !valid(q) { add(p,old) return }
+    add(p,Rect { x:old.x,y:old.y,right:old.right,bottom:q.y })
+    add(p,Rect { x:old.x,y:q.bottom,right:old.right,bottom:old.bottom })
+    add(p,Rect { x:old.x,y:q.y,right:q.x,bottom:q.bottom })
+    add(p,Rect { x:q.right,y:q.y,right:old.right,bottom:q.bottom })
 }

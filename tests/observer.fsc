@@ -47,6 +47,7 @@ fn translucent(d:Display,root:Xid,x:i32,y:i32) -> Xid {
 }
 
 fn stackTest(d:Display,root:Xid,red:Xid) -> i64 {
+    if !coverageTest(d,root,red) { return 44 }
     let blue = translucent(d,root,30,30)
     if blue==0 { return 5 }
     if !opacityTest(d,root,red,blue) { return 40 }
@@ -116,6 +117,15 @@ fn retained(d:Display,root:Xid) -> i64 {
     if !expect(d,root,320,40,0x664422) { return 33 }
     io_println("burst")
     if read(0,&cmd,1)!=1 { return 34 }
+    XGrabServer(d)
+    XSetWindowBackground(d,win,0x336699)
+    XClearArea(d,win,2,2,8,8,0)
+    XClearArea(d,win,80,70,8,8,0)
+    XUngrabServer(d)
+    if !expect(d,root,313,33,0x336699) || !expect(d,root,391,101,0x336699)
+        || !expect(d,root,350,70,0x664422) { return 36 }
+    io_println("patches")
+    if read(0,&cmd,1)!=1 { return 37 }
     XSetWindowBackground(d,win,0x442266)
     XClearWindow(d,win)
     if !expect(d,root,320,40,0x442266) { return 35 }
@@ -233,4 +243,42 @@ fn countMessages(d:Display,root:Xid) -> i64 {
         }
     }
     return found
+}
+
+extern "libX11.so.6" fn XClearArea(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,expose:i32) -> i32
+
+fn coverageTest(d:Display,root:Xid,red:Xid) -> bool {
+    // Only the first write need generate NonEmpty. The second is distant,
+    // and neither should change the pixels between them.
+    XGrabServer(d)
+    XSetWindowBackground(d,red,0x00ff00)
+    XClearArea(d,red,4,4,8,8,0)
+    XClearArea(d,red,220,180,8,8,0)
+    XUngrabServer(d)
+    if !expect(d,root,15,15,0x00ff00) || !expect(d,root,231,191,0x00ff00)
+        || !expect(d,root,100,100,0xff0000) { return false }
+
+    let cover = XCreateSimpleWindow(d,root,10,10,240,200,0,0,0x0000ff)
+    XMapWindow(d,cover)
+    if !expect(d,root,100,100,0x0000ff) { return false }
+    XClearWindow(d,red)
+    XSync(d,0)
+    // Let a hidden repair complete before revealing the latest backing.
+    os_sleep_ms(30)
+    if !expect(d,root,100,100,0x0000ff) { return false }
+    XGrabServer(d)
+    for i in 0..60 { XMoveWindow(d,cover,12+2*i as i32,10) }
+    XUngrabServer(d)
+    if !expect(d,root,100,100,0x00ff00) || !expect(d,root,300,100,0x0000ff) { return false }
+    let atom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    var half:u64 = 0x80808080
+    XChangeProperty(d,cover,atom,6,32,0,&half,1)
+    if !expect(d,root,150,100,0x007f80) { return false }
+    XSetWindowBackground(d,red,0xff0000)
+    XClearWindow(d,red)
+    if !expect(d,root,150,100,0x7f0080) || !expect(d,root,100,100,0xff0000) { return false }
+    XDeleteProperty(d,cover,atom)
+    if !expect(d,root,150,100,0x0000ff) { return false }
+    XDestroyWindow(d,cover)
+    return expect(d,root,150,100,0xff0000) && expect(d,root,300,100,0)
 }

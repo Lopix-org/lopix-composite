@@ -134,7 +134,13 @@ fn counters(cm:i32,control:i32) -> bool {
     os_sleep_ms(100)
     let delta = snapshot(cm,b[..])-second
     io_print("idle stable, 256 clears, frames=") io_print_i64(delta) io_println("")
-    return delta>=1 && delta<=3
+    if delta<1 || delta>3 { return false }
+    let before = lastPixels(&b)
+    if before<0 || os_write(control as i64,"p",1)!=1 || !awaitText(CLIENT,"patches") { return false }
+    if snapshot(cm,b[..])<0 { return false }
+    let area = lastPixels(&b)-before
+    io_print("two disjoint 8x8 updates, pixels=") io_print_i64(area) io_println("")
+    return area==128
 }
 
 fn secondScreen() -> bool {
@@ -222,4 +228,14 @@ fn main(argc:i64,argv:**u8) -> i64 {
     var buf:[8192]u8
     if load(LOG,buf[..])<=0 || strstr(&buf,"X error=")!=null || strstr(&buf," errors=0\n")==null { return 15 }
     return 0
+}
+
+fn lastPixels(log:Arg) -> i64 {
+    var pos = strstr(log," pixels=")
+    var value:i64 = -1
+    while pos!=null {
+        value = strtol(pos+8,null,10)
+        pos = strstr(pos+8," pixels=")
+    }
+    return value
 }

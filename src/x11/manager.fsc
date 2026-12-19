@@ -7,9 +7,10 @@ var damageError:i32 = -1
 fn recordError(d:Display,e:*Error) -> i32 {
     if importing!=0 && e.resource==importing && e.serial>=firstRequest {
         // Only requests against this root child during its synchronous import.
+        let shape = e.request as i32==shapeOpcode && (e.minor==5 || e.minor==6)
         let core = e.request==2 || e.request==3 || e.request==20
         let name = e.request as i32==compositeOpcode && e.minor==6
-        if (e.code==3 && (core || name)) || (e.code==9 && e.request==14) {
+        if (e.code==3 && (core || name || shape)) || (e.code==9 && e.request==14) {
             if name { nameFailed = true }
             vanished = true
             staleWindows += 1
@@ -32,6 +33,8 @@ fn recordError(d:Display,e:*Error) -> i32 {
 fn extensions(d:Display,base:*i32) -> bool {
     var major:i32 = 0
     var minor:i32 = 0
+    var unused:i32
+    XQueryExtension(d,"SHAPE",&shapeOpcode,&shapeBase,&unused)
     if XQueryExtension(d,"Composite",&compositeOpcode,base,&damageError)==0 { return false }
     if XQueryExtension(d,"DAMAGE",&damageOpcode,base,&damageError)==0 { return false }
     return XCompositeQueryVersion(d,&major,&minor)!=0 && (major>0 || minor>=3)
@@ -99,6 +102,8 @@ fn openOverlay(d:Display,root:Xid) -> Xid {
     return win
 }
 
+var shapeOpcode:i32 = -1
+var shapeBase:i32 = -1
 var compositeOpcode:i32 = -1
 var staleWindows:i64 = 0
 var importing:Xid = 0

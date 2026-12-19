@@ -3,7 +3,10 @@ import x11.manager
 import std.io
 
 struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
-struct Layer { window:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect, mask:Xid, alpha:u16 }
+struct Layer {
+    window:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
+    mask:Xid, alpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
+}
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
 
@@ -104,6 +107,13 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
             if fmt==null { continue }
             XSelectInput(d,w,4194304)
             layer.window = w
+            layer.border = a.border
+            let format = fmt as *PictureFormat
+            if shapeOpcode>0 && format.kind==1 && format.direct[7]==0 {
+                XShapeSelectInput(d,w,1)
+                layer.rectangularRGB = unshaped(d,w)
+                if vanished { continue }
+            }
             layer.pixmap = XCompositeNameWindowPixmap(d,w)
             layer.alpha = 65535
         }
@@ -122,6 +132,8 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
             layer.picture = XRenderCreatePicture(d,layer.pixmap,fmt,0,null)
         }
         updateMask(d,&layer,alpha)
+        layer.pendingAlpha = false
+        layer.destination = Rect {}
         next.data[next.len] = layer
         next.len += 1
     }
@@ -130,3 +142,15 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
     layers.len = next.len
     return true
 }
+
+fn unshaped(d:Display,w:Xid) -> bool {
+    var bounding:i32
+    var clipped:i32
+    var x:i32
+    var y:i32
+    var width:u32
+    var height:u32
+    return XShapeQueryExtents(d,w,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)!=0 && bounding==0
+}
+
+fn opaque(l:Layer) -> bool { return l.rectangularRGB && l.alpha==65535 }

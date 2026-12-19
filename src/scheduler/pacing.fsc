@@ -27,6 +27,13 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
     io_print(" rebuilds=") io_print_i64(rebuilds)
+    io_print(" pixels=") io_print_i64(pixels)
+    io_print(" repairs=") io_print_i64(repairs)
+    io_print(" direct=") io_print_i64(directCopies)
+    io_print(" hidden=") io_print_i64(hidden)
+    io_print(" moves=") io_print_i64(moves)
+    io_print(" opacity=") io_print_i64(changes)
+    io_print(" fallback=") io_print_i64(fallbacks)
     io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
@@ -38,6 +45,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
     fds[1] = PollFd { fd:stop,events:1 }
     var layers:Stack
+    let parts = XFixesCreateRegion(d,null,0)
+    defer XFixesDestroyRegion(d,parts)
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
@@ -61,7 +70,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
             report(frames,events,damages,rebuilds)
         }
         if (fds[0].ready & 56)!=0 { return 1 }
-        var dirty = Rect {}
+        var dirty = Repairs { screen:target.bounds }
+        var incremental = false
         var batch:i64 = 0
         var lost = false
         while batch<256 && XPending(d)>0 {
@@ -73,12 +83,22 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
             if e.kind==29 { lost = true break }
             if e.kind==base {
                 damages += 1
-                consume(d,&layers,&e,&dirty)
+                consume(d,&layers,&e,&dirty,parts)
             } else if e.kind==28 && e.detail==opacity {
+                for i in 0..layers.len {
+                    if layers.data[i].window==e.window { layers.data[i].pendingAlpha = true incremental = true break }
+                }
+            } else if e.kind==shapeBase && shapeOpcode>0 {
+                e.detail = e.window
+                invalidate(&layers,&e)
                 structural = true
             } else if e.kind==12 {
-                dirty = target.bounds
+                add(&dirty,target.bounds)
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
+                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure) {
+                    incremental = true
+                    continue
+                }
                 if e.kind==17 || e.kind==18 || e.kind==21 || e.kind==22 {
                     invalidate(&layers,&e)
                 }
@@ -95,11 +115,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
             if !rebuild(d,root,overlay,&layers,opacity) { return 1 }
             rebuilds += 1
             structural = false
-            dirty = target.bounds
-        }
-        dirty = clip(dirty,target.bounds)
-        if valid(dirty) {
-            paint(d,&target,&layers,dirty)
+            dirty = Repairs { screen:target.bounds }
+            add(&dirty,target.bounds)
+        } else if incremental { applyChanges(d,&layers,opacity,&dirty) }
+        if dirty.len>0 {
+            for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i]) }
+            XSync(d,0)
             frames += 1
             if frames==1 {
                 if errors!=0 { return 1 }

@@ -23,20 +23,48 @@ fn resize(d:Display,overlay:Xid,t:*Target) -> bool {
     return true
 }
 
+var pixels:i64 = 0
+var directCopies:i64 = 0
+var repairs:i64 = 0
+
 fn paint(d:Display,t:*Target,layers:*Stack,r:Rect) {
     let w = (r.right-r.x) as u32
     let h = (r.bottom-r.y) as u32
-    var black = Color { alpha:65535 }
-    XRenderFillRectangle(d,1,t.back,&black,r.x,r.y,w,h)
-    for i in 0..layers.len {
+    repairs += 1
+    pixels += (w as i64)*(h as i64)
+    var first:i64 = 0
+    var clearArea = true
+    var top = true
+    for i in 0..layers.len rev {
+        let l = layers.data[i]
+        if l.alpha==0 || !valid(clip(l.bounds,r)) { continue }
+        if opaque(l) && contains(l.bounds,r) {
+            // The back buffer is scratch, never a source of retained pixels.
+            if top {
+                XRenderComposite(d,1,l.picture,0,t.front,r.x-l.bounds.x,r.y-l.bounds.y,0,0,r.x,r.y,w,h)
+                directCopies += 1
+                return
+            }
+            first = i
+            clearArea = false
+            break
+        }
+        top = false
+    }
+    if clearArea {
+        var black = Color { alpha:65535 }
+        XRenderFillRectangle(d,1,t.back,&black,r.x,r.y,w,h)
+    }
+    for i in first..layers.len {
         let layer = layers.data[i]
         let b = layer.bounds
         let q = clip(b,r)
-        if valid(q) {
-            XRenderComposite(d,3,layer.picture,layer.mask,t.back,q.x-b.x,q.y-b.y,0,0,
+        if layer.alpha!=0 && valid(q) {
+            var op:i32 = 3
+            if opaque(layer) { op = 1 }
+            XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-b.x,q.y-b.y,0,0,
                 q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
         }
     }
     XRenderComposite(d,1,t.back,0,t.front,r.x,r.y,0,0,r.x,r.y,w,h)
-    XSync(d,0)
 }

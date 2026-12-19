@@ -4,7 +4,7 @@ import std.io
 
 // Every run has a private PID namespace. Even a trapped or wedged session
 // loses its whole process tree and tmpfs when the namespace exits.
-fn isolate(mode:Arg,server:Arg) -> bool {
+fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     io_print("Testing ") io_println(mode)
     var cm:Arg = "build/lopix-composite"
     var observer:Arg = "build/observer"
@@ -14,6 +14,7 @@ fn isolate(mode:Arg,server:Arg) -> bool {
         observer = "build/strict/observer"
         session = "build/strict/session"
     }
+    if fixture!=null { cm = fixture }
     let base = ["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session","--clearenv",
         "--ro-bind","/usr","/usr","--ro-bind","/etc","/etc","--symlink","usr/bin","/bin",
         "--symlink","usr/lib","/lib","--symlink","usr/lib64","/lib64","--dev","/dev","--proc","/proc",
@@ -34,9 +35,9 @@ fn isolate(mode:Arg,server:Arg) -> bool {
             "--ro-bind","../lopix-server/build/test-latency_live","/work/build/test-latency_live",
             "--","timeout","40","build/test-compositor_live","/fixtures/xcompmgr"]
         for arg in clients { args[n] = arg n += 1 }
-        if !command(args[..n+1],45) { return false }
+        if fixture==null && !command(args[..n+1],45) { return false }
         n -= 3
-        let latency = ["120","build/test-latency_live","--refresh","144","--composited"]
+        let latency = ["120","build/test-latency_live","--refresh",rate,"--composited"]
         for arg in latency { args[n] = arg n += 1 }
         return command(args[..n+1],125)
     }
@@ -51,17 +52,30 @@ fn isolate(mode:Arg,server:Arg) -> bool {
 fn main(argc:i64,argv:**u8) -> i64 {
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
+    if argc==4 && strcmp(argv[1],"compare")==0 {
+        let fixtures = [argv[2] as Arg,"build/lopix-composite",argv[3] as Arg]
+        for rate in ["144","240"] {
+            for trial in 0..3 {
+                for i in 0..3 {
+                    let fixture = fixtures[(i+trial)%3]
+                    io_print("Fixture ") io_println(fixture)
+                    if !isolate("live",server,fixture,rate) { return 1 }
+                }
+            }
+        }
+        return 0
+    }
     if argc==2 {
-        if (strcmp(argv[1],"wm")==0 || strcmp(argv[1],"live")==0) && isolate(argv[1],server) { return 0 }
+        if (strcmp(argv[1],"wm")==0 || strcmp(argv[1],"live")==0) && isolate(argv[1],server,null,"144") { return 0 }
         return 1
     }
     var ran = false
     if access(server,1)==0 {
-        if !isolate("lopix",server) { return 1 }
+        if !isolate("lopix",server,null,null) { return 1 }
         ran = true
     } else { io_println("Skipping Lopix (missing executable)") }
     if access("/usr/bin/Xvfb",1)==0 {
-        if !isolate("xvfb",server) { return 1 }
+        if !isolate("xvfb",server,null,null) { return 1 }
         ran = true
     } else { io_println("Skipping Xvfb (missing executable)") }
     if !ran { return 1 }
