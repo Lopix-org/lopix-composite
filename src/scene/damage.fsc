@@ -111,7 +111,8 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs) {
             layers.data[i].bounds = destination
             layers.data[i].destination = Rect {}
             if !contains(old,destination) {
-                repairMove(p,old,destination)
+                add(p,destination)
+                exposeOld(p,old,destination)
             }
         }
         if !layers.data[i].pendingAlpha { continue }
@@ -129,17 +130,7 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs) {
 
 // Reconstruct the new footprint once. Only the uncovered strips of the
 // old footprint remain, even for a long sequence of intermediate moves.
-fn repairMove(p:*Repairs,old:Rect,destination:Rect) {
-    // Damage may already have queued the entire old footprint. The
-    // destination and strips together reconstruct every pixel in it.
-    // Keep partially outside repairs, including damage to other layers.
-    for j in 0..p.len rev {
-        if contains(old,p.items[j]) {
-            p.len -= 1
-            p.items[j] = p.items[p.len]
-        }
-    }
-    add(p,destination)
+fn exposeOld(p:*Repairs,old:Rect,destination:Rect) {
     let q = clip(old,destination)
     if !valid(q) { add(p,old) return }
     add(p,Rect { x:old.x,y:old.y,right:old.right,bottom:q.y })
