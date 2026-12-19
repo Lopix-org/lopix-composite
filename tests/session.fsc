@@ -224,6 +224,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if !observe("managed") { return 9 }
     } else {
         if !observe("composite") || !counters(cm,pipe[1]) { return 10 }
+        if !realWindow() { return 16 }
         if xvfb {
             if !secondScreen() { return 11 }
             for i in 0..6 {
@@ -247,4 +248,12 @@ fn lastCounter(log:Arg,key:Arg) -> i64 {
         pos = strstr(pos+1,key)
     }
     return value
+}
+
+fn realWindow() -> bool {
+    let args = ["xmessage","-title","regions","-geometry","100x60+20+300","-bg","#00ff00","regions",null as Arg]
+    let pid = spawn(args[..],-1,"/tmp/app")
+    if pid<=0 || !observe("app") { dump("/tmp/app") return false }
+    var status:i32
+    return kill(pid,15)==0 && waitpid(pid,&status,0)==pid && status==15
 }

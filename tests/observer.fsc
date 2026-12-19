@@ -39,14 +39,19 @@ extern "libX11.so.6" fn XCreateColormap(d:Display,w:Xid,v:*u8,alloc:i32) -> Xid
 extern "libX11.so.6" fn XCreateWindow(d:Display,p:Xid,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,kind:u32,v:*u8,mask:u64,a:*Settings) -> Xid
 
 fn translucent(d:Display,root:Xid,x:i32,y:i32) -> Xid {
+    return argb(d,root,x,y,1)
+}
+
+fn argb(d:Display,root:Xid,x:i32,y:i32,bypass:i32) -> Xid {
     var v:VisualInfo
     if XMatchVisualInfo(d,0,32,4,&v)==0 { return 0 }
-    var a = Settings { bypass:1,background:0x80000080,colormap:XCreateColormap(d,root,v.visual,0) }
+    var a = Settings { bypass:bypass,background:0x80000080,colormap:XCreateColormap(d,root,v.visual,0) }
     // CWBackPixel | CWBorderPixel | CWOverrideRedirect | CWColormap
     return XCreateWindow(d,root,x,y,100,100,0,32,1,v.visual,8714,&a)
 }
 
 fn stackTest(d:Display,root:Xid,red:Xid) -> i64 {
+    if !regionTests(d,root) { return 52 }
     if !coverageTest(d,root,red) { return 44 }
     let blue = translucent(d,root,30,30)
     if blue==0 { return 5 }
@@ -164,9 +169,18 @@ fn main(argc:i64,argv:**u8) -> i64 {
     defer XCloseDisplay(d)
     let root = XRootWindow(d,XDefaultScreen(d))
     if strcmp(argv[1],"probe")==0 { return 0 }
+    if strcmp(argv[1],"app")==0 {
+        var app:Xid
+        for i in 0..150 {
+            if countMessages(d,root,&app)<0 { return 53 }
+            if app!=0 { return appTest(d,root,app) }
+            os_sleep_ms(10)
+        }
+        return 54
+    }
     if strcmp(argv[1],"messages")==0 {
         for i in 0..300 {
-            let n = countMessages(d,root)
+            let n = countMessages(d,root,null)
             if n==12 { return 0 }
             os_sleep_ms(5)
         }
@@ -249,7 +263,7 @@ fn opacityTest(d:Display,root:Xid,red:Xid,blue:Xid) -> bool {
 
 extern "libX11.so.6" fn XFetchName(d:Display,w:Xid,name:**u8) -> i32
 
-fn countMessages(d:Display,root:Xid) -> i64 {
+fn countMessages(d:Display,root:Xid,app:*Xid) -> i64 {
     XGrabServer(d)
     defer { XUngrabServer(d) XSync(d,0) }
     var parent:Xid
@@ -264,6 +278,7 @@ fn countMessages(d:Display,root:Xid) -> i64 {
         var name:*u8
         if XGetWindowAttributes(d,children[i],&a)!=0 && a.mapped==2 && XFetchName(d,children[i],&name)!=0 && name!=null {
             if strcmp(name,"churn")==0 { found += 1 }
+            if app!=null && strcmp(name,"regions")==0 { app[0] = children[i] }
             XFree(name)
         }
     }
@@ -306,4 +321,236 @@ fn coverageTest(d:Display,root:Xid,red:Xid) -> bool {
     if !expect(d,root,150,100,0x0000ff) { return false }
     XDestroyWindow(d,cover)
     return expect(d,root,150,100,0xff0000) && expect(d,root,300,100,0)
+}
+
+extern "libXext.so.6" fn XShapeCombineRectangles(d:Display,w:Xid,kind:i32,x:i32,y:i32,r:*Rectangle,n:i32,op:i32,order:i32)
+extern "libXext.so.6" fn XShapeCombineMask(d:Display,w:Xid,kind:i32,x:i32,y:i32,mask:Xid,op:i32)
+
+fn probeShape(d:Display,w:Xid) -> bool {
+    var opcode:i32
+    var base:i32
+    var err:i32
+    if XQueryExtension(d,"SHAPE",&opcode,&base,&err)==0 { io_println("SHAPE unavailable") return false }
+    XShapeSelectInput(d,w,1)
+    var bars = [Rectangle { width:20,height:100 },Rectangle { x:80,width:20,height:100 }]
+    XShapeCombineRectangles(d,w,0,0,0,&bars[0],2,0,0)
+    var n:i32
+    var order:i32
+    let rects = XShapeGetRectangles(d,w,0,&n,&order)
+    defer XFree(rects as *u8)
+    var bounding:i32
+    var clipped:i32
+    var x:i32
+    var y:i32
+    var width:u32
+    var height:u32
+    let ok = XShapeQueryExtents(d,w,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)
+    var notified = false
+    while XPending(d)>0 {
+        var e:Event
+        XNextEvent(d,&e)
+        if e.kind==base && e.window==w { notified = true }
+    }
+    io_print("SHAPE set two bars, returned=") io_print_i64(n as i64)
+    io_print(" bounding=") io_print_i64(bounding as i64)
+    io_print(" notify=") io_print_i64(notified as i64) io_println("")
+    return ok!=0 && bounding!=0 && n==2 && notified
+}
+
+// Independent 8-bit premultiplied source-over reference. The property
+// mask scales each channel, including alpha, before blending.
+fn scale(c:u64,a:u64) -> u64 { return (c*a+127)/255 }
+fn over(src:u64,dst:u64,mask:u64) -> u64 {
+    let inverse = 255-scale(src>>24,mask)
+    var result:u64
+    for shift in [0u64,8u64,16u64] {
+        let s = scale((src>>shift)&255,mask)
+        let b = scale((dst>>shift)&255,inverse)
+        result |= (s+b)<<shift
+    }
+    return result
+}
+
+// Reject a wrong first observable update, even if later damage fixes it.
+// Each sample is a single root read from a separate connection.
+fn firstRow(view:Display,root:Xid,before:[3]u64,after:[3]u64) -> bool {
+    let start = os_clock_ns()
+    loop {
+        let image = XGetImage(view,root,40,40,81,1,4294967295,2)
+        if image==null { return false }
+        var old = true
+        var correct = true
+        var pixels:[3]u64
+        for i in 0..3 {
+            pixels[i] = XGetPixel(image,40*i as i32,0)&0xffffff
+            if pixels[i]!=before[i] { old = false }
+            if pixels[i]!=after[i] { correct = false }
+        }
+        XDestroyImage(image)
+        if correct { return true }
+        if !old || os_clock_ns()-start>1000000000 {
+            for i in 0..3 {
+                io_print("first row expected=") io_print_i64(after[i] as i64)
+                io_print(" got=") io_print_i64(pixels[i] as i64) io_println("")
+            }
+            return false
+        }
+    }
+}
+
+fn shapeTest(d:Display,view:Display,root:Xid,w:Xid,color:u64) -> bool {
+    let bg = 0xff0000u64
+    let plain = [bg,bg,bg]
+    let bars = [color,bg,color]
+    let center = [bg,color,bg]
+    if !probeShape(d,w) { return false }
+    XMapWindow(d,w)
+    XSync(d,0)
+    if !firstRow(view,root,plain,bars) { return false }
+    XMoveWindow(d,w,60,30)
+    XSync(d,0)
+    if !expect(view,root,40,40,bg) || !expect(view,root,70,40,color)
+        || !expect(view,root,120,40,bg) || !expect(view,root,150,40,color) { return false }
+    XMoveWindow(d,w,30,30)
+    XSync(d,0)
+    if !expect(view,root,40,40,color) || !expect(view,root,150,40,bg) { return false }
+    var middle = Rectangle { x:20,width:60,height:100 }
+    XShapeCombineRectangles(d,w,0,0,0,&middle,1,0,0)
+    XSync(d,0)
+    if !firstRow(view,root,bars,center) { return false }
+    XShapeCombineRectangles(d,w,0,0,0,null,0,0,0)
+    XSync(d,0)
+    if !firstRow(view,root,center,plain) { return false }
+    XShapeCombineMask(d,w,0,0,0,0,0)
+    XSync(d,0)
+    let full = [color,color,color]
+    if !firstRow(view,root,plain,full) { return false }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return firstRow(view,root,full,plain)
+}
+
+fn regionTests(d:Display,root:Xid) -> bool {
+    let view = XOpenDisplay(null)
+    if view==null { return false }
+    defer XCloseDisplay(view)
+    if !mixedChild(d,view,root) { return false }
+    let green = XCreateSimpleWindow(d,root,30,30,100,100,0,0,0xff00)
+    if !shapeTest(d,view,root,green,0xff00) { return false }
+    if !holeDamage(d,view,root) { return false }
+    let popup = translucent(d,root,30,30)
+    let atom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    var half:u64 = 0x80808080
+    XChangeProperty(d,popup,atom,6,32,0,&half,1)
+    if !shapeTest(d,view,root,popup,over(0x80000080,0xff0000,128)) { return false }
+    io_println("RGB and masked ARGB popup shapes passed")
+    let top = argb(d,root,30,30,0)
+    let child = XCreateSimpleWindow(d,top,25,0,55,90,0,0,0x80008000)
+    let nested = XCreateSimpleWindow(d,child,40,0,50,90,0,0,0x40404000)
+    XMapWindow(d,nested)
+    XMapWindow(d,child)
+    XMapWindow(d,top)
+    XSync(d,0)
+    let bg = 0xff0000u64
+    let blue = over(0x80000080,bg,255)
+    let lime = over(0x80008000,bg,255)
+    let yellow = over(0x40404000,bg,255)
+    if !firstRow(view,root,[bg,bg,bg],[blue,lime,blue]) || !expect(view,root,100,40,yellow) { return false }
+    let menu = translucent(d,root,30,30)
+    XChangeProperty(d,menu,atom,6,32,0,&half,1)
+    XMapWindow(d,menu)
+    XSync(d,0)
+    let base = [blue,lime,blue]
+    let covered = [over(0x80000080,blue,128),over(0x80000080,lime,128),over(0x80000080,blue,128)]
+    if !firstRow(view,root,base,covered) || !expect(view,root,100,40,over(0x80000080,yellow,128)) { return false }
+    XDestroyWindow(d,menu)
+    XSync(d,0)
+    if !firstRow(view,root,covered,base) || !expect(view,root,100,40,yellow) { return false }
+    XChangeProperty(d,top,atom,6,32,0,&half,1)
+    XSync(d,0)
+    if !expect(view,root,100,40,over(0x40404000,bg,128)) || !expect(view,root,80,40,over(0x80008000,bg,128)) { return false }
+    XDeleteProperty(d,top,atom)
+    XSync(d,0)
+    if !expect(view,root,100,40,yellow) { return false }
+    XMoveWindow(d,child,0,0)
+    XSync(d,0)
+    if !expect(view,root,40,40,lime) || !expect(view,root,100,40,blue) { return false }
+    XUnmapWindow(d,child)
+    XSync(d,0)
+    if !expect(view,root,40,40,blue) || !expect(view,root,80,40,blue) { return false }
+    XDestroyWindow(d,top)
+    XSync(d,0)
+    io_println("ARGB top level and nested children passed")
+    return firstRow(view,root,[blue,blue,blue],[bg,bg,bg])
+}
+
+fn appTest(d:Display,root:Xid,w:Xid) -> i64 {
+    var a:Attr
+    if XGetWindowAttributes(d,w,&a)==0 { return 55 }
+    let x = a.x+a.border
+    let y = a.y+a.border
+    // Read the actual toolkit allocation from the redirected drawable.
+    let pixmap = XCompositeNameWindowPixmap(d,w)
+    defer XFreePixmap(d,pixmap)
+    let image = XGetImage(d,pixmap,2+a.border,2+a.border,1,1,4294967295,2)
+    if image==null { return 56 }
+    let green = XGetPixel(image,0,0)&0xffffff
+    XDestroyImage(image)
+    if (green!=0x00ff00 && green!=0x00fe00) || !expect(d,root,x+2,y+2,green) || !expect(d,root,x+95,y+2,green) { return 56 }
+    let atom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    var half:u64 = 0x80808080
+    XChangeProperty(d,w,atom,6,32,0,&half,1)
+    var left = Rectangle { width:50,height:60 }
+    XShapeCombineRectangles(d,w,0,0,0,&left,1,0,0)
+    if !expect(d,root,x+2,y+2,over(0xff000000|green,0,128)) || !expect(d,root,x+95,y+2,0) { return 57 }
+    XShapeCombineMask(d,w,0,0,0,0,0)
+    XDeleteProperty(d,w,atom)
+    if !expect(d,root,x+95,y+2,green) || !expect(d,root,x+2,y+2,green) { return 58 }
+    io_println("xmessage shape and opacity passed")
+    return 0
+}
+
+fn mixedChild(d:Display,view:Display,root:Xid) -> bool {
+    let frame = XCreateSimpleWindow(d,root,30,30,120,120,0,0,0x00ff00)
+    let child = argb(d,frame,20,0,0)
+    XMapWindow(d,child)
+    XMapWindow(d,frame)
+    XSync(d,0)
+    if !firstRow(view,root,[0xff0000u64,0xff0000u64,0xff0000u64],[0xff00u64,128u64,128u64]) { return false }
+    let p = XCompositeNameWindowPixmap(d,frame)
+    defer XFreePixmap(d,p)
+    let image = XGetImage(d,p,40,40,1,1,4294967295,2)
+    if image==null { return false }
+    let pixel = XGetPixel(image,0,0)&0xffffff
+    XDestroyImage(image)
+    io_print("ARGB in RGB parent backing=") io_print_i64(pixel as i64) io_println("")
+    if pixel!=0x000080 || !expect(view,root,70,70,0x000080) { return false }
+    XUnmapWindow(d,child)
+    XSync(d,0)
+    if !expect(view,root,70,70,0x00ff00) { return false }
+    XDestroyWindow(d,frame)
+    XSync(d,0)
+    return expect(view,root,40,40,0xff0000)
+}
+
+// A write entirely inside a hole must survive the hidden-damage shortcut.
+// The border makes window-local and pixmap-local origins different.
+fn holeDamage(d:Display,view:Display,root:Xid) -> bool {
+    let lower = XCreateSimpleWindow(d,root,30,30,100,100,0,0,0x123456)
+    let upper = XCreateSimpleWindow(d,root,30,30,90,90,5,0xffffff,0x00ff00)
+    var bar = Rectangle { x:10,width:30,height:90 }
+    XShapeCombineRectangles(d,upper,0,0,0,&bar,1,0,0)
+    XMapWindow(d,lower)
+    XMapWindow(d,upper)
+    XSync(d,0)
+    if !expect(view,root,50,50,0x00ff00) || !expect(view,root,44,50,0x123456)
+        || !expect(view,root,74,50,0x00ff00) || !expect(view,root,75,50,0x123456) { return false }
+    XSetWindowBackground(d,lower,0x998877)
+    XClearArea(d,lower,48,48,5,5,0)
+    XSync(d,0)
+    if !expect(view,root,80,80,0x998877) || !expect(view,root,50,50,0x00ff00) { return false }
+    XDestroyWindow(d,upper)
+    XDestroyWindow(d,lower)
+    XSync(d,0)
+    return expect(view,root,50,50,0xff0000) && expect(view,root,80,80,0xff0000)
 }

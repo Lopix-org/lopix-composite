@@ -15,7 +15,7 @@ extensions = ["Composite >= 0.3", "DAMAGE", "RENDER >= 0.10", "XFIXES >= 2"]
 runner = "tests/run.fsc"
 session = "tests/session.fsc"
 observer = "tests/observer.fsc"
-tools = ["bubblewrap", "coreutils (timeout)"]
-servers = ["lopix-server (existing executable)", "Xvfb (xauth and xmessage)"]
+tools = ["bubblewrap", "coreutils (timeout)", "xmessage"]
+servers = ["lopix-server (existing executable)", "Xvfb (xauth)"]
 optional_wm = ["sonic-win", "dbus-run-session", "xprop", "Xvfb"]
 optional_live = ["lopix-server", "test-compositor_live", "test-latency_live"]

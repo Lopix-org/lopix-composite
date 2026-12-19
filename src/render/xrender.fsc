@@ -60,11 +60,24 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect) {
         let b = layer.bounds
         let q = clip(b,r)
         if layer.alpha!=0 && valid(q) {
-            var op:i32 = 3
-            if opaque(layer) { op = 1 }
-            XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-b.x,q.y-b.y,0,0,
-                q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+            if !layer.shaped { blend(d,t,layer,q) continue }
+            // SHAPE coordinates start inside the border. The named pixmap
+            // starts at the outside edge. Server region bands are disjoint.
+            for j in 0..(layer.count as i64) {
+                let a = layer.rectangles[j]
+                let x = b.x+layer.border+a.x as i32
+                let y = b.y+layer.border+a.y as i32
+                let part = clip(q,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
+                if valid(part) { blend(d,t,layer,part) }
+            }
         }
     }
     XRenderComposite(d,1,t.back,0,t.front,r.x,r.y,0,0,r.x,r.y,w,h)
+}
+
+fn blend(d:Display,t:*Target,layer:Layer,q:Rect) {
+    var op:i32 = 3
+    if opaque(layer) { op = 1 }
+    XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-layer.bounds.x,q.y-layer.bounds.y,0,0,
+        q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
 }

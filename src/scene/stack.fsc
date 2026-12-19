@@ -6,11 +6,22 @@ struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
 struct Layer {
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
+    shaped:bool, rectangles:*Rectangle, count:i32,
 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
 
+// Client-side region storage outlives moves, but not the layer. At
+// disconnect the server releases the other resources on its own.
+fn releaseShapes(layers:*Stack) {
+    for i in 0..layers.len {
+        let rects = layers.data[i].rectangles
+        if rects!=null { XFree(rects as *u8) }
+    }
+}
+
 fn releaseLayer(d:Display,layer:Layer) {
+    if layer.rectangles!=null { XFree(layer.rectangles as *u8) }
     if layer.damage!=0 { XDamageDestroy(d,layer.damage) }
     if layer.mask!=0 { XRenderFreePicture(d,layer.mask) }
     if layer.picture!=0 { XRenderFreePicture(d,layer.picture) }
@@ -73,6 +84,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
     if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return false }
     defer XFree(children as *u8)
     var next:Stack
+    defer releaseShapes(&next)
     // Open addressing, at most half full. Zero denotes an empty slot.
     var prior:[8192]i64
     for i in 0..layers.len {
@@ -109,10 +121,11 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
             layer.window = w
             layer.border = a.border
             let format = fmt as *PictureFormat
-            if shapeOpcode>0 && format.kind==1 && format.direct[7]==0 {
+            if shapeOpcode>0 {
                 XShapeSelectInput(d,w,1)
-                layer.rectangularRGB = unshaped(d,w)
-                if vanished { continue }
+                let rectangular = readShape(d,&layer)
+                layer.rectangularRGB = rectangular && format.kind==1 && format.direct[7]==0
+                if vanished { releaseLayer(d,layer) continue }
             }
             layer.pixmap = XCompositeNameWindowPixmap(d,w)
             layer.alpha = 65535
@@ -144,17 +157,25 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
     clear(d,layers)
     for i in 0..next.len { layers.data[i] = next.data[i] }
     layers.len = next.len
+    next.len = 0
     return true
 }
 
-fn unshaped(d:Display,w:Xid) -> bool {
+fn readShape(d:Display,l:*Layer) -> bool {
     var bounding:i32
     var clipped:i32
     var x:i32
     var y:i32
     var width:u32
     var height:u32
-    return XShapeQueryExtents(d,w,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)!=0 && bounding==0
+    if XShapeQueryExtents(d,l.window,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)==0 { return false }
+    if bounding==0 { return true }
+    // A zero-length bounding region hides every pixel, including borders.
+    l.shaped = true
+    var order:i32
+    l.rectangles = XShapeGetRectangles(d,l.window,0,&l.count,&order)
+    if l.rectangles==null { l.count = 0 }
+    return false
 }
 
 fn opaque(l:Layer) -> bool { return l.rectangularRGB && l.alpha==65535 }

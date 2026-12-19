@@ -45,6 +45,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
     fds[1] = PollFd { fd:stop,events:1 }
     var layers:Stack
+    defer releaseShapes(&layers)
     let parts = XFixesCreateRegion(d,null,0)
     defer XFixesDestroyRegion(d,parts)
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
@@ -88,7 +89,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool) -> i64 {
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingAlpha = true incremental = true break }
                 }
-            } else if e.kind==shapeBase && shapeOpcode>0 {
+            } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
                 structural = true

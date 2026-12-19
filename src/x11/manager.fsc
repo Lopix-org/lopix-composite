@@ -7,7 +7,7 @@ var damageError:i32 = -1
 fn recordError(d:Display,e:*Error) -> i32 {
     if importing!=0 && e.resource==importing && e.serial>=firstRequest {
         // Only requests against this root child during its synchronous import.
-        let shape = e.request as i32==shapeOpcode && (e.minor==5 || e.minor==6)
+        let shape = e.request as i32==shapeOpcode && (e.minor==5 || e.minor==6 || e.minor==8)
         let core = e.request==2 || e.request==3 || e.request==20
         let name = e.request as i32==compositeOpcode && e.minor==6
         if (e.code==3 && (core || name || shape)) || (e.code==9 && e.request==14) {
