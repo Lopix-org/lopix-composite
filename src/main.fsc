@@ -9,6 +9,8 @@ fn main(argc:i64,argv:**u8) -> i64 {
     var stats = false
     var query = false
     var basic = false
+    var backendReq:i32 = 0 // 0=xrender, 1=glx, 2=auto
+    var backendSet = false
     var profile = Profile { revision:1, fx:Effects { version:1, backdrop:0 } }
     var name:*u8 = null
     var i:i64 = 1
@@ -16,14 +18,23 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if strcmp(argv[i],"--stats")==0 && !stats { stats = true }
         else if strcmp(argv[i],"-n")==0 && !basic { basic = true }
         else if strcmp(argv[i],"--query")==0 && !query { query = true }
+        else if strcmp(argv[i],"--backend")==0 && !backendSet && i+1<argc {
+            i += 1
+            backendSet = true
+            if strcmp(argv[i],"xrender")==0 { backendReq = 0 }
+            else if strcmp(argv[i],"glx")==0 { backendReq = 1 }
+            else if strcmp(argv[i],"auto")==0 { backendReq = 2 }
+            else { io_println("Invalid backend. Use xrender, glx or auto.") return 2 }
+        }
         else if strcmp(argv[i],"--profile")==0 && profile.path==null && i+1<argc && argv[i+1][0]==47 {
             i += 1 profile.path = argv[i]
         } else if strcmp(argv[i],"--display")==0 && name==null && i+1<argc && argv[i+1][0]!=45 && argv[i+1][0]!=0 {
             i += 1 name = argv[i]
         }
         else if strcmp(argv[i],"--help")==0 && argc==2 {
-            io_println("lopix-composite [-n] [--display DISPLAY] [--stats] [--profile /FILE]")
+            io_println("lopix-composite [-n] [--display DISPLAY] [--stats] [--backend xrender|glx|auto] [--profile /FILE]")
             io_println("  -n  Basic composition without effects (default)")
+            io_println("  --backend  Rendering backend: xrender (default), glx, or auto (GLX with XRender fallback)")
             io_println("  --profile  Read v1 basic|slate or v2 effects profile at startup and on SIGHUP")
             io_println("lopix-composite --query [--display DISPLAY] | --version | --help")
             return 0
@@ -33,7 +44,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
         } else { io_println("Invalid arguments. Try --help.") return 2 }
         i += 1
     }
-    if query && (basic || stats || profile.path!=null) { io_println("--query accepts only --display") return 2 }
+    if query && (basic || stats || backendSet || profile.path!=null) { io_println("--query accepts only --display") return 2 }
     if profile.path!=null {
         var fx:Effects
         if !readProfileFx(profile.path,&fx) { return 1 }
@@ -60,5 +71,5 @@ fn main(argc:i64,argv:**u8) -> i64 {
     let overlay = openOverlay(d,root)
     defer XCompositeReleaseOverlayWindow(d,root)
     if overlay==0 || errors!=0 { io_println("Cannot initialize overlay") return 1 }
-    return run(d,root,overlay,base,stop,stats,&out,&profile)
+    return run(d,root,overlay,base,stop,stats,backendReq,&out,&profile)
 }

@@ -219,6 +219,10 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if !effects() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
+    if strcmp(argv[1],"backend-xvfb")==0 || strcmp(argv[1],"backend-fallback")==0 || strcmp(argv[1],"backend-lopix-hw")==0 {
+        if !backendEval(argv[1]) { dump(LOG) return 19 }
+        return 0
+    }
     let wm = strcmp(argv[1],"wm")==0
     let xvfb = strcmp(argv[1],"xvfb")==0
     if !host(strcmp(argv[1],"lopix")==0) { return 2 }
@@ -297,6 +301,7 @@ fn realWindow() -> bool {
 const PROFILE = "/tmp/profile"
 extern "libc.so.6" fn rename(from:Arg,to:Arg) -> i32
 extern "libc.so.6" fn unlink(path:Arg) -> i32
+extern "libc.so.6" fn close(fd:i32) -> i32
 extern "libc.so.6" fn mkfifo(path:Arg,mode:u32) -> i32
 
 fn replaceProfile(data:[]const u8) -> bool {
@@ -520,5 +525,93 @@ fn effects() -> bool {
     io_print(" move_steps=") io_print_i64(mSteps)
     io_print(" move_us=") io_print_i64(lastCounter(&buf," move_us="))
     io_println("")
+    return true
+}
+
+fn hostMode(kind:Arg) -> bool {
+    if strcmp(kind,"backend-lopix-hw")==0 {
+        let args = ["build/lopix-server",":73","--headless","--render-node","/dev/dri/renderD128","--no-reset","--width","640","--height","480","--auth-out",AUTH,null as Arg]
+        serverPid = spawn(args[..],-1,"/tmp/server")
+    } else if strcmp(kind,"backend-fallback")==0 {
+        if !cookie() { return false }
+        let args = ["Xvfb",":73","-extension","GLX","-auth",AUTH,"-nolisten","tcp","-noreset","-screen","0","640x480x24",null as Arg]
+        serverPid = spawn(args[..],-1,"/tmp/server")
+    } else {
+        return host(false)
+    }
+    if serverPid<=0 { return false }
+    let probe = ["./observer","probe",null as Arg]
+    for i in 0..150 {
+        os_sleep_ms(20)
+        if access(AUTH,4)==0 && finish(spawn(probe[..],-1,"/tmp/probe"),2,0) { return true }
+    }
+    io_println("private backend X server did not become ready")
+    dump("/tmp/server")
+    return false
+}
+
+fn runBackendTrial(backendArg:Arg,label:Arg,expectFallback:bool,expectBackend:Arg) -> bool {
+    let _ = unlink(LOG)
+    let _ = unlink(CLIENT)
+    var pipe:[2]i32
+    if pipe2(&pipe,524288)!=0 { return false }
+    defer os_close(pipe[0] as i64)
+    defer os_close(pipe[1] as i64)
+    let retained = ["./observer","retained",null as Arg]
+    let client = spawn(retained[..],pipe[0],CLIENT)
+    if client<=0 || !awaitText(CLIENT,"mapped") || !observe("baseline") { return false }
+    let args = [CM,"--display",":73","--backend",backendArg,"--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    if !observe("composite") {
+        let _ = kill(cm,15)
+        let _ = finish(cm,3,0)
+        return false
+    }
+    var buf:[8192]u8
+    if os_write(pipe[1] as i64,"a",1)!=1 || !awaitText(CLIENT,"burst") { return false }
+    os_sleep_ms(80)
+    if os_write(pipe[1] as i64,"p",1)!=1 || !awaitText(CLIENT,"patches") { return false }
+    os_sleep_ms(80)
+    if os_write(pipe[1] as i64,"f",1)!=1 || !awaitText(CLIENT,"attached") { return false }
+    if os_write(pipe[1] as i64,"m",1)!=1 || !awaitText(CLIENT,"moved") { return false }
+    if os_write(pipe[1] as i64,"r",1)!=1 || !awaitText(CLIENT,"raised") { return false }
+    os_sleep_ms(80)
+    if snapshot(cm,buf[..])<0 { return false }
+    if !realWindow() { return false }
+    if kill(cm,15)!=0 || !finish(cm,3,0) || !observe("released") { return false }
+    if os_write(pipe[1] as i64,"b",1)!=1 || !finish(client,3,0) { return false }
+    if load(LOG,buf[..])<=0 || strstr(&buf,"X error=")!=null || strstr(&buf," errors=0\n")==null { return false }
+    if strstr(&buf,expectBackend)==null { io_print("unexpected backend in log for ") io_println(label) return false }
+    if expectFallback && strstr(&buf,"glx backend unavailable; falling back to xrender")==null {
+        io_println("missing GLX fallback diagnostic")
+        return false
+    }
+    io_print("BACKEND ") io_print(label)
+    io_print(" frames=") io_print_i64(lastCounter(&buf,"frames="))
+    io_print(" pixels=") io_print_i64(lastCounter(&buf," pixels="))
+    io_print(" import_us=") io_print_i64(lastCounter(&buf," import_us="))
+    io_print(" copy_us=") io_print_i64(lastCounter(&buf," copy_us="))
+    io_print(" present_us=") io_print_i64(lastCounter(&buf," present_us="))
+    io_println("")
+    return true
+}
+
+fn backendEval(kind:Arg) -> bool {
+    if !hostMode(kind) { return false }
+    let bogus = [CM,"--display",":73","--backend","bogus",null as Arg]
+    if !finish(spawn(bogus[..],-1,null),3,2) { io_println("bogus backend did not exit 2") return false }
+    if strcmp(kind,"backend-xvfb")==0 {
+        if !runBackendTrial("xrender","xvfb-xrender",false,"backend=xrender") { return false }
+        if !runBackendTrial("glx","xvfb-glx",false,"backend=glx") { return false }
+        return true
+    }
+    let failArgs = [CM,"--display",":73","--backend","glx",null as Arg]
+    if !finish(spawn(failArgs[..],-1,"/tmp/glxfail"),4,1) {
+        io_println("missing GLX did not fail closed with exit 1")
+        dump("/tmp/glxfail")
+        return false
+    }
+    if !runBackendTrial("auto",kind,true,"backend=xrender") { return false }
     return true
 }

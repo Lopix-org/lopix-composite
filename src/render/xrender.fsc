@@ -30,6 +30,8 @@ var directCopies:i64 = 0
 var repairs:i64 = 0
 var shadowOps:i64 = 0
 var shadowUs:i64 = 0
+var copyUs:i64 = 0
+var presentUs:i64 = 0
 
 fn fillClip(d:Display,dst:Xid,c:*Color,area:Rect,r:Rect) {
     let q = clip(area,r)
@@ -69,6 +71,7 @@ fn drawShadow(d:Display,t:*Target,b:Rect,r:Rect,fx:Effects) {
 }
 
 fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
+    let tPaint0 = os_clock_ns()
     let w = (r.right-r.x) as u32
     let h = (r.bottom-r.y) as u32
     repairs += 1
@@ -84,6 +87,8 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
             if top {
                 XRenderComposite(d,1,l.picture,0,t.front,r.x-l.bounds.x,r.y-l.bounds.y,0,0,r.x,r.y,w,h)
                 directCopies += 1
+                let dtD = (os_clock_ns() - tPaint0) / 1000
+                if dtD > 0 { copyUs += dtD }
                 return
             }
             first = i
@@ -118,6 +123,8 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
         }
     }
     XRenderComposite(d,1,t.back,0,t.front,r.x,r.y,0,0,r.x,r.y,w,h)
+    let dtP = (os_clock_ns() - tPaint0) / 1000
+    if dtP > 0 { copyUs += dtP }
 }
 
 fn blend(d:Display,t:*Target,layer:Layer,q:Rect) {

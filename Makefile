@@ -23,11 +23,13 @@ check: compiler
 	$(FICSHC) $(TESTFLAGS) --check tests/run.fsc
 test: all $(TOOLS)
 	build/run
-.PHONY: test-controls test-effects
+.PHONY: test-controls test-effects test-backend
 test-controls: all $(TOOLS)
 	build/run controls
 test-effects: all $(TOOLS)
 	build/run effects
+test-backend: all $(TOOLS)
+	build/run backend
 strict: check | build
 	mkdir -p build/strict
 	$(FICSHC) $(FLAGS) --memory=strict src/main.fsc -o build/strict/lopix-composite

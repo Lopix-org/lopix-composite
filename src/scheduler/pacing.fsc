@@ -5,6 +5,7 @@ import x11.manager
 import scene.stack
 import scene.damage
 import render.xrender
+import render.glx
 import std.io
 import std.os
 
@@ -30,6 +31,7 @@ fn stopDescriptor() -> i32 {
 
 extern "libc.so.6" fn read(fd:i32,buf:*u32,n:u64) -> i64
 
+var activeBackend:i32 = 0 // 0=xrender, 1=glx
 fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print("frames=") io_print_i64(frames)
     io_print(" events=") io_print_i64(events)
@@ -48,6 +50,15 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print(" fade_us=") io_print_i64(fadeUs)
     io_print(" move_steps=") io_print_i64(moveFrames)
     io_print(" move_us=") io_print_i64(moveUs)
+    if activeBackend==1 {
+        io_print(" backend=glx import_us=") io_print_i64(importUs + glxImportUs)
+        io_print(" copy_us=") io_print_i64(glxCopyUs)
+        io_print(" present_us=") io_print_i64(glxPresentUs)
+    } else {
+        io_print(" backend=xrender import_us=") io_print_i64(importUs)
+        io_print(" copy_us=") io_print_i64(copyUs)
+        io_print(" present_us=") io_print_i64(presentUs)
+    }
     io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
@@ -150,7 +161,7 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
     }
 }
 
-fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publisher,p:*Profile) -> i64 {
+fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i32,out:*Publisher,p:*Profile) -> i64 {
     var fds:[2]PollFd
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
     fds[1] = PollFd { fd:stop,events:1 }
@@ -164,6 +175,19 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
     // clients tearing down their own windows during session shutdown.
     var target = Target { backdrop:backdrop(p.id) }
     defer release(d,&target)
+    var glxTarget:GlxTarget
+    defer releaseGlx(d,&glxTarget)
+    activeBackend = 0
+    if backendReq==1 || backendReq==2 {
+        if initGlx(d,overlay,backdrop(p.id),&glxTarget) {
+            activeBackend = 1
+        } else if backendReq==1 {
+            io_println("Cannot initialize GLX backend")
+            return 1
+        } else {
+            io_println("glx backend unavailable; falling back to xrender")
+        }
+    }
     var structural = true
     var resized = true
     var frames:i64 = 0
@@ -184,6 +208,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
             else if info[0]==1 {
                 if reload(p) {
                     target.backdrop = backdrop(p.id)
+                    glxTarget.backdrop = backdrop(p.id)
                     publish(d,out,p)
                     if p.fx.reduced_motion { snapAnims(d,&layers,&dirty,p.fx) }
                     add(&dirty,target.bounds)
@@ -230,7 +255,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
         }
         if lost { break }
         if resized {
-            if !resize(d,overlay,&target) { return 1 }
+            if activeBackend==1 {
+                if !resizeGlx(d,overlay,&glxTarget) { return 1 }
+                target.bounds = glxTarget.bounds
+            } else {
+                if !resize(d,overlay,&target) { return 1 }
+            }
             resized = false
         }
         if structural {
@@ -242,9 +272,17 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
         } else if incremental { applyChanges(d,&layers,opacity,&dirty,p.fx) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
         if dirty.len>0 {
-            for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i],p.fx) }
-            XSync(d,0)
-            frames += 1
+            if activeBackend==1 {
+                paintGlx(d,&glxTarget,&layers,p.fx)
+                frames += 1
+            } else {
+                for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i],p.fx) }
+                let tSync0 = os_clock_ns()
+                XSync(d,0)
+                let dtSync = (os_clock_ns() - tSync0) / 1000
+                if dtSync > 0 { presentUs += dtSync }
+                frames += 1
+            }
             if frames==1 {
                 if errors!=0 { return 1 }
                 io_println("ready")

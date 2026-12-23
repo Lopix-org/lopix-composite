@@ -35,6 +35,7 @@ extern "libX11.so.6" fn XQueryTree(d:Display,w:Xid,root:*Xid,parent:*Xid,childre
 extern "libX11.so.6" fn XFree(p:*u8) -> i32
 extern "libX11.so.6" fn XCreatePixmap(d:Display,w:Xid,width:u32,height:u32,depth:u32) -> Xid
 extern "libX11.so.6" fn XFreePixmap(d:Display,p:Xid) -> i32
+extern "libX11.so.6" fn XVisualIDFromVisual(v:*u8) -> u64
 extern "libXcomposite.so.1" fn XCompositeQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
 extern "libXcomposite.so.1" fn XCompositeRedirectSubwindows(d:Display,w:Xid,mode:i32)
 extern "libXcomposite.so.1" fn XCompositeUnredirectSubwindows(d:Display,w:Xid,mode:i32)

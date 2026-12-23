@@ -1,12 +1,13 @@
 import x11.api
 import x11.manager
 import std.io
+import std.os
 
 struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
 struct Layer {
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
-    shaped:bool, rectangles:*Rectangle, count:i32,
+    shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
     animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
     moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
 }
@@ -88,6 +89,7 @@ fn slot(w:Xid) -> i64 { return ((w ^ (w>>13) ^ (w>>20)) % 8192) as i64 }
 
 // Serialize geometry changes. Disconnects can still retire a child mid-query.
 // Ungrab before painting. Named pixmaps then live independently of their windows.
+var importUs:i64 = 0
 fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
@@ -137,13 +139,18 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,n
             layer.window = w
             layer.border = a.border
             let format = fmt as *PictureFormat
+            layer.hasAlpha = format.kind==1 && format.direct[7]!=0
+            layer.visualId = XVisualIDFromVisual(a.visual)
             if shapeOpcode>0 {
                 XShapeSelectInput(d,w,1)
                 let rectangular = readShape(d,&layer)
                 layer.rectangularRGB = rectangular && format.kind==1 && format.direct[7]==0
                 if vanished { releaseLayer(d,layer) continue }
             }
+            let ti0 = os_clock_ns()
             layer.pixmap = XCompositeNameWindowPixmap(d,w)
+            let dtImp = (os_clock_ns() - ti0) / 1000
+            if dtImp > 0 { importUs += dtImp }
             layer.alpha = 65535
             layer.maskAlpha = 65535
             if fadeMs>0 {
@@ -170,9 +177,12 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,n
             continue
         }
         if layer.picture==0 {
+            let ti1 = os_clock_ns()
             // The compositor owns both the named pixmap and its Damage ID.
             layer.damage = XDamageCreate(d,layer.pixmap,3)
             layer.picture = XRenderCreatePicture(d,layer.pixmap,fmt,0,null)
+            let dtImp1 = (os_clock_ns() - ti1) / 1000
+            if dtImp1 > 0 { importUs += dtImp1 }
         }
         updateMask(d,&layer,alpha)
         layer.pendingAlpha = false

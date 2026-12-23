@@ -30,9 +30,13 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     var n = base[..].len
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
+    }
+    if strcmp(mode,"backend-lopix-hw")==0 {
+        let hw = ["--ro-bind","/sys","/sys","--dev-bind","/dev/dri/renderD128","/dev/dri/renderD128"]
+        for arg in hw { args[n] = arg n += 1 }
     }
     if live {
         let clients = ["--ro-bind","../lopix-server/build/test-compositor_live","/work/build/test-compositor_live",
@@ -194,6 +198,20 @@ fn main(argc:i64,argv:**u8) -> i64 {
             }
             if access("/usr/bin/Xvfb",1)==0 {
                 if !isolate("effects-xvfb",server,null,null) { return 1 }
+                tested = true
+            }
+            if tested { return 0 }
+            return 1
+        }
+        if strcmp(argv[1],"backend")==0 {
+            var tested = false
+            if access("/usr/bin/Xvfb",1)==0 {
+                if !isolate("backend-xvfb",server,null,null) { return 1 }
+                if !isolate("backend-fallback",server,null,null) { return 1 }
+                tested = true
+            }
+            if access(server,1)==0 && access("/dev/dri/renderD128",0)==0 {
+                if !isolate("backend-lopix-hw",server,null,null) { return 1 }
                 tested = true
             }
             if tested { return 0 }
