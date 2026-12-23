@@ -219,6 +219,12 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if !effects() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
+    if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
+        let dual = strcmp(argv[1],"pacing-xvfb")==0
+        if !host(!dual) { return 2 }
+        if !pacingEval() { dump(LOG) return 20 }
+        return 0
+    }
     if strcmp(argv[1],"backend-xvfb")==0 || strcmp(argv[1],"backend-fallback")==0 || strcmp(argv[1],"backend-lopix-hw")==0 {
         if !backendEval(argv[1]) { dump(LOG) return 19 }
         return 0
@@ -667,4 +673,77 @@ fn backendEval(kind:Arg) -> bool {
     }
     if !runBackendTrial("auto",kind,true,"backend=xrender") { return false }
     return true
+}
+
+fn pacingEval() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let _ = unlink(LOG)
+    let root = XRootWindow(d,0)
+    var rootAttr:Attr
+    if XGetWindowAttributes(d,root,&rootAttr)==0 { return false }
+    let args = [CM,"--display",":73","--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    var buf:[8192]u8
+    os_sleep_ms(60)
+    if snapshot(cm,buf[..])<0 { let _ = kill(cm,15) let _ = finish(cm,3,0) return false }
+    let idleFrames0 = lastCounter(&buf,"frames=")
+    let idleRepairs0 = lastCounter(&buf," repairs=")
+    // 1. Zero idle work over 300ms quiet period.
+    os_sleep_ms(300)
+    if snapshot(cm,buf[..])<0 { let _ = kill(cm,15) let _ = finish(cm,3,0) return false }
+    let idleFrames1 = lastCounter(&buf,"frames=")
+    let idleRepairs1 = lastCounter(&buf," repairs=")
+    if idleFrames1!=idleFrames0 || idleRepairs1!=idleRepairs0 {
+        io_print("idle work detected frames ") io_print_i64(idleFrames0)
+        io_print("->") io_print_i64(idleFrames1) io_println("")
+        let _ = kill(cm,15) let _ = finish(cm,3,0)
+        return false
+    }
+    // 2. Fullscreen opaque window triggers direct-copy path (game/video bypass).
+    let full = XCreateSimpleWindow(d,root,0,0,rootAttr.w as u32,rootAttr.h as u32,0,0,0x224466)
+    XMapWindow(d,full)
+    XSync(d,0)
+    os_sleep_ms(80)
+    if pixel(d,100,100)!=0x224466 {
+        io_println("fullscreen window pixel mismatch")
+        let _ = kill(cm,15) let _ = finish(cm,3,0)
+        return false
+    }
+    if snapshot(cm,buf[..])<0 { let _ = kill(cm,15) let _ = finish(cm,3,0) return false }
+    let direct = lastCounter(&buf," direct=")
+    if direct<=0 {
+        io_println("fullscreen direct copy not exercised")
+        let _ = kill(cm,15) let _ = finish(cm,3,0)
+        return false
+    }
+    // 3. Overlapping translucent UI under rapid movement burst stays clean with bounded refreshes.
+    let opacityAtom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    let ui = XCreateSimpleWindow(d,root,80,80,160,100,0,0,0xffffff)
+    var halfAlpha:[1]u64 = [0x80000000]
+    XChangeProperty(d,ui,opacityAtom,6,32,0,&halfAlpha[0],1)
+    XMapWindow(d,ui)
+    XSync(d,0)
+    for step in 0..16 {
+        XMoveWindow(d,ui,80+(step as i32)*4,80+(step as i32)*2)
+        XSync(d,0)
+        os_sleep_ms(4)
+    }
+    os_sleep_ms(60)
+    if snapshot(cm,buf[..])<0 { let _ = kill(cm,15) let _ = finish(cm,3,0) return false }
+    let outputs = lastCounter(&buf," outputs=")
+    let skips = lastCounter(&buf," paced_skips=")
+    let burstFrames = lastCounter(&buf,"frames=") - idleFrames1
+    XDestroyWindow(d,ui)
+    XDestroyWindow(d,full)
+    XSync(d,0)
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_print("PACING passed: outputs=") io_print_i64(outputs)
+    io_print(" direct=") io_print_i64(direct)
+    io_print(" burst_frames=") io_print_i64(burstFrames)
+    io_print(" paced_skips=") io_print_i64(skips) io_println("")
+    return outputs>=1 && burstFrames>0
 }

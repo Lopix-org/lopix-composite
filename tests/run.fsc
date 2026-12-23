@@ -3,6 +3,7 @@ import process
 import control.profile
 import scene.stack
 import scene.damage
+import scheduler.pacing
 import std.io
 
 // Every run has a private PID namespace. Even a trapped or wedged session
@@ -30,7 +31,7 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     var n = base[..].len
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -164,10 +165,46 @@ fn checkBlur() -> bool {
     return covered(&occ,2,Rect { x:100,y:100,right:190,bottom:160 })
 }
 
+fn checkPacing() -> bool {
+    // Mixed-refresh dual outputs: 60 Hz left [0..1920], 144 Hz right [1920..3840].
+    var p:OutputPacer
+    let left = Rect { x:0,y:0,right:1920,bottom:1080 }
+    let right = Rect { x:1920,y:0,right:3840,bottom:1080 }
+    if !setPacerOutput(&p,0,left,60000) || !setPacerOutput(&p,1,right,144000) { return false }
+    if p.count!=2 || pacerTimeoutMs(&p,0)!=-1 { return false } // idle => infinite wait (-1)
+    let leftDmg = Rect { x:10,y:10,right:100,bottom:100 }
+    let rightDmg = Rect { x:2000,y:10,right:2100,bottom:100 }
+    var leftPresents:i64 = 0
+    var rightPresents:i64 = 0
+    // Sustained 2ms damage bursts over 50ms -> 60Hz <= 4 presents, 144Hz <= 8 presents.
+    for step in 0..25 {
+        let now = (step as i64) * 2000000 + 1000000
+        if pacerShouldPresent(&p,leftDmg,now) {
+            pacerMarkPresented(&p,leftDmg,now)
+            leftPresents += 1
+        }
+        if pacerShouldPresent(&p,rightDmg,now) {
+            pacerMarkPresented(&p,rightDmg,now)
+            rightPresents += 1
+        }
+    }
+    if leftPresents>4 || leftPresents<2 { return false }
+    if rightPresents>8 || rightPresents<5 { return false }
+    if p.slots[0].skipped<=0 || p.slots[1].skipped<=0 { return false }
+    // Verify pending timeout stays bounded (no busy spin) and clears once presented.
+    let tNow = 50000000i64
+    let _ = pacerShouldPresent(&p,leftDmg,tNow)
+    let waitMs = pacerTimeoutMs(&p,tNow)
+    if waitMs<=0 || waitMs>50 { return false }
+    pacerMarkPresented(&p,leftDmg,tNow + 20000000)
+    return !pacerHasPending(&p) && pacerTimeoutMs(&p,tNow + 20000000)==-1
+}
+
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }
+    if !checkPacing() { io_println("pacing regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
     // Follow up a rotation at the shortest deadline. Balance both
@@ -251,6 +288,19 @@ fn main(argc:i64,argv:**u8) -> i64 {
             }
             if access("/usr/bin/Xvfb",1)==0 {
                 if !isolate("effects-xvfb",server,null,null) { return 1 }
+                tested = true
+            }
+            if tested { return 0 }
+            return 1
+        }
+        if strcmp(argv[1],"pacing")==0 {
+            var tested = false
+            if access(server,1)==0 {
+                if !isolate("pacing-lopix",server,null,null) { return 1 }
+                tested = true
+            }
+            if access("/usr/bin/Xvfb",1)==0 {
+                if !isolate("pacing-xvfb",server,null,null) { return 1 }
                 tested = true
             }
             if tested { return 0 }

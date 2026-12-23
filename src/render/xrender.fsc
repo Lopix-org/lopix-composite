@@ -4,7 +4,7 @@ import scene.stack
 import scene.damage
 import std.os
 
-struct Target { front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
+struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
 fn releaseBlur(d:Display,t:*Target) {
     if t.blurPic!=0 { XRenderFreePicture(d,t.blurPic); t.blurPic = 0 }
     if t.blurBuf!=0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0 }
@@ -24,6 +24,7 @@ fn resize(d:Display,overlay:Xid,t:*Target) -> bool {
     let fmt = XRenderFindVisualFormat(d,a.visual)
     if fmt==null { return false }
     release(d,t)
+    t.overlay = overlay
     t.bounds = Rect { right:a.w,bottom:a.h }
     t.blurFmt = fmt
     t.depth = a.depth as u32
@@ -45,10 +46,10 @@ var copyUs:i64 = 0
 var presentUs:i64 = 0
 
 fn ensureBlurScratch(d:Display,t:*Target,w:i32,h:i32) -> bool {
-    if w<=0 || h<=0 || t.buffer==0 || t.blurFmt==null { return false }
+    if w<=0 || h<=0 || t.overlay==0 || t.blurFmt==null { return false }
     if t.blurPic!=0 && t.blurW>=w && t.blurH>=h { return true }
     releaseBlur(d,t)
-    t.blurBuf = XCreatePixmap(d,t.buffer,w as u32,h as u32,t.depth)
+    t.blurBuf = XCreatePixmap(d,t.overlay,w as u32,h as u32,t.depth)
     if t.blurBuf==0 { return false }
     t.blurPic = XRenderCreatePicture(d,t.blurBuf,t.blurFmt,0,null)
     if t.blurPic==0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0; return false }

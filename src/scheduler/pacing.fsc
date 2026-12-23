@@ -19,6 +19,163 @@ var fadeFrames:i64 = 0
 var fadeUs:i64 = 0
 var moveFrames:i64 = 0
 var moveUs:i64 = 0
+var pacedSkips:i64 = 0
+var activeOutputs:i64 = 1
+
+const MAX_OUTPUTS = 16
+const DEFAULT_PERIOD_NS = 16666666i64 // 60 Hz fallback
+
+struct XRRModeInfo {
+    id:u64, width:u32, height:u32, dotClock:u64,
+    hSyncStart:u32, hSyncEnd:u32, hTotal:u32, hSkew:u32,
+    vSyncStart:u32, vSyncEnd:u32, vTotal:u32, _pad:u32,
+    name:*const u8, nameLength:u32, _pad2:u32, modeFlags:u64,
+}
+struct XRRScreenResources {
+    timestamp:u64, configTimestamp:u64,
+    ncrtc:i32, _pad:i32, crtcs:*u64,
+    noutput:i32, _pad2:i32, outputs:*u64,
+    nmode:i32, _pad3:i32, modes:*XRRModeInfo,
+}
+struct XRRCrtcInfo {
+    timestamp:u64, x:i32, y:i32, width:u32, height:u32,
+    mode:u64, rotation:u16, _pad:[3]u16, noutput:i32, _pad2:i32, outputs:*u64,
+}
+extern "libXrandr.so.2" fn XRRGetScreenResourcesCurrent(d:Display,w:Xid) -> *XRRScreenResources
+extern "libXrandr.so.2" fn XRRFreeScreenResources(res:*XRRScreenResources)
+extern "libXrandr.so.2" fn XRRGetCrtcInfo(d:Display,res:*XRRScreenResources,crtc:u64) -> *XRRCrtcInfo
+extern "libXrandr.so.2" fn XRRFreeCrtcInfo(info:*XRRCrtcInfo)
+
+struct OutputSlot {
+    bounds:Rect, refresh_millihz:i64, period_ns:i64, last_present_ns:i64,
+    presented:i64, skipped:i64, pending:bool,
+}
+struct OutputPacer { count:i64, slots:[MAX_OUTPUTS]OutputSlot }
+
+fn rateToPeriodNs(millihz:i64) -> i64 {
+    if millihz < 20000 || millihz > 1000000 { return DEFAULT_PERIOD_NS }
+    let p = 1000000000000i64 / millihz
+    if p < 1000000 { return 1000000 }
+    if p > 50000000 { return 50000000 }
+    return p
+}
+
+fn initPacer(p:*OutputPacer, fallback:Rect) {
+    *p = OutputPacer { count:1 }
+    p.slots[0] = OutputSlot { bounds:fallback, refresh_millihz:60000, period_ns:DEFAULT_PERIOD_NS }
+}
+
+fn setPacerOutput(p:*OutputPacer, idx:i64, bounds:Rect, millihz:i64) -> bool {
+    if p==null || idx<0 || idx>=MAX_OUTPUTS || !valid(bounds) { return false }
+    p.slots[idx] = OutputSlot { bounds:bounds, refresh_millihz:millihz, period_ns:rateToPeriodNs(millihz) }
+    if idx+1 > p.count { p.count = idx+1 }
+    return true
+}
+
+fn modeRefreshMillihz(res:*XRRScreenResources, modeId:u64) -> i64 {
+    if res==null || modeId==0 || res.modes==null { return 60000 }
+    for i in 0..(res.nmode as i64) {
+        let m = &res.modes[i]
+        if m.id!=modeId { continue }
+        let ht = m.hTotal as i64
+        let vt = m.vTotal as i64
+        if m.dotClock==0 || ht<=0 || vt<=0 { return 60000 }
+        var num = (m.dotClock as i64) * 1000
+        var den = ht * vt
+        if (m.modeFlags & 16)!=0 { num *= 2 }
+        if (m.modeFlags & 32)!=0 { den *= 2 }
+        let hz = (num + den/2) / den
+        if hz>=20000 && hz<=1000000 { return hz }
+        return 60000
+    }
+    return 60000
+}
+
+fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
+    initPacer(p,fallback)
+    if d==null || root==0 { activeOutputs = 1 return }
+    let res = XRRGetScreenResourcesCurrent(d,root)
+    if res==null { activeOutputs = 1 return }
+    defer XRRFreeScreenResources(res)
+    var n:i64 = 0
+    if res.crtcs!=null {
+        for i in 0..(res.ncrtc as i64) {
+            if n>=MAX_OUTPUTS { break }
+            let info = XRRGetCrtcInfo(d,res,res.crtcs[i])
+            if info==null { continue }
+            if info.mode!=0 && info.width>0 && info.height>0 {
+                let b = Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 }
+                let mhz = modeRefreshMillihz(res,info.mode)
+                let _ = setPacerOutput(p,n,b,mhz)
+                n += 1
+            }
+            XRRFreeCrtcInfo(info)
+        }
+    }
+    if n==0 { initPacer(p,fallback) }
+    activeOutputs = p.count
+}
+
+fn pacerShouldPresent(p:*OutputPacer, r:Rect, nowNs:i64) -> bool {
+    if p==null || p.count<=0 { return true }
+    var touched = false
+    var ready = false
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if !valid(clip(r,s.bounds)) { continue }
+        touched = true
+        if s.last_present_ns==0 || nowNs - s.last_present_ns >= s.period_ns {
+            ready = true
+        }
+    }
+    if !touched { return true }
+    if ready { return true }
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if valid(clip(r,s.bounds)) {
+            s.pending = true
+            s.skipped += 1
+        }
+    }
+    pacedSkips += 1
+    return false
+}
+
+fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
+    if p==null || p.count<=0 { return }
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if valid(clip(r,s.bounds)) {
+            s.last_present_ns = nowNs
+            s.presented += 1
+            s.pending = false
+        }
+    }
+}
+
+fn pacerHasPending(p:*const OutputPacer) -> bool {
+    if p==null { return false }
+    for i in 0..p.count {
+        if p.slots[i].pending { return true }
+    }
+    return false
+}
+
+fn pacerTimeoutMs(p:*const OutputPacer, nowNs:i64) -> i32 {
+    if p==null { return -1 }
+    var best:i64 = -1
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if !s.pending { continue }
+        let rem = (s.last_present_ns + s.period_ns) - nowNs
+        if rem <= 0 { return 0 }
+        let ms = (rem + 999999) / 1000000
+        if best<0 || ms<best { best = ms }
+    }
+    if best < 0 { return -1 }
+    if best > 50 { return 50 }
+    return best as i32
+}
 
 fn stopDescriptor() -> i32 {
     // SIGHUP, SIGINT, SIGUSR1 and SIGTERM. Consume via poll so there is no check/sleep race.
@@ -65,6 +222,8 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
         io_print(" copy_us=") io_print_i64(copyUs)
         io_print(" present_us=") io_print_i64(presentUs)
     }
+    io_print(" outputs=") io_print_i64(activeOutputs)
+    io_print(" paced_skips=") io_print_i64(pacedSkips)
     io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
@@ -197,6 +356,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     }
     var structural = true
     var resized = true
+    var pacer:OutputPacer
+    var deferred = Repairs { screen:target.bounds }
     var frames:i64 = 0
     var events:i64 = 0
     var damages:i64 = 0
@@ -204,6 +365,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     loop {
         var timeout:i32 = -1
         if structural || XPending(d)>0 { timeout = 0 }
+        else if pacerHasPending(&pacer) { timeout = pacerTimeoutMs(&pacer,os_clock_ns()) }
         else if hasActiveAnim(&layers) { timeout = 8 }
         if poll(&fds[0],2,timeout)<0 { return 1 }
         let nowNs = os_clock_ns()
@@ -272,6 +434,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else {
                 if !resize(d,overlay,&target) { return 1 }
             }
+            refreshOutputs(d,root,target.bounds,&pacer)
+            deferred = Repairs { screen:target.bounds }
             resized = false
         }
         if structural {
@@ -283,12 +447,38 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         } else if incremental { applyChanges(d,&layers,opacity,blurAtom,&dirty,p.fx) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
+        // Merge any deferred repairs whose output interval is now due.
+        var ready = Repairs { screen:target.bounds }
+        if deferred.len>0 {
+            var stillDeferred = Repairs { screen:target.bounds }
+            for i in 0..deferred.len {
+                if pacerShouldPresent(&pacer,deferred.items[i],nowNs) {
+                    add(&ready,deferred.items[i])
+                } else {
+                    add(&stillDeferred,deferred.items[i])
+                }
+            }
+            deferred = stillDeferred
+        }
         if dirty.len>0 {
+            for i in 0..dirty.len {
+                if frames==0 || pacerShouldPresent(&pacer,dirty.items[i],nowNs) {
+                    add(&ready,dirty.items[i])
+                } else {
+                    add(&deferred,dirty.items[i])
+                }
+            }
+        }
+        if ready.len>0 {
             if activeBackend==1 {
                 paintGlx(d,&glxTarget,&layers,p.fx)
+                for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
                 frames += 1
             } else {
-                for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i],p.fx) }
+                for i in 0..ready.len {
+                    paint(d,&target,&layers,ready.items[i],p.fx)
+                    pacerMarkPresented(&pacer,ready.items[i],nowNs)
+                }
                 let tSync0 = os_clock_ns()
                 XSync(d,0)
                 let dtSync = (os_clock_ns() - tSync0) / 1000
