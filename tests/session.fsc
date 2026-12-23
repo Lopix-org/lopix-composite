@@ -501,7 +501,60 @@ fn effects() -> bool {
     XSync(d,0)
     os_sleep_ms(40)
     if pixel(d,80,70)!=0x00ff00 { io_println("reduced motion did not skip fade") return false }
-    // Malformed v2 reload must be rejected and keep revision 2.
+    // Enable region-aware blur (normal then low-power) and verify bounded cost counters.
+    let opacityAtom = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
+    let glass = XCreateSimpleWindow(d,XRootWindow(d,0),260,180,120,80,0,0,0xffffff)
+    var halfAlpha:[1]u64 = [0x80000000]
+    var blurReg:[4]u64 = [0,0,40,40]
+    XChangeProperty(d,glass,opacityAtom,6,32,0,&halfAlpha[0],1)
+    XChangeProperty(d,glass,blurAtom,6,32,0,&blurReg[0],4)
+    if !replaceProfile("v2 backdrop=basic shadow=0 shadow_alpha=0 fade_ms=0 move_ms=0 blur=8 power=normal reduced_motion=1\n"[..]) { return false }
+    let beforeNorm = load(LOG,buf[..])
+    if beforeNorm<0 || kill(cm,1)!=0 { return false }
+    var normOk = false
+    for _ in 0..100 {
+        os_sleep_ms(10)
+        if load(LOG,buf[..])>beforeNorm && strstr(&buf[beforeNorm],"reload applied")!=null { normOk = true break }
+    }
+    if !normOk { return false }
+    XMapWindow(d,glass)
+    XSync(d,0)
+    os_sleep_ms(60)
+    if snapshot(cm,buf[..])<0 { return false }
+    let normOps = lastCounter(&buf," blur_ops=")
+    let normRad = lastCounter(&buf," blur_radius=")
+    let normPass = lastCounter(&buf," blur_passes=")
+    let normPx = lastCounter(&buf," blur_pixels=")
+    if normOps<=0 || normRad!=8 || normPass!=2 || normPx<=0 || strstr(&buf," power=normal")==null {
+        io_print("normal blur counters bad ops=") io_print_i64(normOps)
+        io_print(" rad=") io_print_i64(normRad)
+        io_print(" pass=") io_print_i64(normPass)
+        io_print(" px=") io_print_i64(normPx) io_println("")
+        return false
+    }
+    if !replaceProfile("v2 backdrop=basic shadow=0 shadow_alpha=0 fade_ms=0 move_ms=0 blur=8 power=low reduced_motion=1\n"[..]) { return false }
+    let beforeLow = load(LOG,buf[..])
+    if beforeLow<0 || kill(cm,1)!=0 { return false }
+    var lowOk = false
+    for _ in 0..100 {
+        os_sleep_ms(10)
+        if load(LOG,buf[..])>beforeLow && strstr(&buf[beforeLow],"reload applied")!=null { lowOk = true break }
+    }
+    if !lowOk { return false }
+    os_sleep_ms(60)
+    if snapshot(cm,buf[..])<0 { return false }
+    let lowOps = lastCounter(&buf," blur_ops=")
+    let lowRad = lastCounter(&buf," blur_radius=")
+    let lowPass = lastCounter(&buf," blur_passes=")
+    if lowOps<=normOps || lowRad!=4 || lowPass!=1 || strstr(&buf," power=low")==null {
+        io_print("low blur counters bad ops=") io_print_i64(lowOps)
+        io_print(" rad=") io_print_i64(lowRad)
+        io_print(" pass=") io_print_i64(lowPass) io_println("")
+        return false
+    }
+    XDestroyWindow(d,glass)
+    // Malformed v2 reload must be rejected and keep revision 4.
     if !replaceProfile("v2 backdrop=basic shadow=99\n"[..]) { return false }
     let beforeBad = load(LOG,buf[..])
     if beforeBad<0 || kill(cm,1)!=0 { return false }
@@ -510,7 +563,7 @@ fn effects() -> bool {
         os_sleep_ms(10)
         if load(LOG,buf[..])>beforeBad && strstr(&buf[beforeBad],"reload rejected")!=null { rejected = true break }
     }
-    if !rejected || !query(":73",RM_QUERY) { return false }
+    if !rejected || !query(":73","version=2 capabilities=argb,opacity,backdrop,reduced_motion profile=basic revision=4 reload=sighup shadow=0 alpha=0 fade_ms=0 move_ms=0 reduced_motion=1\n") { return false }
     if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
     // No-compositor fallback: windows remain directly visible on root.
     if pixel(d,320,220)!=0x0044ff || pixel(d,80,70)!=0x00ff00 { return false }

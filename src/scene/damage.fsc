@@ -15,6 +15,50 @@ fn shadowBounds(b:Rect,fx:Effects) -> Rect {
     let off = rad/3
     return Rect { x:b.x-rad,y:b.y-rad+off,right:b.right+rad,bottom:b.bottom+rad+off }
 }
+fn expandRect(r:Rect,m:i32) -> Rect {
+    if m<=0 { return r }
+    return Rect { x:r.x-m,y:r.y-m,right:r.right+m,bottom:r.bottom+m }
+}
+fn blurRectRoot(l:*const Layer,idx:i64) -> Rect {
+    let br = l.blurRects[idx]
+    let b = l.bounds
+    return clip(b,Rect { x:b.x+br.x,y:b.y+br.y,right:b.x+br.right,bottom:b.y+br.bottom })
+}
+fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
+    var out = shadowBounds(l.bounds,fx)
+    let m = effectiveBlur(fx)
+    if m>0 && l.blurCount>0 {
+        for j in 0..l.blurCount {
+            let br = expandRect(blurRectRoot(l,j),m)
+            if valid(br) {
+                out = Rect { x:smaller(out.x,br.x),y:smaller(out.y,br.y),right:larger(out.right,br.right),bottom:larger(out.bottom,br.bottom) }
+            }
+        }
+    }
+    return out
+}
+// Expand damage to include any requested blur margin whose region intersects
+// an existing dirty rect, leaving unrelated regions untouched.
+fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
+    let m = effectiveBlur(fx)
+    if m<=0 || p.len==0 { return }
+    let initial = p.len
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
+        for j in 0..l.blurCount {
+            let region = clip(blurRectRoot(l,j),p.screen)
+            if !valid(region) { continue }
+            let margined = clip(expandRect(region,m),p.screen)
+            for k in 0..initial {
+                if valid(clip(p.items[k],margined)) {
+                    add(p,margined)
+                    break
+                }
+            }
+        }
+    }
+}
 
 const MAX_REPAIRS = 64
 struct Repairs { items:[MAX_REPAIRS]Rect, len:i64, screen:Rect, collapsed:bool }
@@ -118,18 +162,26 @@ fn queueMove(layers:*Stack,c:*Configure,moveMs:i32,nowNs:i64) -> bool {
     return false
 }
 
-fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs,fx:Effects) {
+fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,p:*Repairs,fx:Effects) {
     for i in 0..layers.len {
         let destination = layers.data[i].destination
         if valid(destination) {
-            let old = shadowBounds(layers.data[i].bounds,fx)
-            let destExp = shadowBounds(destination,fx)
+            let old = layerBounds(&layers.data[i],fx)
             layers.data[i].bounds = destination
             layers.data[i].destination = Rect {}
+            let destExp = layerBounds(&layers.data[i],fx)
             if !contains(old,destExp) || !contains(destExp,old) {
                 add(p,destExp)
                 exposeOld(p,old,destExp)
             }
+        }
+        if layers.data[i].pendingBlur {
+            layers.data[i].pendingBlur = false
+            let w = layers.data[i].window
+            beginImport(d,w)
+            let changed = readBlurRegion(d,w,blurAtom,&layers.data[i])
+            endImport()
+            if !vanished && changed { add(p,layerBounds(&layers.data[i],fx)) }
         }
         if !layers.data[i].pendingAlpha { continue }
         layers.data[i].pendingAlpha = false
@@ -139,9 +191,10 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs,fx:Effects) {
         endImport()
         if vanished || alpha==layers.data[i].alpha { continue }
         updateMask(d,&layers.data[i],alpha)
-        add(p,shadowBounds(layers.data[i].bounds,fx))
+        add(p,layerBounds(&layers.data[i],fx))
         changes += 1
     }
+    expandBlurDamage(layers,p,fx)
 }
 
 // Reconstruct the new footprint once. Only the uncovered strips of the

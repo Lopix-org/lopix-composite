@@ -71,7 +71,7 @@ fn checkRepairs(damaged:bool) -> bool {
     if damaged { add(&p,old) }
     else { exposed.right = next.x }
     add(&p,crossing)
-    applyChanges(null,&layers,0,&p,Effects { version:1 })
+    applyChanges(null,&layers,0,0,&p,Effects { version:1 })
     if p.len!=3 || p.collapsed { return false }
     var area:i32
     var found:[3]bool
@@ -112,9 +112,62 @@ fn checkV2Profile() -> bool {
     return nb.x==100 && nb.y==100 && nb.right==200 && nb.bottom==200
 }
 
+fn checkBlur() -> bool {
+    var fx:Effects
+    let normal = "v2 backdrop=slate blur=8 power=normal"[..]
+    if !parseV2(normal,&fx) || !blurEnabled(fx) || effectiveBlur(fx)!=8 || effectiveBlurPasses(fx)!=2 { return false }
+    let low = "v2 backdrop=slate blur=8 power=low"[..]
+    if !parseV2(low,&fx) || !blurEnabled(fx) || effectiveBlur(fx)!=4 || effectiveBlurPasses(fx)!=1 { return false }
+    let off = "v2 backdrop=basic blur=0 power=low"[..]
+    if !parseV2(off,&fx) || blurEnabled(fx) || effectiveBlur(fx)!=0 || effectiveBlurPasses(fx)!=0 { return false }
+    let bads = [
+        "v2 backdrop=basic blur=17"[..],
+        "v2 backdrop=basic blur=4 blur=8"[..],
+        "v2 backdrop=basic power=turbo"[..],
+        "v2 backdrop=basic power=low power=normal"[..],
+    ]
+    for b in bads { if parseV2(b,&fx) { return false } }
+    // Verify effect margins expand damage ONLY when touching a requested blur region.
+    let normFx = Effects { version:2, blur:8, low_power:false }
+    var layers = Stack { len:2 }
+    layers.data[0] = Layer { bounds:Rect { x:0,y:0,right:640,bottom:480 }, animAlpha:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
+    layers.data[1] = Layer { bounds:Rect { x:100,y:100,right:300,bottom:250 }, animAlpha:32768, alpha:65535, maskAlpha:32768, blurCount:1 }
+    layers.data[1].blurRects[0] = Rect { x:10,y:10,right:90,bottom:60 } // root: [110..190, 110..160]
+    let lb = layerBounds(&layers.data[1],normFx)
+    if lb.x!=100 || lb.y!=100 || lb.right!=300 || lb.bottom!=250 { return false }
+    layers.data[1].blurRects[0] = Rect { x:0,y:0,right:90,bottom:60 } // root: [100..190, 100..160], margin: [92..198, 92..168]
+    let lbEdge = layerBounds(&layers.data[1],normFx)
+    if lbEdge.x!=92 || lbEdge.y!=92 || lbEdge.right!=300 || lbEdge.bottom!=250 { return false }
+    var far = Repairs { screen:Rect { right:640,bottom:480 } }
+    add(&far,Rect { x:400,y:400,right:440,bottom:440 })
+    expandBlurDamage(&layers,&far,normFx)
+    if far.len!=1 || far.items[0].x!=400 { return false }
+    var hit = Repairs { screen:Rect { right:640,bottom:480 } }
+    add(&hit,Rect { x:95,y:95,right:105,bottom:105 })
+    expandBlurDamage(&layers,&hit,normFx)
+    var sawMargined = false
+    for i in 0..hit.len {
+        let r = hit.items[i]
+        if r.x==92 && r.y==92 && r.right==198 && r.bottom==168 { sawMargined = true }
+    }
+    if !sawMargined { return false }
+    // When blur is disabled, damage stays untouched.
+    var offRep = Repairs { screen:Rect { right:640,bottom:480 } }
+    add(&offRep,Rect { x:95,y:95,right:105,bottom:105 })
+    expandBlurDamage(&layers,&offRep,Effects { version:2, blur:0 })
+    if offRep.len!=1 || offRep.items[0].x!=95 { return false }
+    // Overlapping opaque layer hides occluded blur rect.
+    var occ = Stack { len:3 }
+    occ.data[0] = layers.data[0]
+    occ.data[1] = layers.data[1]
+    occ.data[2] = Layer { bounds:Rect { x:90,y:90,right:210,bottom:180 }, animAlpha:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
+    return covered(&occ,2,Rect { x:100,y:100,right:190,bottom:160 })
+}
+
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
+    if !checkBlur() { io_println("blur regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
     // Follow up a rotation at the shortest deadline. Balance both

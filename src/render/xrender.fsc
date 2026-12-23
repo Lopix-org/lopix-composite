@@ -4,8 +4,14 @@ import scene.stack
 import scene.damage
 import std.os
 
-struct Target { front:Xid, back:Xid, buffer:Xid, bounds:Rect, backdrop:Color }
+struct Target { front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
+fn releaseBlur(d:Display,t:*Target) {
+    if t.blurPic!=0 { XRenderFreePicture(d,t.blurPic); t.blurPic = 0 }
+    if t.blurBuf!=0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0 }
+    t.blurW = 0; t.blurH = 0
+}
 fn release(d:Display,t:*Target) {
+    releaseBlur(d,t)
     if t.front!=0 {
         XRenderFreePicture(d,t.front)
         XRenderFreePicture(d,t.back)
@@ -19,7 +25,9 @@ fn resize(d:Display,overlay:Xid,t:*Target) -> bool {
     if fmt==null { return false }
     release(d,t)
     t.bounds = Rect { right:a.w,bottom:a.h }
-    t.buffer = XCreatePixmap(d,overlay,a.w as u32,a.h as u32,a.depth as u32)
+    t.blurFmt = fmt
+    t.depth = a.depth as u32
+    t.buffer = XCreatePixmap(d,overlay,a.w as u32,a.h as u32,t.depth)
     t.back = XRenderCreatePicture(d,t.buffer,fmt,0,null)
     t.front = XRenderCreatePicture(d,overlay,fmt,0,null)
     return true
@@ -30,8 +38,68 @@ var directCopies:i64 = 0
 var repairs:i64 = 0
 var shadowOps:i64 = 0
 var shadowUs:i64 = 0
+var blurOps:i64 = 0
+var blurPixels:i64 = 0
+var blurUs:i64 = 0
 var copyUs:i64 = 0
 var presentUs:i64 = 0
+
+fn ensureBlurScratch(d:Display,t:*Target,w:i32,h:i32) -> bool {
+    if w<=0 || h<=0 || t.buffer==0 || t.blurFmt==null { return false }
+    if t.blurPic!=0 && t.blurW>=w && t.blurH>=h { return true }
+    releaseBlur(d,t)
+    t.blurBuf = XCreatePixmap(d,t.buffer,w as u32,h as u32,t.depth)
+    if t.blurBuf==0 { return false }
+    t.blurPic = XRenderCreatePicture(d,t.blurBuf,t.blurFmt,0,null)
+    if t.blurPic==0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0; return false }
+    t.blurW = w; t.blurH = h
+    return true
+}
+
+// Region-aware multi-tap blur strictly bounded to requested blur rectangles
+// clipped by both the current repair rect and upper-layer occlusion.
+fn drawBlurRegions(d:Display,t:*Target,layers:*Stack,index:i64,r:Rect,fx:Effects) {
+    let rad = effectiveBlur(fx)
+    let passes = effectiveBlurPasses(fx)
+    if rad<=0 || passes<=0 { return }
+    let l = &layers.data[index]
+    if l.blurCount<=0 || effectiveAlpha(*l)==0 { return }
+    let t0 = os_clock_ns()
+    for j in 0..l.blurCount {
+        let q = clip(blurRectRoot(l,j),r)
+        if !valid(q) || covered(layers,index+1,q) { continue }
+        let src = clip(expandRect(q,rad),t.bounds)
+        let sw = src.right-src.x
+        let sh = src.bottom-src.y
+        let qw = q.right-q.x
+        let qh = q.bottom-q.y
+        if !ensureBlurScratch(d,t,sw,sh) { return }
+        XRenderComposite(d,1,t.back,0,t.blurPic,src.x,src.y,0,0,0,0,sw as u32,sh as u32)
+        // Blended box taps from scratch back into q only (zero writes outside q).
+        var tapMask = Color { alpha: (65535 / 4) as u16 }
+        if passes==1 { tapMask = Color { alpha: (65535 / 2) as u16 } }
+        let mask = XRenderCreateSolidFill(d,&tapMask)
+        if mask==0 { return }
+        let off = rad
+        let dx0 = q.x-src.x
+        let dy0 = q.y-src.y
+        if passes==1 {
+            XRenderComposite(d,3,t.blurPic,mask,t.back,larger(0,dx0-off),dy0,0,0,q.x,q.y,qw as u32,qh as u32)
+            XRenderComposite(d,3,t.blurPic,mask,t.back,smaller(sw-qw,dx0+off),dy0,0,0,q.x,q.y,qw as u32,qh as u32)
+            blurOps += 2
+        } else {
+            XRenderComposite(d,3,t.blurPic,mask,t.back,larger(0,dx0-off),dy0,0,0,q.x,q.y,qw as u32,qh as u32)
+            XRenderComposite(d,3,t.blurPic,mask,t.back,smaller(sw-qw,dx0+off),dy0,0,0,q.x,q.y,qw as u32,qh as u32)
+            XRenderComposite(d,3,t.blurPic,mask,t.back,dx0,larger(0,dy0-off),0,0,q.x,q.y,qw as u32,qh as u32)
+            XRenderComposite(d,3,t.blurPic,mask,t.back,dx0,smaller(sh-qh,dy0+off),0,0,q.x,q.y,qw as u32,qh as u32)
+            blurOps += 4
+        }
+        XRenderFreePicture(d,mask)
+        blurPixels += (qw as i64)*(qh as i64)
+    }
+    let dt = (os_clock_ns()-t0)/1000
+    if dt>0 { blurUs += dt }
+}
 
 fn fillClip(d:Display,dst:Xid,c:*Color,area:Rect,r:Rect) {
     let q = clip(area,r)
@@ -101,12 +169,16 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
         XRenderFillRectangle(d,1,t.back,&t.backdrop,r.x,r.y,w,h)
     }
     let sh = shadowEnabled(fx)
+    let bl = blurEnabled(fx)
     for i in first..layers.len {
         let layer = layers.data[i]
         let b = layer.bounds
         let ea = effectiveAlpha(layer)
         if ea!=0 && sh && !layer.shaped && opaque(layer) && i>=first {
             drawShadow(d,t,b,r,fx)
+        }
+        if ea!=0 && bl && layer.blurCount>0 {
+            drawBlurRegions(d,t,layers,i,r,fx)
         }
         let q = clip(b,r)
         if ea!=0 && valid(q) {

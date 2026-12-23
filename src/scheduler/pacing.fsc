@@ -32,7 +32,7 @@ fn stopDescriptor() -> i32 {
 extern "libc.so.6" fn read(fd:i32,buf:*u32,n:u64) -> i64
 
 var activeBackend:i32 = 0 // 0=xrender, 1=glx
-fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
+fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print("frames=") io_print_i64(frames)
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
@@ -46,6 +46,12 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print(" fallback=") io_print_i64(fallbacks)
     io_print(" shadow_ops=") io_print_i64(shadowOps)
     io_print(" shadow_us=") io_print_i64(shadowUs)
+    io_print(" blur_radius=") io_print_i64(effectiveBlur(fx) as i64)
+    io_print(" blur_passes=") io_print_i64(effectiveBlurPasses(fx) as i64)
+    io_print(" blur_ops=") io_print_i64(blurOps)
+    io_print(" blur_pixels=") io_print_i64(blurPixels)
+    io_print(" blur_us=") io_print_i64(blurUs)
+    if fx.low_power { io_print(" power=low") } else { io_print(" power=normal") }
     io_print(" fade_steps=") io_print_i64(fadeFrames)
     io_print(" fade_us=") io_print_i64(fadeUs)
     io_print(" move_steps=") io_print_i64(moveFrames)
@@ -170,6 +176,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let parts = XFixesCreateRegion(d,null,0)
     defer XFixesDestroyRegion(d,parts)
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
+    let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
     // clients tearing down their own windows during session shutdown.
@@ -204,7 +211,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if fds[1].ready!=0 {
             var info:[32]u32
             if read(stop,&info[0],128)!=128 { return 1 }
-            if info[0]==10 { report(frames,events,damages,rebuilds) }
+            if info[0]==10 { report(frames,events,damages,rebuilds,p.fx) }
             else if info[0]==1 {
                 if reload(p) {
                     target.backdrop = backdrop(p.id)
@@ -235,6 +242,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingAlpha = true incremental = true break }
                 }
+            } else if e.kind==28 && e.detail==blurAtom {
+                for i in 0..layers.len {
+                    if layers.data[i].window==e.window { layers.data[i].pendingBlur = true incremental = true break }
+                }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
@@ -264,13 +275,14 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             resized = false
         }
         if structural {
-            if !rebuild(d,root,overlay,&layers,opacity,effectiveFadeMs(p.fx),nowNs) { return 1 }
+            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,effectiveFadeMs(p.fx),nowNs) { return 1 }
             rebuilds += 1
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,&dirty,p.fx) }
+        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,&dirty,p.fx) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
+        if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         if dirty.len>0 {
             if activeBackend==1 {
                 paintGlx(d,&glxTarget,&layers,p.fx)
@@ -289,7 +301,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
     }
-    if stats { report(frames,events,damages,rebuilds) }
+    if stats { report(frames,events,damages,rebuilds,p.fx) }
     return 0
 }
 

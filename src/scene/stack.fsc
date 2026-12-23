@@ -3,6 +3,7 @@ import x11.manager
 import std.io
 import std.os
 
+const MAX_BLUR_RECTS = 8
 struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
 struct Layer {
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
@@ -10,6 +11,7 @@ struct Layer {
     shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
     animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
     moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
+    blurRects:[MAX_BLUR_RECTS]Rect, blurCount:i64, pendingBlur:bool,
 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
@@ -90,7 +92,51 @@ fn slot(w:Xid) -> i64 { return ((w ^ (w>>13) ^ (w>>20)) % 8192) as i64 }
 // Serialize geometry changes. Disconnects can still retire a child mid-query.
 // Ungrab before painting. Named pixmaps then live independently of their windows.
 var importUs:i64 = 0
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,nowNs:i64) -> bool {
+fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
+    var next:[MAX_BLUR_RECTS]Rect
+    var nRects:i64 = 0
+    if atom!=0 {
+        var actual:Xid
+        var format:i32
+        var count:u64
+        var left:u64
+        var data:*u8
+        let status = XGetWindowProperty(d,w,atom,0,(MAX_BLUR_RECTS*4) as i64,0,6,&actual,&format,&count,&left,&data)
+        if data!=null {
+            defer XFree(data)
+            if status==0 && actual==6 && format==32 && left==0 && count>0 && (count%4)==0 && count<=(MAX_BLUR_RECTS*4) as u64 {
+                let words = data as *u64
+                var idx:i64 = 0
+                while idx < count as i64 {
+                    let x = (words[idx] & 0xffffffff) as i32
+                    let y = (words[idx+1] & 0xffffffff) as i32
+                    let rw = (words[idx+2] & 0xffffffff) as i32
+                    let rh = (words[idx+3] & 0xffffffff) as i32
+                    if rw>0 && rh>0 && rw<=32768 && rh<=32768 && nRects<MAX_BLUR_RECTS {
+                        next[nRects] = Rect { x:x, y:y, right:x+rw, bottom:y+rh }
+                        nRects += 1
+                    }
+                    idx += 4
+                }
+            }
+        }
+    }
+    var changed = nRects!=l.blurCount
+    if !changed {
+        for i in 0..nRects {
+            if next[i].x!=l.blurRects[i].x || next[i].y!=l.blurRects[i].y ||
+               next[i].right!=l.blurRects[i].right || next[i].bottom!=l.blurRects[i].bottom {
+                changed = true
+                break
+            }
+        }
+    }
+    l.blurCount = nRects
+    for i in 0..nRects { l.blurRects[i] = next[i] }
+    return changed
+}
+
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -185,7 +231,9 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,n
             if dtImp1 > 0 { importUs += dtImp1 }
         }
         updateMask(d,&layer,alpha)
+        readBlurRegion(d,w,blurAtom,&layer)
         layer.pendingAlpha = false
+        layer.pendingBlur = false
         layer.destination = Rect {}
         next.data[next.len] = layer
         next.len += 1
