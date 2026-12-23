@@ -1,5 +1,6 @@
 import x11.api
 import process
+import control.profile
 import scene.stack
 import scene.damage
 import std.io
@@ -29,7 +30,7 @@ fn isolate(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> bool {
     var n = base[..].len
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -61,12 +62,12 @@ fn checkRepairs(damaged:bool) -> bool {
     let crossing = Rect { x:18,y:80,right:22,bottom:88 }
     let next = Rect { x:21,y:50,right:261,bottom:250 }
     var layers = Stack { len:1 }
-    layers.data[0] = Layer { bounds:old,destination:next }
+    layers.data[0] = Layer { bounds:old,destination:next,animAlpha:65535,alpha:65535,maskAlpha:65535 }
     var exposed = old
     if damaged { add(&p,old) }
     else { exposed.right = next.x }
     add(&p,crossing)
-    applyChanges(null,&layers,0,&p)
+    applyChanges(null,&layers,0,&p,Effects { version:1 })
     if p.len!=3 || p.collapsed { return false }
     var area:i32
     var found:[3]bool
@@ -82,8 +83,34 @@ fn checkRepairs(damaged:bool) -> bool {
     return area as i64==241*200+4*8
 }
 
+fn checkV2Profile() -> bool {
+    var fx:Effects
+    let good = "v2 backdrop=slate shadow=12 shadow_alpha=90 fade_ms=120 move_ms=150 reduced_motion=0"[..]
+    if !parseV2(good,&fx) || fx.version!=2 || fx.backdrop!=1 || fx.shadow!=12 ||
+       fx.shadow_alpha!=90 || effectiveFadeMs(fx)!=120 || effectiveMoveMs(fx)!=150 ||
+       !shadowEnabled(fx) { return false }
+    let rm = "v2 backdrop=basic shadow=9 shadow_alpha=60 fade_ms=200 move_ms=200 reduced_motion=1"[..]
+    if !parseV2(rm,&fx) || fx.backdrop!=0 || effectiveFadeMs(fx)!=0 ||
+       effectiveMoveMs(fx)!=0 || !shadowEnabled(fx) { return false }
+    let bads = [
+        "v2 shadow=12"[..],
+        "v2 backdrop=bogus"[..],
+        "v2 backdrop=basic backdrop=slate"[..],
+        "v2 backdrop=basic shadow=25"[..],
+        "v2 backdrop=basic shadow=01"[..],
+        "v2 backdrop=basic fade_ms=1001"[..],
+        "v2 backdrop=basic unknown=1"[..],
+    ]
+    for b in bads { if parseV2(b,&fx) { return false } }
+    let sb = shadowBounds(Rect { x:100,y:100,right:200,bottom:200 },Effects { version:2,shadow:12,shadow_alpha:90 })
+    if sb.x!=88 || sb.y!=92 || sb.right!=212 || sb.bottom!=216 { return false }
+    let nb = shadowBounds(Rect { x:100,y:100,right:200,bottom:200 },Effects { version:1 })
+    return nb.x==100 && nb.y==100 && nb.right==200 && nb.bottom==200
+}
+
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
+    if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
     // Follow up a rotation at the shortest deadline. Balance both
@@ -154,6 +181,19 @@ fn main(argc:i64,argv:**u8) -> i64 {
             }
             if access("/usr/bin/Xvfb",1)==0 {
                 if !isolate("controls-xvfb",server,null,null) { return 1 }
+                tested = true
+            }
+            if tested { return 0 }
+            return 1
+        }
+        if strcmp(argv[1],"effects")==0 {
+            var tested = false
+            if access(server,1)==0 {
+                if !isolate("effects-lopix",server,null,null) { return 1 }
+                tested = true
+            }
+            if access("/usr/bin/Xvfb",1)==0 {
+                if !isolate("effects-xvfb",server,null,null) { return 1 }
                 tested = true
             }
             if tested { return 0 }

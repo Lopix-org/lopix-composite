@@ -1,7 +1,13 @@
 import std.io
 import std.os
 
-struct Profile { path:*const u8, id:u64, revision:u64 }
+struct Effects {
+    version:u64, backdrop:u64,
+    shadow:i32, shadow_alpha:u16,
+    fade_ms:i32, move_ms:i32,
+    reduced_motion:bool,
+}
+struct Profile { path:*const u8, id:u64, revision:u64, fx:Effects }
 
 // Linux x86-64 struct stat. Inspect the opened descriptor, never a
 // separate pathname lookup that could race an atomic replacement.
@@ -14,34 +20,149 @@ fn same(data:[]const u8,key:[]const u8) -> bool {
     for i,c in key { if data[i]!=c { return false } }
     return true
 }
+fn startsWith(data:[]const u8,prefix:[]const u8) -> bool {
+    if data.len<prefix.len { return false }
+    for i,c in prefix { if data[i]!=c { return false } }
+    return true
+}
+fn sameEffects(a:Effects,b:Effects) -> bool {
+    return a.version==b.version && a.backdrop==b.backdrop &&
+        a.shadow==b.shadow && a.shadow_alpha==b.shadow_alpha &&
+        a.fade_ms==b.fade_ms && a.move_ms==b.move_ms &&
+        a.reduced_motion==b.reduced_motion
+}
+fn effectiveFadeMs(fx:Effects) -> i32 {
+    if fx.reduced_motion { return 0 }
+    return fx.fade_ms
+}
+fn effectiveMoveMs(fx:Effects) -> i32 {
+    if fx.reduced_motion { return 0 }
+    return fx.move_ms
+}
+fn shadowEnabled(fx:Effects) -> bool {
+    return fx.version==2 && fx.shadow>0 && fx.shadow_alpha>0
+}
 
-fn readProfile(path:*const u8) -> i64 {
+fn parseUint(data:[]const u8,max:i64,out:*i64) -> bool {
+    if data.len==0 || (data.len>1 && data[0]==48) { return false }
+    var v:i64 = 0
+    for c in data {
+        if c<48 || c>57 { return false }
+        let d = (c-48) as i64
+        if d>max || v>(max-d)/10 { return false }
+        v = v*10+d
+    }
+    *out = v
+    return true
+}
+
+fn parseV2(data:[]const u8,out:*Effects) -> bool {
+    if !startsWith(data,"v2 "[..]) { return false }
+    var fx = Effects { version:2 }
+    var seen_bg = false
+    var seen_sh = false
+    var seen_sa = false
+    var seen_fm = false
+    var seen_mm = false
+    var seen_rm = false
+    var pos:i64 = 3
+    while pos<data.len {
+        while pos<data.len && data[pos]==32 { pos += 1 }
+        if pos>=data.len { break }
+        let start = pos
+        while pos<data.len && data[pos]!=32 {
+            if data[pos]<32 || data[pos]==127 { return false }
+            pos += 1
+        }
+        let tok = data[start..pos]
+        var eq:i64 = -1
+        for i,c in tok {
+            if c==61 { if eq>=0 { return false } eq = i }
+        }
+        if eq<=0 || eq+1>=tok.len { return false }
+        let k = tok[..eq]
+        let v = tok[eq+1..]
+        if same(k,"backdrop"[..]) {
+            if seen_bg { return false }
+            if same(v,"basic"[..]) { fx.backdrop = 0 }
+            else if same(v,"slate"[..]) { fx.backdrop = 1 }
+            else { return false }
+            seen_bg = true
+        } else if same(k,"shadow"[..]) {
+            var n:i64
+            if seen_sh || !parseUint(v,24,&n) { return false }
+            fx.shadow = n as i32; seen_sh = true
+        } else if same(k,"shadow_alpha"[..]) {
+            var n:i64
+            if seen_sa || !parseUint(v,255,&n) { return false }
+            fx.shadow_alpha = n as u16; seen_sa = true
+        } else if same(k,"fade_ms"[..]) {
+            var n:i64
+            if seen_fm || !parseUint(v,1000,&n) { return false }
+            fx.fade_ms = n as i32; seen_fm = true
+        } else if same(k,"move_ms"[..]) {
+            var n:i64
+            if seen_mm || !parseUint(v,1000,&n) { return false }
+            fx.move_ms = n as i32; seen_mm = true
+        } else if same(k,"reduced_motion"[..]) {
+            var n:i64
+            if seen_rm || !parseUint(v,1,&n) { return false }
+            fx.reduced_motion = n!=0; seen_rm = true
+        } else { return false }
+    }
+    if !seen_bg { return false }
+    *out = fx
+    return true
+}
+
+fn readProfileFx(path:*const u8,out:*Effects) -> bool {
     // O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW | O_CLOEXEC
     let fd = os_open(path,0xa0900,0)
-    if fd<0 { io_println("profile cannot open file") return -1 }
+    if fd<0 { io_println("profile cannot open file") return false }
     defer os_close(fd)
     var info:FileInfo
     if fstat(fd as i32,&info)!=0 || (info.mode & 0xf000)!=0x8000 {
-        io_println("profile requires a regular file") return -1
+        io_println("profile requires a regular file") return false
     }
-    var buf:[65]u8
-    let n = os_read(fd,&buf[0],65)
-    if info.size>64 || n>64 { io_println("profile exceeds 64 bytes") return -1 }
-    if n<0 || n!=info.size { io_println("profile incomplete read") return -1 }
+    var buf:[129]u8
+    let n = os_read(fd,&buf[0],129)
+    if info.size>128 || n>128 { io_println("profile exceeds 128 bytes") return false }
+    if n<0 || n!=info.size { io_println("profile incomplete read") return false }
     var end = n
     if end>0 && buf[end-1]==10 { end -= 1 }
-    if same(buf[..end],"v1 basic"[..]) { return 0 }
-    if same(buf[..end],"v1 slate"[..]) { return 1 }
-    io_println("profile expected 'v1 basic' or 'v1 slate'")
-    return -1
+    if startsWith(buf[..end],"v2 "[..]) {
+        if !parseV2(buf[..end],out) {
+            io_println("profile invalid v2 effects specification")
+            return false
+        }
+        return true
+    }
+    if info.size>64 || n>64 { io_println("profile exceeds 64 bytes") return false }
+    if same(buf[..end],"v1 basic"[..]) {
+        *out = Effects { version:1, backdrop:0 }
+        return true
+    }
+    if same(buf[..end],"v1 slate"[..]) {
+        *out = Effects { version:1, backdrop:1 }
+        return true
+    }
+    io_println("profile expected 'v1 basic', 'v1 slate', or 'v2 ...'")
+    return false
+}
+
+fn readProfile(path:*const u8) -> i64 {
+    var fx:Effects
+    if !readProfileFx(path,&fx) { return -1 }
+    return fx.backdrop as i64
 }
 
 fn reload(p:*Profile) -> bool {
     if p.path==null { io_println("reload disabled without --profile") return false }
-    let next = readProfile(p.path)
-    if next<0 { io_println("reload rejected") return false }
-    if next as u64==p.id { io_println("reload unchanged") return false }
-    p.id = next as u64
+    var next:Effects
+    if !readProfileFx(p.path,&next) { io_println("reload rejected") return false }
+    if sameEffects(next,p.fx) { io_println("reload unchanged") return false }
+    p.fx = next
+    p.id = next.backdrop
     p.revision = p.revision%4294967295+1
     return true
 }

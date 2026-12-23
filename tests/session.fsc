@@ -11,6 +11,9 @@ extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
 extern "libc.so.6" fn strlen(s:Arg) -> i64
 extern "libc.so.6" fn strtol(s:Arg,end:**u8,base:i32) -> i64
 extern "libc.so.6" fn setenv(name:Arg,value:Arg,overwrite:i32) -> i32
+extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
 
 const CM = "/fixtures/xcompmgr"
 const AUTH = "/tmp/home/auth"
@@ -208,6 +211,12 @@ fn main(argc:i64,argv:**u8) -> i64 {
         let dual = strcmp(argv[1],"controls-xvfb")==0
         if !host(!dual) { return 2 }
         if !controls(dual) { dump(LOG) dump("/tmp/query") return 17 }
+        return 0
+    }
+    if strcmp(argv[1],"effects-lopix")==0 || strcmp(argv[1],"effects-xvfb")==0 {
+        let dual = strcmp(argv[1],"effects-xvfb")==0
+        if !host(!dual) { return 2 }
+        if !effects() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
     let wm = strcmp(argv[1],"wm")==0
@@ -411,5 +420,105 @@ fn controls(dual:bool) -> bool {
     if idle<1 || !signalProfile(basic,"reload disabled",idle) || kill(basic,15)!=0
         || !finish(basic,3,0) || !query(":73",null) { return false }
     io_println("controls passed: discovery, pixels, reload, stable frames, ownership and recovery")
+    return true
+}
+
+fn pixel(d:Display,x:i32,y:i32) -> i64 {
+    let image = XGetImage(d,XRootWindow(d,0),x,y,1,1,4294967295,2)
+    if image==null { return -1 }
+    defer XDestroyImage(image)
+    return (XGetPixel(image,0,0) & 0xffffff) as i64
+}
+
+fn lum(rgb:i64) -> i64 {
+    return ((rgb >> 16) & 255) + ((rgb >> 8) & 255) + (rgb & 255)
+}
+
+const FX_QUERY = "version=2 capabilities=argb,opacity,backdrop,shadow,fade,move profile=slate revision=1 reload=sighup shadow=12 alpha=90 fade_ms=80 move_ms=80 reduced_motion=0\n"
+const RM_QUERY = "version=2 capabilities=argb,opacity,backdrop,fade,move,reduced_motion profile=basic revision=2 reload=sighup shadow=0 alpha=0 fade_ms=0 move_ms=0 reduced_motion=1\n"
+
+fn effects() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    if !replaceProfile("v2 backdrop=slate shadow=12 shadow_alpha=90 fade_ms=80 move_ms=80 reduced_motion=0\n"[..]) { return false }
+    let args = [CM,"--profile",PROFILE,"--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") || !query(":73",FX_QUERY) { return false }
+    // Verify no-shadow slate pixel before mapping any window.
+    let bg = pixel(d,160,186)
+    if bg!=0x223344 { io_print("bad slate bg=") io_print_i64(bg) io_println("") return false }
+    let win = XCreateSimpleWindow(d,XRootWindow(d,0),100,100,120,80,0,0,0x0044ff)
+    XMapWindow(d,win)
+    XSync(d,0)
+    os_sleep_ms(220)
+    let interior = pixel(d,160,140)
+    let sh = pixel(d,160,186)
+    if interior!=0x0044ff { io_print("fade did not finish interior=") io_print_i64(interior) io_println("") return false }
+    if sh<0 || lum(sh)>=lum(0x223344) { io_print("shadow missing sh=") io_print_i64(sh) io_println("") return false }
+    XMoveWindow(d,win,260,180)
+    XSync(d,0)
+    os_sleep_ms(220)
+    let movedIn = pixel(d,320,220)
+    let vacated = pixel(d,160,140)
+    let movedSh = pixel(d,320,266)
+    if movedIn!=0x0044ff || vacated!=0x223344 || movedSh<0 || lum(movedSh)>=lum(0x223344) {
+        io_print("move failed in=") io_print_i64(movedIn)
+        io_print(" vac=") io_print_i64(vacated)
+        io_print(" sh=") io_print_i64(movedSh) io_println("")
+        return false
+    }
+    var buf:[8192]u8
+    if snapshot(cm,buf[..])<0 { return false }
+    let shOps = lastCounter(&buf," shadow_ops=")
+    let fSteps = lastCounter(&buf," fade_steps=")
+    let mSteps = lastCounter(&buf," move_steps=")
+    if shOps<=0 || fSteps<=0 || mSteps<=0 {
+        io_print("zero fx counters sh=") io_print_i64(shOps)
+        io_print(" f=") io_print_i64(fSteps)
+        io_print(" m=") io_print_i64(mSteps) io_println("")
+        return false
+    }
+    // Switch to reduced_motion=1 and shadow=0 live via SIGHUP.
+    if !replaceProfile("v2 backdrop=basic shadow=0 shadow_alpha=0 fade_ms=80 move_ms=80 reduced_motion=1\n"[..]) { return false }
+    let beforeReload = load(LOG,buf[..])
+    if beforeReload<0 || kill(cm,1)!=0 { return false }
+    var reloaded = false
+    for _ in 0..100 {
+        os_sleep_ms(10)
+        if load(LOG,buf[..])>beforeReload && strstr(&buf[beforeReload],"reload applied")!=null { reloaded = true break }
+    }
+    if !reloaded || !query(":73",RM_QUERY) { return false }
+    os_sleep_ms(40)
+    if pixel(d,320,266)!=0x000000 { io_println("shadow did not clear on reload") return false }
+    let instant = XCreateSimpleWindow(d,XRootWindow(d,0),40,40,80,60,0,0,0x00ff00)
+    XMapWindow(d,instant)
+    XSync(d,0)
+    os_sleep_ms(40)
+    if pixel(d,80,70)!=0x00ff00 { io_println("reduced motion did not skip fade") return false }
+    // Malformed v2 reload must be rejected and keep revision 2.
+    if !replaceProfile("v2 backdrop=basic shadow=99\n"[..]) { return false }
+    let beforeBad = load(LOG,buf[..])
+    if beforeBad<0 || kill(cm,1)!=0 { return false }
+    var rejected = false
+    for _ in 0..100 {
+        os_sleep_ms(10)
+        if load(LOG,buf[..])>beforeBad && strstr(&buf[beforeBad],"reload rejected")!=null { rejected = true break }
+    }
+    if !rejected || !query(":73",RM_QUERY) { return false }
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    // No-compositor fallback: windows remain directly visible on root.
+    if pixel(d,320,220)!=0x0044ff || pixel(d,80,70)!=0x00ff00 { return false }
+    XDestroyWindow(d,instant)
+    XDestroyWindow(d,win)
+    XSync(d,0)
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_print("effects passed: shadow_ops=") io_print_i64(shOps)
+    io_print(" shadow_us=") io_print_i64(lastCounter(&buf," shadow_us="))
+    io_print(" fade_steps=") io_print_i64(fSteps)
+    io_print(" fade_us=") io_print_i64(lastCounter(&buf," fade_us="))
+    io_print(" move_steps=") io_print_i64(mSteps)
+    io_print(" move_us=") io_print_i64(lastCounter(&buf," move_us="))
+    io_println("")
     return true
 }

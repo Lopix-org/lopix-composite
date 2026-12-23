@@ -5,8 +5,10 @@ import std.io
 struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
 struct Layer {
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
-    mask:Xid, alpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
+    mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
     shaped:bool, rectangles:*Rectangle, count:i32,
+    animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
+    moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
@@ -43,6 +45,12 @@ fn invalidate(layers:*Stack,e:*Event) {
     }
 }
 
+fn effectiveAlpha(l:Layer) -> u16 {
+    if l.animAlpha==65535 { return l.alpha }
+    if l.alpha==65535 { return l.animAlpha }
+    return ((l.alpha as u64 * l.animAlpha as u64 + 32767) / 65535) as u16
+}
+
 fn readAlpha(d:Display,w:Xid,atom:Xid) -> u16 {
     var actual:Xid
     var format:i32
@@ -58,15 +66,21 @@ fn readAlpha(d:Display,w:Xid,atom:Xid) -> u16 {
     return ((value+32768)/65537) as u16
 }
 
-fn updateMask(d:Display,l:*Layer,alpha:u16) {
-    if l.alpha==alpha { return }
+fn syncMask(d:Display,l:*Layer) {
+    let eff = effectiveAlpha(*l)
+    if l.maskAlpha==eff { return }
     if l.mask!=0 { XRenderFreePicture(d,l.mask) }
     l.mask = 0
-    l.alpha = alpha
-    if alpha!=65535 {
-        var color = Color { alpha:alpha }
+    l.maskAlpha = eff
+    if eff!=65535 {
+        var color = Color { alpha:eff }
         l.mask = XRenderCreateSolidFill(d,&color)
     }
+}
+
+fn updateMask(d:Display,l:*Layer,alpha:u16) {
+    l.alpha = alpha
+    syncMask(d,l)
 }
 
 // Fold the client bits into the low resource number before probing.
@@ -74,7 +88,7 @@ fn slot(w:Xid) -> i64 { return ((w ^ (w>>13) ^ (w>>20)) % 8192) as i64 }
 
 // Serialize geometry changes. Disconnects can still retire a child mid-query.
 // Ungrab before painting. Named pixmaps then live independently of their windows.
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -105,6 +119,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
         var k = slot(w)
         while prior[k]!=0 && layers.data[prior[k]-1].window!=w { k = (k+1)%8192 }
         var layer:Layer
+        var isNew = false
         if prior[k]!=0 {
             let index = prior[k]-1
             let b = layers.data[index].bounds
@@ -115,6 +130,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
         }
         var fmt:*u8
         if layer.window==0 {
+            isNew = true
             fmt = XRenderFindVisualFormat(d,a.visual)
             if fmt==null { continue }
             XSelectInput(d,w,4194304)
@@ -129,12 +145,22 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid) -> bool {
             }
             layer.pixmap = XCompositeNameWindowPixmap(d,w)
             layer.alpha = 65535
+            layer.maskAlpha = 65535
+            if fadeMs>0 {
+                layer.animAlpha = 0
+                layer.fadeStartNs = nowNs
+                layer.fadeActive = true
+            } else {
+                layer.animAlpha = 65535
+                layer.fadeActive = false
+            }
         }
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
         layer.below = 0
         if i>0 { layer.below = children[i-1] }
         layer.bounds = r
+        if isNew { layer.moveActive = false }
         // GetProperty is a round trip, so errors from naming have arrived
         // before we reference the pixmap in any dependent requests.
         let alpha = readAlpha(d,w,opacity)
@@ -178,4 +204,4 @@ fn readShape(d:Display,l:*Layer) -> bool {
     return false
 }
 
-fn opaque(l:Layer) -> bool { return l.rectangularRGB && l.alpha==65535 }
+fn opaque(l:Layer) -> bool { return l.rectangularRGB && effectiveAlpha(l)==65535 }

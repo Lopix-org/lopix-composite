@@ -1,5 +1,6 @@
 import x11.api
 import x11.manager
+import control.profile
 import scene.stack
 
 fn smaller(a:i32,b:i32) -> i32 { if a<b { return a } return b }
@@ -8,7 +9,12 @@ fn valid(r:Rect) -> bool { return r.x<r.right && r.y<r.bottom }
 fn clip(a:Rect,b:Rect) -> Rect {
     return Rect { x:larger(a.x,b.x),y:larger(a.y,b.y),right:smaller(a.right,b.right),bottom:smaller(a.bottom,b.bottom) }
 }
-
+fn shadowBounds(b:Rect,fx:Effects) -> Rect {
+    if !shadowEnabled(fx) { return b }
+    let rad = fx.shadow
+    let off = rad/3
+    return Rect { x:b.x-rad,y:b.y-rad+off,right:b.right+rad,bottom:b.bottom+rad+off }
+}
 
 const MAX_REPAIRS = 64
 struct Repairs { items:[MAX_REPAIRS]Rect, len:i64, screen:Rect, collapsed:bool }
@@ -59,7 +65,7 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
         if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
         let b = layer.bounds
         let visible = clip(b,p.screen)
-        if layer.alpha==0 || !valid(visible) || covered(layers,i+1,visible) {
+        if effectiveAlpha(layer)==0 || !valid(visible) || covered(layers,i+1,visible) {
             XDamageSubtract(d,layer.damage,0,0)
             hidden += 1
             return
@@ -88,7 +94,7 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
 
 // ConfigureNotify.above names the sibling immediately below. If it
 // can't prove the visible order unchanged, query the tree as usual.
-fn queueMove(layers:*Stack,c:*Configure) -> bool {
+fn queueMove(layers:*Stack,c:*Configure,moveMs:i32,nowNs:i64) -> bool {
     for i in 0..layers.len {
         let l = layers.data[i]
         if l.window!=c.window { continue }
@@ -96,23 +102,33 @@ fn queueMove(layers:*Stack,c:*Configure) -> bool {
         if c.above!=l.below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
             || c.height+2*c.border!=b.bottom-b.y { return false }
         let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
-        layers.data[i].destination = r
+        if moveMs>0 && (r.x!=b.x || r.y!=b.y) {
+            layers.data[i].moveFrom = b
+            layers.data[i].moveTo = r
+            layers.data[i].moveStartNs = nowNs
+            layers.data[i].moveActive = true
+            layers.data[i].destination = Rect {}
+        } else {
+            layers.data[i].moveActive = false
+            layers.data[i].destination = r
+        }
         moves += 1
         return true
     }
     return false
 }
 
-fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs) {
+fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs,fx:Effects) {
     for i in 0..layers.len {
         let destination = layers.data[i].destination
         if valid(destination) {
-            let old = layers.data[i].bounds
+            let old = shadowBounds(layers.data[i].bounds,fx)
+            let destExp = shadowBounds(destination,fx)
             layers.data[i].bounds = destination
             layers.data[i].destination = Rect {}
-            if !contains(old,destination) {
-                add(p,destination)
-                exposeOld(p,old,destination)
+            if !contains(old,destExp) || !contains(destExp,old) {
+                add(p,destExp)
+                exposeOld(p,old,destExp)
             }
         }
         if !layers.data[i].pendingAlpha { continue }
@@ -123,7 +139,7 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,p:*Repairs) {
         endImport()
         if vanished || alpha==layers.data[i].alpha { continue }
         updateMask(d,&layers.data[i],alpha)
-        add(p,layers.data[i].bounds)
+        add(p,shadowBounds(layers.data[i].bounds,fx))
         changes += 1
     }
 }

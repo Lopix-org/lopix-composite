@@ -6,12 +6,18 @@ import scene.stack
 import scene.damage
 import render.xrender
 import std.io
+import std.os
 
 struct PollFd { fd:i32, events:i16, ready:i16 }
 extern "libc.so.6" fn poll(fds:*PollFd,n:u64,timeout:i32) -> i32
 extern "libc.so.6" fn sigprocmask(how:i32,mask:*u64,old:*u64) -> i32
 extern "libc.so.6" fn signalfd(fd:i32,mask:*u64,flags:i32) -> i32
 extern "libc.so.6" fn close(fd:i32) -> i32
+
+var fadeFrames:i64 = 0
+var fadeUs:i64 = 0
+var moveFrames:i64 = 0
+var moveUs:i64 = 0
 
 fn stopDescriptor() -> i32 {
     // SIGHUP, SIGINT, SIGUSR1 and SIGTERM. Consume via poll so there is no check/sleep race.
@@ -36,10 +42,112 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64) {
     io_print(" moves=") io_print_i64(moves)
     io_print(" opacity=") io_print_i64(changes)
     io_print(" fallback=") io_print_i64(fallbacks)
+    io_print(" shadow_ops=") io_print_i64(shadowOps)
+    io_print(" shadow_us=") io_print_i64(shadowUs)
+    io_print(" fade_steps=") io_print_i64(fadeFrames)
+    io_print(" fade_us=") io_print_i64(fadeUs)
+    io_print(" move_steps=") io_print_i64(moveFrames)
+    io_print(" move_us=") io_print_i64(moveUs)
     io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
     io_println("")
+}
+
+fn hasActiveAnim(layers:*Stack) -> bool {
+    for i in 0..layers.len {
+        if layers.data[i].fadeActive || layers.data[i].moveActive { return true }
+    }
+    return false
+}
+
+fn snapAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects) {
+    for i in 0..layers.len {
+        if layers.data[i].fadeActive {
+            layers.data[i].fadeActive = false
+            layers.data[i].animAlpha = 65535
+            syncMask(d,&layers.data[i])
+            add(dirty,shadowBounds(layers.data[i].bounds,fx))
+        }
+        if layers.data[i].moveActive {
+            let old = shadowBounds(layers.data[i].bounds,fx)
+            let dest = layers.data[i].moveTo
+            layers.data[i].moveActive = false
+            layers.data[i].bounds = dest
+            let destExp = shadowBounds(dest,fx)
+            add(dirty,destExp)
+            exposeOld(dirty,old,destExp)
+        }
+    }
+}
+
+fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
+    let fms = effectiveFadeMs(fx)
+    let mms = effectiveMoveMs(fx)
+    let fns = (fms as i64) * 1000000
+    let mns = (mms as i64) * 1000000
+    var didFade = false
+    var didMove = false
+    let tFade0 = nowNs
+    for i in 0..layers.len {
+        if !layers.data[i].fadeActive { continue }
+        didFade = true
+        if fms<=0 {
+            layers.data[i].animAlpha = 65535
+            layers.data[i].fadeActive = false
+        } else {
+            let el = nowNs - layers.data[i].fadeStartNs
+            if el >= fns {
+                layers.data[i].animAlpha = 65535
+                layers.data[i].fadeActive = false
+            } else if el <= 0 {
+                layers.data[i].animAlpha = 0
+            } else {
+                layers.data[i].animAlpha = ((el * 65535) / fns) as u16
+            }
+        }
+        syncMask(d,&layers.data[i])
+        add(dirty,shadowBounds(layers.data[i].bounds,fx))
+    }
+    if didFade {
+        fadeFrames += 1
+        let dt = (os_clock_ns()-tFade0)/1000
+        if dt>0 { fadeUs += dt }
+    }
+    let tMove0 = os_clock_ns()
+    for i in 0..layers.len {
+        if !layers.data[i].moveActive { continue }
+        didMove = true
+        let old = shadowBounds(layers.data[i].bounds,fx)
+        let from = layers.data[i].moveFrom
+        let to = layers.data[i].moveTo
+        var next = to
+        if mms<=0 {
+            layers.data[i].moveActive = false
+        } else {
+            let el = nowNs - layers.data[i].moveStartNs
+            if el >= mns {
+                layers.data[i].moveActive = false
+            } else if el <= 0 {
+                next = from
+            } else {
+                let x = from.x + (((to.x - from.x) as i64 * el) / mns) as i32
+                let y = from.y + (((to.y - from.y) as i64 * el) / mns) as i32
+                next = Rect { x:x,y:y,right:x+(to.right-to.x),bottom:y+(to.bottom-to.y) }
+            }
+        }
+        layers.data[i].bounds = next
+        let nextExp = shadowBounds(next,fx)
+        if !contains(old,nextExp) || !contains(nextExp,old) {
+            add(dirty,nextExp)
+            exposeOld(dirty,old,nextExp)
+        }
+    }
+    if didMove {
+        moveFrames += 1
+        let dt = (os_clock_ns()-tMove0)/1000
+        if dt>0 { moveUs += dt }
+    }
 }
 
 fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publisher,p:*Profile) -> i64 {
@@ -65,7 +173,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
     loop {
         var timeout:i32 = -1
         if structural || XPending(d)>0 { timeout = 0 }
+        else if hasActiveAnim(&layers) { timeout = 8 }
         if poll(&fds[0],2,timeout)<0 { return 1 }
+        let nowNs = os_clock_ns()
         var dirty = Repairs { screen:target.bounds }
         if fds[1].ready!=0 {
             var info:[32]u32
@@ -75,6 +185,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
                 if reload(p) {
                     target.backdrop = backdrop(p.id)
                     publish(d,out,p)
+                    if p.fx.reduced_motion { snapAnims(d,&layers,&dirty,p.fx) }
                     add(&dirty,target.bounds)
                     io_println("reload applied")
                 }
@@ -84,6 +195,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
         var incremental = false
         var batch:i64 = 0
         var lost = false
+        let mms = effectiveMoveMs(p.fx)
         while batch<256 && XPending(d)>0 {
             var e:Event
             XNextEvent(d,&e)
@@ -105,7 +217,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
             } else if e.kind==12 {
                 add(&dirty,target.bounds)
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
-                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure) {
+                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure,mms,nowNs) {
                     incremental = true
                     continue
                 }
@@ -122,14 +234,15 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,out:*Publishe
             resized = false
         }
         if structural {
-            if !rebuild(d,root,overlay,&layers,opacity) { return 1 }
+            if !rebuild(d,root,overlay,&layers,opacity,effectiveFadeMs(p.fx),nowNs) { return 1 }
             rebuilds += 1
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,&dirty) }
+        } else if incremental { applyChanges(d,&layers,opacity,&dirty,p.fx) }
+        if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
         if dirty.len>0 {
-            for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i]) }
+            for i in 0..dirty.len { paint(d,&target,&layers,dirty.items[i],p.fx) }
             XSync(d,0)
             frames += 1
             if frames==1 {

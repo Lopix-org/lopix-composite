@@ -6,6 +6,20 @@ const CAPS = "_LOPIX_COMPOSITE_CAPABILITIES"
 struct Publisher { owner:Xid, atom:Xid }
 
 fn publish(d:Display,out:*Publisher,p:*Profile) {
+    if p.fx.version==2 {
+        var flags:u64 = 7 // ARGB, window opacity, backdrop profiles
+        if p.path!=null { flags += 8 }
+        if shadowEnabled(p.fx) { flags += 16 }
+        if p.fx.fade_ms>0 { flags += 32 }
+        if p.fx.move_ms>0 { flags += 64 }
+        if p.fx.reduced_motion { flags += 128 }
+        let move_word = (effectiveMoveMs(p.fx) as u64) | ((p.fx.reduced_motion as u64) << 16)
+        var data = [2u64,flags,p.id,p.revision,
+            p.fx.shadow as u64,p.fx.shadow_alpha as u64,
+            effectiveFadeMs(p.fx) as u64,move_word]
+        XChangeProperty(d,out.owner,out.atom,6,32,0,&data[0],8)
+        return
+    }
     var flags:u64 = 7 // ARGB, window opacity, backdrop profiles
     if p.path!=null { flags += 8 }
     var data = [1u64,flags,p.id,p.revision]
@@ -22,16 +36,49 @@ fn discover(d:Display,selection:Xid) -> bool {
     var count:u64
     var left:u64
     var data:*u8
-    let rc = XGetWindowProperty(d,owner,atom,0,4,0,6,&actual,&format,&count,&left,&data)
+    let rc = XGetWindowProperty(d,owner,atom,0,8,0,6,&actual,&format,&count,&left,&data)
     if data==null { return false }
     defer XFree(data)
-    if rc!=0 || actual!=6 || format!=32 || count!=4 || left!=0 || XGetSelectionOwner(d,selection)!=owner { return false }
+    if rc!=0 || actual!=6 || format!=32 || left!=0 || XGetSelectionOwner(d,selection)!=owner { return false }
     let words = data as *u64
+    let ver = words[0] & 0xffffffffu64
+    let flags = words[1] & 0xffffffffu64
+    let prof = words[2] & 0xffffffffu64
     let revision = words[3] & 0xffffffffu64
-    if words[0]!=1 || (words[1]!=7 && words[1]!=15) || words[2]>1 || revision==0 { return false }
-    io_print("version=1 capabilities=argb,opacity,backdrop profile=")
-    if words[2]==0 { io_print("basic") } else { io_print("slate") }
-    io_print(" revision=") io_print_i64(revision as i64)
-    if words[1]==15 { io_println(" reload=sighup") } else { io_println(" reload=disabled") }
-    return true
+    if prof>1 || revision==0 { return false }
+    if ver==1 {
+        if count!=4 || (flags!=7 && flags!=15) { return false }
+        io_print("version=1 capabilities=argb,opacity,backdrop profile=")
+        if prof==0 { io_print("basic") } else { io_print("slate") }
+        io_print(" revision=") io_print_i64(revision as i64)
+        if flags==15 { io_println(" reload=sighup") } else { io_println(" reload=disabled") }
+        return true
+    }
+    if ver==2 {
+        if count!=8 || (flags & 7)!=7 || (flags & 0xffffff00u64)!=0 { return false }
+        let shadow = (words[4] & 0xffffffffu64) as i64
+        let salpha = (words[5] & 0xffffffffu64) as i64
+        let fade_ms = (words[6] & 0xffffffffu64) as i64
+        let move_word = words[7] & 0xffffffffu64
+        let move_ms = (move_word & 0xffffu64) as i64
+        let reduced = ((move_word >> 16) & 1u64) as i64
+        if shadow>24 || salpha>255 || fade_ms>1000 || move_ms>1000 { return false }
+        io_print("version=2 capabilities=argb,opacity,backdrop")
+        if (flags & 16)!=0 { io_print(",shadow") }
+        if (flags & 32)!=0 { io_print(",fade") }
+        if (flags & 64)!=0 { io_print(",move") }
+        if (flags & 128)!=0 { io_print(",reduced_motion") }
+        io_print(" profile=")
+        if prof==0 { io_print("basic") } else { io_print("slate") }
+        io_print(" revision=") io_print_i64(revision as i64)
+        if (flags & 8)!=0 { io_print(" reload=sighup") } else { io_print(" reload=disabled") }
+        io_print(" shadow=") io_print_i64(shadow)
+        io_print(" alpha=") io_print_i64(salpha)
+        io_print(" fade_ms=") io_print_i64(fade_ms)
+        io_print(" move_ms=") io_print_i64(move_ms)
+        io_print(" reduced_motion=") io_print_i64(reduced)
+        io_println("")
+        return true
+    }
+    return false
 }
