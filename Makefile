@@ -5,7 +5,7 @@ SOURCES = $(wildcard src/*/*.fsc) src/main.fsc
 .PHONY: all check test strict clean compiler
 all: build/lopix-composite
 compiler:
-	@$(FICSHC) --version 2>&1 | grep -F 'ficshc 26.3.3.1 '
+	@$(FICSHC) --version 2>&1 | grep -E 'ficshc 26\.3\.(3\.1|4\.0) '
 build:
 	mkdir -p build
 build/lopix-composite: $(SOURCES) Makefile | compiler build
