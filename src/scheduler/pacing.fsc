@@ -336,6 +336,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     defer XFixesDestroyRegion(d,parts)
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
     let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
+    let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
     // clients tearing down their own windows during session shutdown.
@@ -439,7 +440,11 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             resized = false
         }
         if structural {
-            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,effectiveFadeMs(p.fx),nowNs) { return 1 }
+            // What is open already does not appear: at a start it only gets
+            // another painter, and must not let through what is below.
+            var fade = effectiveFadeMs(p.fx)
+            if rebuilds==0 { fade = 0 }
+            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,fade,nowNs) { return 1 }
             rebuilds += 1
             structural = false
             dirty = Repairs { screen:target.bounds }

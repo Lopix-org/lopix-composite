@@ -356,7 +356,7 @@ fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
         let lh = (b.bottom - b.y) as f32
         if lw<=0.0 || lh<=0.0 { continue }
         if !valid(clip(b, t.bounds)) { continue }
-        if sh && !layer.shaped && opaque(layer) { drawGlShadow(b, fx) }
+        if sh && !layer.plain && !layer.shaped && opaque(layer) { drawGlShadow(b, fx) }
 
         var cfg = t.rgbCfg
         var texFmt = GLX_TEXTURE_FORMAT_RGB_EXT

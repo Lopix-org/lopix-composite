@@ -8,6 +8,8 @@ struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
 struct Layer {
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
+    // Its owner asks for it as it is, at once: no fade, no shadow, no move.
+    plain:bool,
     shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
     animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
     moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
@@ -67,6 +69,19 @@ fn readAlpha(d:Display,w:Xid,atom:Xid) -> u16 {
     // Xlib expands format 32 into native longs.
     let value = (data as *u64)[0] & 0xffffffff
     return ((value+32768)/65537) as u16
+}
+
+// _NET_WM_BYPASS_COMPOSITOR = 1. Composition itself goes on.
+fn asksPlain(d:Display,w:Xid,atom:Xid) -> bool {
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let status = XGetWindowProperty(d,w,atom,0,1,0,6,&actual,&format,&count,&left,&data)
+    if data==null { return false }
+    defer XFree(data)
+    return status==0 && actual==6 && format==32 && count==1 && left==0 && ((data as *u64)[0] & 0xffffffff)==1
 }
 
 fn syncMask(d:Display,l:*Layer) {
@@ -136,7 +151,7 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -199,7 +214,8 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
             if dtImp > 0 { importUs += dtImp }
             layer.alpha = 65535
             layer.maskAlpha = 65535
-            if fadeMs>0 {
+            layer.plain = asksPlain(d,w,plainAtom)
+            if fadeMs>0 && !layer.plain {
                 layer.animAlpha = 0
                 layer.fadeStartNs = nowNs
                 layer.fadeActive = true

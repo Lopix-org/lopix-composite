@@ -13,6 +13,7 @@ extern "libc.so.6" fn strtol(s:Arg,end:**u8,base:i32) -> i64
 extern "libc.so.6" fn setenv(name:Arg,value:Arg,overwrite:i32) -> i32
 extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
 extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32) -> i32
 extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
 
 const CM = "/fixtures/xcompmgr"
@@ -216,7 +217,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"effects-lopix")==0 || strcmp(argv[1],"effects-xvfb")==0 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
-        if !effects() { dump(LOG) dump("/tmp/query") return 18 }
+        if !effects() || !plainWindows() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
     if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
@@ -584,6 +585,73 @@ fn effects() -> bool {
     io_print(" move_steps=") io_print_i64(mSteps)
     io_print(" move_us=") io_print_i64(lastCounter(&buf," move_us="))
     io_println("")
+    return true
+}
+
+fn mapped(d:Display,x:i32,y:i32,w:u32,h:u32,rgb:u64,plain:Xid) -> Xid {
+    let id = XCreateSimpleWindow(d,XRootWindow(d,0),x,y,w,h,0,0,rgb)
+    var one:[1]u64 = [1]
+    if plain!=0 { XChangeProperty(d,id,plain,6,32,0,&one[0],1) }
+    XMapWindow(d,id)
+    XSync(d,0)
+    return id
+}
+
+// Only these two colors may show, for as long as a fade would take, and the second at the end.
+fn onlyBetween(d:Display,x:i32,y:i32,from:i64,to:i64,what:Arg) -> bool {
+    let start = os_clock_ns()
+    var last:i64 = -1
+    while os_clock_ns()-start<400000000 {
+        last = pixel(d,x,y)
+        if last!=from && last!=to { io_print(what) io_print(": saw ") io_print_i64(last) io_println("") return false }
+        os_sleep_ms(2)
+    }
+    if last!=to { io_print(what) io_print(": ended with ") io_print_i64(last) io_println("") }
+    return last==to
+}
+
+// A cover must hide what is below it at every moment, also with a slow fade.
+fn plainWindows() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let plain = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
+    let secret = mapped(d,50,50,300,200,0xff0000,0)
+    let open = mapped(d,50,50,300,200,0x00ff00,0)
+    if !replaceProfile("v2 backdrop=slate shadow=24 shadow_alpha=255 fade_ms=1000 move_ms=1000 reduced_motion=0"[..]) { return false }
+    let _ = unlink(LOG)
+    let args = [CM,"--profile",PROFILE,"--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    if !onlyBetween(d,100,100,0x00ff00,0x00ff00,"open before the start") { return false }
+    // Another window does fade, so the wait above was long enough to see one.
+    let fades = mapped(d,400,300,60,60,0xffffff,0)
+    var partial = false
+    for _ in 0..200 {
+        let now = pixel(d,430,330)
+        if now!=0x223344 && now!=0xffffff { partial = true break }
+        os_sleep_ms(2)
+    }
+    if !partial { io_println("an ordinary window did not fade") return false }
+    let cover = mapped(d,60,60,100,100,0x0000ff,plain)
+    if !onlyBetween(d,100,100,0x00ff00,0x0000ff,"asks to be plain") { return false }
+    if pixel(d,100,164)!=0x00ff00 { io_println("a plain window has a shadow") return false }
+    XMoveResizeWindow(d,cover,60,60,140,140)
+    XSync(d,0)
+    if !onlyBetween(d,100,100,0x0000ff,0x0000ff,"grown") { return false }
+    if pixel(d,190,190)!=0x0000ff { io_println("a grown plain window is not whole") return false }
+    XMoveWindow(d,cover,200,60)
+    XSync(d,0)
+    if !onlyBetween(d,330,100,0x00ff00,0x0000ff,"moved") { return false }
+    XDestroyWindow(d,fades)
+    XDestroyWindow(d,cover)
+    XDestroyWindow(d,open)
+    XDestroyWindow(d,secret)
+    XSync(d,0)
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    var buf:[8192]u8
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_println("plain windows passed: start, map, resize and move without a gap")
     return true
 }
 

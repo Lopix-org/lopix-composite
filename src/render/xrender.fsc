@@ -175,7 +175,7 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
         let layer = layers.data[i]
         let b = layer.bounds
         let ea = effectiveAlpha(layer)
-        if ea!=0 && sh && !layer.shaped && opaque(layer) && i>=first {
+        if ea!=0 && sh && !layer.plain && !layer.shaped && opaque(layer) && i>=first {
             drawShadow(d,t,b,r,fx)
         }
         if ea!=0 && bl && layer.blurCount>0 {

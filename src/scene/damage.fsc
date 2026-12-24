@@ -146,7 +146,7 @@ fn queueMove(layers:*Stack,c:*Configure,moveMs:i32,nowNs:i64) -> bool {
         if c.above!=l.below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
             || c.height+2*c.border!=b.bottom-b.y { return false }
         let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
-        if moveMs>0 && (r.x!=b.x || r.y!=b.y) {
+        if moveMs>0 && !l.plain && (r.x!=b.x || r.y!=b.y) {
             layers.data[i].moveFrom = b
             layers.data[i].moveTo = r
             layers.data[i].moveStartNs = nowNs
