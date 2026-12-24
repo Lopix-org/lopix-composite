@@ -72,7 +72,7 @@ fn checkRepairs(damaged:bool) -> bool {
     if damaged { add(&p,old) }
     else { exposed.right = next.x }
     add(&p,crossing)
-    applyChanges(null,&layers,0,0,&p,Effects { version:1 })
+    applyChanges(null,&layers,0,0,0,&p,Effects { version:1 })
     if p.len!=3 || p.collapsed { return false }
     var area:i32
     var found:[3]bool
@@ -110,7 +110,26 @@ fn checkV2Profile() -> bool {
     let sb = shadowBounds(Rect { x:100,y:100,right:200,bottom:200 },Effects { version:2,shadow:12,shadow_alpha:90 })
     if sb.x!=88 || sb.y!=92 || sb.right!=212 || sb.bottom!=216 { return false }
     let nb = shadowBounds(Rect { x:100,y:100,right:200,bottom:200 },Effects { version:1 })
-    return nb.x==100 && nb.y==100 && nb.right==200 && nb.bottom==200
+    return nb.x==100 && nb.y==100 && nb.right==200 && nb.bottom==200 && checkStyles()
+}
+
+// How far a style reaches, what it hides, and how a profile scales its shadow.
+fn checkStyles() -> bool {
+    drawsStyles = true
+    defer { drawsStyles = false }
+    var l = Layer { bounds:Rect { x:100,y:100,right:300,bottom:300 },alpha:65535,animAlpha:65535,maskAlpha:65535,rectangularRGB:true,styled:true }
+    l.style = Style { radius:8,ring:1,y1:12,blur1:36,alpha1:153 }
+    let plain = Effects { version:1 }
+    let b = footprint(&l,l.bounds,plain)
+    if b.x!=42 || b.right!=358 || b.y!=42 || b.bottom!=358 { return false }
+    let none = footprint(&l,l.bounds,Effects { version:2 })
+    if none.x!=99 || none.bottom!=301 { return false }
+    let full = styleOf(&l,Effects { version:2,shadow:18,shadow_alpha:115 })
+    let less = styleOf(&l,Effects { version:2,shadow:9,shadow_alpha:60 })
+    if !sameStyle(&full,&l.style) || less.blur1!=18 || less.alpha1!=79 || less.radius!=8 { return false }
+    if hides(&l,l.bounds) || !hides(&l,Rect { x:107,y:100,right:293,bottom:300 }) || hides(&l,Rect { x:100,y:100,right:110,bottom:110 }) { return false }
+    l.plain = true
+    return hides(&l,l.bounds) && footprint(&l,l.bounds,plain).x==100
 }
 
 fn checkBlur() -> bool {

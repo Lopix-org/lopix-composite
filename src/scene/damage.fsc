@@ -15,8 +15,51 @@ fn shadowBounds(b:Rect,fx:Effects) -> Rect {
     let off = rad/3
     return Rect { x:b.x-rad,y:b.y-rad+off,right:b.right+rad,bottom:b.bottom+rad+off }
 }
+// The style as drawn. A profile with effects sets how strong shadows are: 18 px
+// and 45 % show them as asked for, zero takes them away.
+fn styleOf(l:*const Layer,fx:Effects) -> Style {
+    if !drawsStyles || !l.styled || l.shaped || l.plain { return Style {} }
+    var s = l.style
+    // A style without a use for round corners has square ones.
+    let b = l.bounds
+    let most = smaller(b.right-b.x,b.bottom-b.y)/2
+    if s.radius>most { s.radius = most }
+    if fx.version==2 {
+        let size = fx.shadow
+        let strength = fx.shadow_alpha as i32
+        if size<=0 { s.alpha1 = 0; s.alpha2 = 0 }
+        s.y1 = s.y1*size/18; s.blur1 = smaller(160,s.blur1*size/18)
+        s.y2 = s.y2*size/18; s.blur2 = smaller(160,s.blur2*size/18)
+        s.alpha1 = smaller(255,s.alpha1*strength/115); s.alpha2 = smaller(255,s.alpha2*strength/115)
+    }
+    return s
+}
+// Only the RENDER backend draws them.
+var drawsStyles:bool = false
+fn dressed(l:*const Layer) -> bool { return drawsStyles && l.styled && !l.shaped && !l.plain }
+// A blur is over after two and a half deviations, half a blur each.
+fn styleReach(s:*const Style) -> i32 {
+    var reach:i32 = 0
+    if s.alpha1>0 { reach = s.y1+(s.blur1*5+3)/4 }
+    if s.alpha2>0 { reach = larger(reach,s.y2+(s.blur2*5+3)/4) }
+    return reach+s.ring
+}
+// Everything drawn for a window whose own pixels are b.
+fn footprint(l:*const Layer,b:Rect,fx:Effects) -> Rect {
+    if !dressed(l) { return shadowBounds(b,fx) }
+    let s = styleOf(l,fx)
+    return expandRect(b,styleReach(&s))
+}
+// True when nothing below shows through anywhere in r.
+fn hides(l:*const Layer,r:Rect) -> bool {
+    if !opaque(*l) || !contains(l.bounds,r) { return false }
+    if !dressed(l) || l.style.radius<=l.style.ring { return true }
+    let n = l.style.radius-l.style.ring
+    let b = l.bounds
+    return contains(Rect { x:b.x+n,y:b.y,right:b.right-n,bottom:b.bottom },r) ||
+        contains(Rect { x:b.x,y:b.y+n,right:b.right,bottom:b.bottom-n },r)
+}
 fn expandRect(r:Rect,m:i32) -> Rect {
-    if m<=0 { return r }
     return Rect { x:r.x-m,y:r.y-m,right:r.right+m,bottom:r.bottom+m }
 }
 fn blurRectRoot(l:*const Layer,idx:i64) -> Rect {
@@ -25,7 +68,7 @@ fn blurRectRoot(l:*const Layer,idx:i64) -> Rect {
     return clip(b,Rect { x:b.x+br.x,y:b.y+br.y,right:b.x+br.right,bottom:b.y+br.bottom })
 }
 fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
-    var out = shadowBounds(l.bounds,fx)
+    var out = footprint(l,l.bounds,fx)
     let m = effectiveBlur(fx)
     if m>0 && l.blurCount>0 {
         for j in 0..l.blurCount {
@@ -95,8 +138,7 @@ fn add(p:*Repairs,area:Rect) {
 
 fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     for i in start..layers.len {
-        let l = layers.data[i]
-        if opaque(l) && contains(l.bounds,r) { return true }
+        if hides(&layers.data[i],r) { return true }
     }
     return false
 }
@@ -162,7 +204,7 @@ fn queueMove(layers:*Stack,c:*Configure,moveMs:i32,nowNs:i64) -> bool {
     return false
 }
 
-fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,p:*Repairs,fx:Effects) {
+fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,p:*Repairs,fx:Effects) {
     for i in 0..layers.len {
         let destination = layers.data[i].destination
         if valid(destination) {
@@ -182,6 +224,23 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,p:*Repairs,fx:Effe
             let changed = readBlurRegion(d,w,blurAtom,&layers.data[i])
             endImport()
             if !vanished && changed { add(p,layerBounds(&layers.data[i],fx)) }
+        }
+        if layers.data[i].pendingStyle {
+            layers.data[i].pendingStyle = false
+            let l = &layers.data[i]
+            let before = l.style
+            let had = l.styled
+            let old = layerBounds(l,fx)
+            beginImport(d,l.window)
+            readStyle(d,l.window,styleAtom,l)
+            endImport()
+            if !vanished && (had!=l.styled || !sameStyle(&before,&l.style)) {
+                let now = layerBounds(l,fx)
+                let all = Rect { x:smaller(old.x,now.x),y:smaller(old.y,now.y),right:larger(old.right,now.right),bottom:larger(old.bottom,now.bottom) }
+                // Only what is around the window and its corners.
+                let n = larger(before.radius,l.style.radius)
+                exposeOld(p,all,expandRect(l.bounds,-n))
+            }
         }
         if !layers.data[i].pendingAlpha { continue }
         layers.data[i].pendingAlpha = false

@@ -1,0 +1,335 @@
+// Draws what a window style asks for: round corners, a ring and up to two
+// shadows around a window. The masks are made once per style and size class,
+// then every frame only composites strips and corners of them.
+import x11.api
+import control.profile
+import scene.stack
+import scene.damage
+import std.os
+
+extern "libX11.so.6" fn XCreateImage(d:Display,visual:*u8,depth:u32,format:i32,offset:i32,data:*u8,w:u32,h:u32,pad:i32,line:i32) -> *u8
+extern "libX11.so.6" fn XPutImage(d:Display,w:Xid,gc:*u8,image:*u8,sx:i32,sy:i32,x:i32,y:i32,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XCreateGC(d:Display,w:Xid,mask:u64,values:*u8) -> *u8
+extern "libX11.so.6" fn XFreeGC(d:Display,gc:*u8) -> i32
+extern "libXrender.so.1" fn XRenderFindStandardFormat(d:Display,format:i32) -> *u8
+extern "libm.so.6" fn sqrt(x:f64) -> f64
+
+const SIDE = 1280 // Fits the largest style readStyle accepts.
+const SKINS = 12
+var field:[SIDE*SIDE]f32
+var level:[SIDE*SIDE]f32
+var line:[SIDE]f32
+var bytes:[SIDE*SIDE]u8
+
+struct Mask { pixmap:Xid, picture:Xid }
+struct Skin {
+    style:Style, width:i32, height:i32, used:i64,
+    // The shadow of a small window with these masks for its middle parts.
+    shade:Mask, column:Mask, row:Mask, stretchX:bool, stretchY:bool,
+    corner:Mask, faded:Mask, disc:Mask, ring:Mask,
+    shadowInk:Xid, ringInk:Xid,
+}
+var skins:[SKINS]Skin
+var skinClock:i64 = 0
+var skinOps:i64 = 0
+var skinUs:i64 = 0
+
+// How much of a pixel a rectangle with round corners covers.
+fn coverage(px:i32,py:i32,r:Rect,radius:i32) -> f64 {
+    let x = px as f64+0.5
+    let y = py as f64+0.5
+    if radius<=0 {
+        if px>=r.x && px<r.right && py>=r.y && py<r.bottom { return 1.0 }
+        return 0.0
+    }
+    let left = (r.x+radius) as f64
+    let right = (r.right-radius) as f64
+    let top = (r.y+radius) as f64
+    let bottom = (r.bottom-radius) as f64
+    var dx = 0.0
+    var dy = 0.0
+    if x<left { dx = left-x } else if x>right { dx = x-right }
+    if y<top { dy = top-y } else if y>bottom { dy = y-bottom }
+    let c = 0.5+radius as f64-sqrt(dx*dx+dy*dy)
+    if c<=0.0 { return 0.0 }
+    if c>=1.0 { return 1.0 }
+    return c
+}
+
+// One box average along a line of n values, step apart.
+fn box(at:i64,step:i64,n:i64,reach:i64) {
+    var sum = 0.0
+    for i in 0..n { line[i] = field[at+i*step] }
+    for i in 0..reach { if i<n { sum += line[i] as f64 } }
+    let share = 1.0/(2*reach+1) as f64
+    for i in 0..n {
+        if i+reach<n { sum += line[i+reach] as f64 }
+        if i>reach { sum -= line[i-reach-1] as f64 }
+        field[at+i*step] = (sum*share) as f32
+    }
+}
+
+// Three boxes come within a few percent of a Gaussian. The blur is twice its
+// deviation, as in a style sheet.
+fn soften(w:i64,h:i64,blur:i32) {
+    if blur<=0 { return }
+    let sigma = blur as f64/2.0
+    let ideal = 12.0*sigma*sigma
+    var low = sqrt(ideal/3.0+1.0) as i64
+    if low%2==0 { low -= 1 }
+    let l = low as f64
+    let many = ((ideal-3.0*l*l-12.0*l-9.0)/(-4.0*l-4.0)+0.5) as i64
+    for pass in 0..3 {
+        var size = low
+        if pass>=many { size += 2 }
+        let reach = (size-1)/2
+        if reach<=0 { continue }
+        for y in 0..h { box(y*SIDE,1,w,reach) }
+        for x in 0..w { box(x,SIDE,h,reach) }
+    }
+}
+
+fn cast(w:i64,h:i64,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
+    if alpha<=0 { return }
+    let at = Rect { x:r.x,y:r.y+y,right:r.right,bottom:r.bottom+y }
+    for j in 0..h { for i in 0..w { field[j*SIDE+i] = coverage(i as i32,j as i32,at,radius) as f32 } }
+    soften(w,h,blur)
+    let a = alpha as f64/255.0
+    for j in 0..h { for i in 0..w {
+        let k = j*SIDE+i
+        level[k] = (level[k] as f64*(1.0-a*field[k] as f64)) as f32
+    } }
+}
+
+fn upload(d:Display,overlay:Xid,x:i32,y:i32,w:i32,h:i32,tiled:bool) -> Mask {
+    var m:Mask
+    m.pixmap = XCreatePixmap(d,overlay,w as u32,h as u32,8)
+    let gc = XCreateGC(d,m.pixmap,0,null)
+    let image = XCreateImage(d,null,8,2,0,&bytes[0],SIDE as u32,SIDE as u32,8,SIDE as i32)
+    if image!=null {
+        XPutImage(d,m.pixmap,gc,image,x,y,0,0,w as u32,h as u32)
+        XFree(image) // The bytes stay ours.
+    }
+    XFreeGC(d,gc)
+    var attributes:[12]u64
+    var mask:u64 = 0
+    if tiled { attributes[0] = 1; mask = 1 }
+    m.picture = XRenderCreatePicture(d,m.pixmap,XRenderFindStandardFormat(d,2),mask,&attributes[0] as *u8)
+    return m
+}
+fn dropMask(d:Display,m:*Mask) {
+    if m.picture!=0 { XRenderFreePicture(d,m.picture) }
+    if m.pixmap!=0 { XFreePixmap(d,m.pixmap) }
+    *m = Mask {}
+}
+fn dropSkin(d:Display,s:*Skin) {
+    dropMask(d,&s.shade); dropMask(d,&s.column); dropMask(d,&s.row)
+    dropMask(d,&s.corner); dropMask(d,&s.faded); dropMask(d,&s.disc); dropMask(d,&s.ring)
+    if s.shadowInk!=0 { XRenderFreePicture(d,s.shadowInk) }
+    if s.ringInk!=0 { XRenderFreePicture(d,s.ringInk) }
+    *s = Skin {}
+}
+
+fn ink(d:Display,rgb:u32,alpha:u16) -> Xid {
+    var c = inkColor(rgb,alpha)
+    return XRenderCreateSolidFill(d,&c)
+}
+fn inkColor(rgb:u32,alpha:u16) -> Color {
+    let a = alpha as u32
+    return Color { red:(((rgb>>16)&255)*257*a/65535) as u16,green:(((rgb>>8)&255)*257*a/65535) as u16,
+        blue:((rgb&255)*257*a/65535) as u16,alpha:alpha }
+}
+
+fn cornerSide(s:*const Style) -> i32 { return larger(s.radius,s.ring) }
+fn innerRadius(s:*const Style) -> i32 { return larger(s.radius-s.ring,0) }
+fn casts(s:*const Style) -> bool { return s.alpha1>0 || s.alpha2>0 }
+
+// The four corners of a square of twice that side, less a smaller one inside.
+fn plate(d:Display,overlay:Xid,side:i32,radius:i32,ring:i32,inner:i32) -> Mask {
+    let r = Rect { right:2*side,bottom:2*side }
+    let hole = Rect { x:ring,y:ring,right:2*side-ring,bottom:2*side-ring }
+    for j in 0..(2*side as i64) { for i in 0..(2*side as i64) {
+        var c = coverage(i as i32,j as i32,r,radius)
+        if inner>=0 { c -= coverage(i as i32,j as i32,hole,inner) }
+        if c<0.0 { c = 0.0 }
+        bytes[j*SIDE+i] = (c*255.0+0.5) as u8
+    } }
+    return upload(d,overlay,0,0,2*side,2*side,false)
+}
+
+// width and height are those of the ring's outside.
+fn findSkin(d:Display,overlay:Xid,style:*const Style,width:i32,height:i32) -> *Skin {
+    let out = styleReach(style)-style.ring
+    let deep = style.radius+out
+    var w = width
+    var h = height
+    if w>2*deep+1 { w = 2*deep+1 }
+    if h>2*deep+1 { h = 2*deep+1 }
+    let wide = width>w
+    let tall = height>h
+    skinClock += 1
+    var oldest:i64 = 0
+    for i in 0..SKINS {
+        let s = &skins[i]
+        if s.used!=0 && sameStyle(&s.style,style) && s.width==w && s.height==h && s.stretchX==wide && s.stretchY==tall {
+            s.used = skinClock
+            return s
+        }
+        if s.used<skins[oldest].used { oldest = i }
+    }
+    let s = &skins[oldest]
+    dropSkin(d,s)
+    s.style = *style; s.width = w; s.height = h; s.used = skinClock
+    s.stretchX = wide; s.stretchY = tall
+    s.shadowInk = ink(d,style.shadow,65535)
+    s.ringInk = ink(d,style.color,65535)
+    if casts(style) {
+        let fw = w+2*out
+        let fh = h+2*out
+        let r = Rect { x:out,y:out,right:out+w,bottom:out+h }
+        for j in 0..(fh as i64) { for i in 0..(fw as i64) { level[j*SIDE+i] = 1.0 } }
+        cast(fw as i64,fh as i64,r,style.radius,style.y1,style.blur1,style.alpha1)
+        cast(fw as i64,fh as i64,r,style.radius,style.y2,style.blur2,style.alpha2)
+        // Nothing below the window itself, which may be translucent.
+        for j in 0..(fh as i64) { for i in 0..(fw as i64) {
+            let k = j*SIDE+i
+            let a = (1.0-level[k] as f64)*(1.0-coverage(i as i32,j as i32,r,style.radius))
+            bytes[k] = (a*255.0+0.5) as u8
+        } }
+        s.shade = upload(d,overlay,0,0,fw,fh,false)
+        if wide { s.column = upload(d,overlay,out+deep,0,1,fh,true) }
+        if tall { s.row = upload(d,overlay,0,out+deep,fw,1,true) }
+    }
+    let side = cornerSide(style)
+    let inner = innerRadius(style)
+    if style.ring>0 {
+        s.disc = plate(d,overlay,side,style.radius,0,-1)
+        s.ring = plate(d,overlay,side,style.radius,style.ring,inner)
+    }
+    if inner>0 {
+        s.corner = plate(d,overlay,inner,inner,0,-1)
+        s.faded = plate(d,overlay,inner,inner,0,-1)
+    }
+    return s
+}
+
+fn stamp(d:Display,back:Xid,source:Xid,mask:Xid,area:Rect,r:Rect,mx:i32,my:i32) {
+    let q = clip(area,r)
+    if !valid(q) { return }
+    XRenderComposite(d,3,source,mask,back,0,0,mx+q.x-area.x,my+q.y-area.y,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    skinOps += 1
+}
+
+struct Span { from:i32, to:i32, at:i32, stretched:bool }
+// The parts of one direction: start, repeated middle and end.
+fn spans(length:i32,mask:i32,stretched:bool,out:*Span) -> i64 {
+    if !stretched { out[0] = Span { to:length }; return 1 }
+    let half = (mask-1)/2
+    out[0] = Span { to:half }
+    out[1] = Span { from:half,to:length-half,stretched:true }
+    out[2] = Span { from:length-half,to:length,at:half+1 }
+    return 3
+}
+
+fn drawShade(d:Display,back:Xid,s:*const Skin,outer:Rect,r:Rect,source:Xid) {
+    let out = styleReach(&s.style)-s.style.ring
+    let all = expandRect(outer,out)
+    let edge = out+s.style.radius
+    // Only the outside shows. The middle of the masks is empty.
+    let bands = [Rect { x:all.x,y:all.y,right:all.right,bottom:all.y+edge },
+        Rect { x:all.x,y:larger(all.bottom-edge,all.y+edge),right:all.right,bottom:all.bottom },
+        Rect { x:all.x,y:all.y+edge,right:all.x+edge,bottom:all.bottom-edge },
+        Rect { x:larger(all.right-edge,all.x+edge),y:all.y+edge,right:all.right,bottom:all.bottom-edge }]
+    var columns:[3]Span
+    var rows:[3]Span
+    let nx = spans(all.right-all.x,s.width+2*out,s.stretchX,&columns[0])
+    let ny = spans(all.bottom-all.y,s.height+2*out,s.stretchY,&rows[0])
+    for band in bands {
+        let area = clip(band,r)
+        if !valid(area) { continue }
+        for i in 0..nx { for j in 0..ny {
+            let c = columns[i]
+            let w = rows[j]
+            if c.stretched && w.stretched { continue }
+            let part = Rect { x:all.x+c.from,y:all.y+w.from,right:all.x+c.to,bottom:all.y+w.to }
+            if c.stretched { stamp(d,back,source,s.column.picture,part,area,0,w.at) }
+            else if w.stretched { stamp(d,back,source,s.row.picture,part,area,c.at,0) }
+            else { stamp(d,back,source,s.shade.picture,part,area,c.at,w.at) }
+        } }
+    }
+}
+
+fn corners(b:Rect,side:i32,out:*Rect) {
+    out[0] = Rect { x:b.x,y:b.y,right:b.x+side,bottom:b.y+side }
+    out[1] = Rect { x:b.right-side,y:b.y,right:b.right,bottom:b.y+side }
+    out[2] = Rect { x:b.x,y:b.bottom-side,right:b.x+side,bottom:b.bottom }
+    out[3] = Rect { x:b.right-side,y:b.bottom-side,right:b.right,bottom:b.bottom }
+}
+
+// Everything around the window. The window itself follows with drawRound.
+fn drawAround(d:Display,overlay:Xid,back:Xid,layer:*const Layer,fx:Effects,r:Rect) -> *Skin {
+    let style = styleOf(layer,fx)
+    let b = layer.bounds
+    let outer = expandRect(b,style.ring)
+    let t0 = os_clock_ns()
+    let s = findSkin(d,overlay,&style,outer.right-outer.x,outer.bottom-outer.y)
+    let alpha = effectiveAlpha(*layer)
+    if casts(&style) {
+        var source = s.shadowInk
+        if alpha!=65535 { source = ink(d,style.shadow,alpha) }
+        drawShade(d,back,s,outer,r,source)
+        if alpha!=65535 { XRenderFreePicture(d,source) }
+    }
+    if style.ring>0 {
+        var source = s.ringInk
+        if alpha!=65535 { source = ink(d,style.color,alpha) }
+        let side = cornerSide(&style)
+        // A full corner below an opaque window leaves no seam between them.
+        var mask = s.disc.picture
+        if !opaque(*layer) { mask = s.ring.picture }
+        var at:[4]Rect
+        corners(outer,side,&at[0])
+        for i in 0..4 { stamp(d,back,source,mask,at[i],r,(i as i32%2)*side,(i as i32/2)*side) }
+        if alpha!=65535 { XRenderFreePicture(d,source) }
+        var c = inkColor(style.color,alpha)
+        let n = style.ring
+        let sides = [Rect { x:outer.x+side,y:outer.y,right:outer.right-side,bottom:outer.y+n },
+            Rect { x:outer.x+side,y:outer.bottom-n,right:outer.right-side,bottom:outer.bottom },
+            Rect { x:outer.x,y:outer.y+side,right:outer.x+n,bottom:outer.bottom-side },
+            Rect { x:outer.right-n,y:outer.y+side,right:outer.right,bottom:outer.bottom-side }]
+        for part in sides {
+            let q = clip(part,r)
+            if valid(q) { XRenderFillRectangle(d,3,back,&c,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32); skinOps += 1 }
+        }
+    }
+    let dt = (os_clock_ns()-t0)/1000
+    if dt>0 { skinUs += dt }
+    return s
+}
+
+// The corners of the window. Returns what is left to copy as it is.
+fn drawRound(d:Display,back:Xid,s:*const Skin,layer:*const Layer,r:Rect,rest:*Rect) -> i64 {
+    let b = layer.bounds
+    let side = innerRadius(&s.style)
+    if side<=0 { rest[0] = b; return 1 }
+    var mask = s.corner.picture
+    var at:[4]Rect
+    corners(b,side,&at[0])
+    var ready = layer.mask==0
+    for i in 0..4 {
+        let q = clip(at[i],r)
+        if !valid(q) { continue }
+        if !ready {
+            XRenderComposite(d,1,layer.mask,s.corner.picture,s.faded.picture,0,0,0,0,0,0,(2*side) as u32,(2*side) as u32)
+            mask = s.faded.picture
+            ready = true
+        }
+        XRenderComposite(d,3,layer.picture,mask,back,q.x-b.x,q.y-b.y,
+            (i as i32%2)*side+q.x-at[i].x,(i as i32/2)*side+q.y-at[i].y,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+        skinOps += 1
+    }
+    rest[0] = Rect { x:b.x+side,y:b.y,right:b.right-side,bottom:b.y+side }
+    rest[1] = Rect { x:b.x,y:b.y+side,right:b.right,bottom:b.bottom-side }
+    rest[2] = Rect { x:b.x+side,y:b.bottom-side,right:b.right-side,bottom:b.bottom }
+    return 3
+}

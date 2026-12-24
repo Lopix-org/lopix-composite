@@ -26,6 +26,12 @@ fn publish(d:Display,out:*Publisher,p:*Profile) {
     XChangeProperty(d,out.owner,out.atom,6,32,0,&data[0],4)
 }
 
+// Tells a window manager that _LOPIX_WINDOW_STYLE_V1 is drawn here.
+fn publishStyles(d:Display,out:*Publisher) {
+    var version:u64 = 1
+    XChangeProperty(d,out.owner,XInternAtom(d,"_LOPIX_COMPOSITE_STYLES",0),6,32,0,&version,1)
+}
+
 fn discover(d:Display,selection:Xid) -> bool {
     let owner = XGetSelectionOwner(d,selection)
     if owner==0 { return false }

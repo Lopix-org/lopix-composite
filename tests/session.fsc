@@ -217,7 +217,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"effects-lopix")==0 || strcmp(argv[1],"effects-xvfb")==0 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
-        if !effects() || !plainWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        if !effects() || !plainWindows() || !styledWindows() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
     if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
@@ -310,6 +310,8 @@ extern "libc.so.6" fn rename(from:Arg,to:Arg) -> i32
 extern "libc.so.6" fn unlink(path:Arg) -> i32
 extern "libc.so.6" fn close(fd:i32) -> i32
 extern "libc.so.6" fn mkfifo(path:Arg,mode:u32) -> i32
+extern "libX11.so.6" fn XSetWindowBackground(d:Display,w:Xid,pixel:u64) -> i32
+extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
 
 fn replaceProfile(data:[]const u8) -> bool {
     return save("/tmp/new",data) && rename("/tmp/new",PROFILE)==0
@@ -652,6 +654,76 @@ fn plainWindows() -> bool {
     var buf:[8192]u8
     if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
     io_println("plain windows passed: start, map, resize and move without a gap")
+    return true
+}
+
+fn becomes(d:Display,x:i32,y:i32,rgb:i64,what:Arg) -> bool {
+    var last:i64 = -1
+    for _ in 0..500 {
+        last = pixel(d,x,y)
+        if last==rgb { return true }
+        os_sleep_ms(4)
+    }
+    io_print(what) io_print(": saw ") io_print_i64(last) io_println("")
+    return false
+}
+
+// Round corners, a ring and a shadow around a window, and all gone again.
+fn styledWindows() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let _ = unlink(LOG)
+    let args = [CM,"-n","--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    let atom = XInternAtom(d,"_LOPIX_WINDOW_STYLE_V1",0)
+    var asks:[10]u64 = [8,1,0xff0000,0,12,36,153,2,8,102]
+    let below = mapped(d,0,0,640,480,0xffffff,0)
+    let win = XCreateSimpleWindow(d,XRootWindow(d,0),200,120,200,150,0,0,0x0000ff)
+    XChangeProperty(d,win,atom,6,32,0,&asks[0],10)
+    XMapWindow(d,win)
+    XSync(d,0)
+    if !becomes(d,300,180,0x0000ff,"styled") || !becomes(d,199,180,0xff0000,"ring") || !becomes(d,300,119,0xff0000,"top ring") { return false }
+    let corner = pixel(d,200,120)
+    let under = pixel(d,300,285)
+    let over = pixel(d,300,105)
+    if corner==0x0000ff || corner==0xff0000 || pixel(d,207,120)!=0x0000ff || pixel(d,200,127)!=0x0000ff { io_println("the corner is not round") return false }
+    if lum(under)>=lum(over) || lum(over)>=lum(0xffffff) || pixel(d,300,340)!=0xffffff {
+        io_print("shadow below and above: ") io_print_i64(under) io_print(" ") io_print_i64(over) io_println("") return false
+    }
+    // Below the shadow's end nothing changes. A lighter one repaints only around the window.
+    var buf:[8192]u8
+    if snapshot(cm,buf[..])<0 { return false }
+    let before = lastCounter(&buf," pixels=")
+    asks[6] = 60
+    XChangeProperty(d,win,atom,6,32,0,&asks[0],10)
+    XSync(d,0)
+    var lighter = false
+    for _ in 0..500 { if lum(pixel(d,300,285))>lum(under) { lighter = true break } os_sleep_ms(4) }
+    if !lighter { io_println("the shadow stayed") return false }
+    if snapshot(cm,buf[..])<0 { return false }
+    let cost = lastCounter(&buf," pixels=")-before
+    if cost<=0 || cost>316*266-180*130 { io_print("a new shadow painted ") io_print_i64(cost) io_println(" pixels") return false }
+    // The window's own drawing leaves its corners alone.
+    XSetWindowBackground(d,win,0x00ff00)
+    XClearWindow(d,win)
+    XSync(d,0)
+    if !becomes(d,300,180,0x00ff00,"redrawn") { return false }
+    if pixel(d,200,120)==0x00ff00 || pixel(d,199,180)!=0xff0000 { io_println("drawing went over the frame") return false }
+    XMoveWindow(d,win,60,120)
+    XSync(d,0)
+    if !becomes(d,59,180,0xff0000,"moved ring") || !becomes(d,399,180,0xffffff,"left behind") || !becomes(d,380,285,0xffffff,"old shadow") { return false }
+    // A record of the wrong length is no style.
+    XChangeProperty(d,win,atom,6,32,0,&asks[0],9)
+    XSync(d,0)
+    if !becomes(d,60,120,0x00ff00,"square again") || !becomes(d,59,180,0xffffff,"no ring") || !becomes(d,160,285,0xffffff,"no shadow") { return false }
+    XDestroyWindow(d,win)
+    XDestroyWindow(d,below)
+    XSync(d,0)
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_println("styled windows passed: corners, ring, shadow, redraw, move and removal")
     return true
 }
 

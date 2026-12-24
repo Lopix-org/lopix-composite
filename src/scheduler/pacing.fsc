@@ -5,6 +5,7 @@ import x11.manager
 import scene.stack
 import scene.damage
 import render.xrender
+import render.skin
 import render.glx
 import std.io
 import std.os
@@ -201,8 +202,8 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print(" moves=") io_print_i64(moves)
     io_print(" opacity=") io_print_i64(changes)
     io_print(" fallback=") io_print_i64(fallbacks)
-    io_print(" shadow_ops=") io_print_i64(shadowOps)
-    io_print(" shadow_us=") io_print_i64(shadowUs)
+    io_print(" shadow_ops=") io_print_i64(shadowOps+skinOps)
+    io_print(" shadow_us=") io_print_i64(shadowUs+skinUs)
     io_print(" blur_radius=") io_print_i64(effectiveBlur(fx) as i64)
     io_print(" blur_passes=") io_print_i64(effectiveBlurPasses(fx) as i64)
     io_print(" blur_ops=") io_print_i64(blurOps)
@@ -243,14 +244,14 @@ fn snapAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects) {
             layers.data[i].fadeActive = false
             layers.data[i].animAlpha = 65535
             syncMask(d,&layers.data[i])
-            add(dirty,shadowBounds(layers.data[i].bounds,fx))
+            add(dirty,footprint(&layers.data[i],layers.data[i].bounds,fx))
         }
         if layers.data[i].moveActive {
-            let old = shadowBounds(layers.data[i].bounds,fx)
+            let old = footprint(&layers.data[i],layers.data[i].bounds,fx)
             let dest = layers.data[i].moveTo
             layers.data[i].moveActive = false
             layers.data[i].bounds = dest
-            let destExp = shadowBounds(dest,fx)
+            let destExp = footprint(&layers.data[i],dest,fx)
             add(dirty,destExp)
             exposeOld(dirty,old,destExp)
         }
@@ -283,7 +284,7 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
             }
         }
         syncMask(d,&layers.data[i])
-        add(dirty,shadowBounds(layers.data[i].bounds,fx))
+        add(dirty,footprint(&layers.data[i],layers.data[i].bounds,fx))
     }
     if didFade {
         fadeFrames += 1
@@ -294,7 +295,7 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
     for i in 0..layers.len {
         if !layers.data[i].moveActive { continue }
         didMove = true
-        let old = shadowBounds(layers.data[i].bounds,fx)
+        let old = footprint(&layers.data[i],layers.data[i].bounds,fx)
         let from = layers.data[i].moveFrom
         let to = layers.data[i].moveTo
         var next = to
@@ -313,7 +314,7 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
             }
         }
         layers.data[i].bounds = next
-        let nextExp = shadowBounds(next,fx)
+        let nextExp = footprint(&layers.data[i],next,fx)
         if !contains(old,nextExp) || !contains(nextExp,old) {
             add(dirty,nextExp)
             exposeOld(dirty,old,nextExp)
@@ -336,6 +337,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     defer XFixesDestroyRegion(d,parts)
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
     let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
+    let styleAtom = XInternAtom(d,"_LOPIX_WINDOW_STYLE_V1",0)
     let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
@@ -355,6 +357,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             io_println("glx backend unavailable; falling back to xrender")
         }
     }
+    drawsStyles = activeBackend==0
+    if drawsStyles { publishStyles(d,out) }
     var structural = true
     var resized = true
     var pacer:OutputPacer
@@ -409,6 +413,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingBlur = true incremental = true break }
                 }
+            } else if e.kind==28 && e.detail==styleAtom {
+                for i in 0..layers.len {
+                    if layers.data[i].window==e.window { layers.data[i].pendingStyle = true incremental = true break }
+                }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
@@ -444,12 +452,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // another painter, and must not let through what is below.
             var fade = effectiveFadeMs(p.fx)
             if rebuilds==0 { fade = 0 }
-            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,fade,nowNs) { return 1 }
+            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,styleAtom,fade,nowNs) { return 1 }
             rebuilds += 1
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,&dirty,p.fx) }
+        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,&dirty,p.fx) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         // Merge any deferred repairs whose output interval is now due.

@@ -5,7 +5,14 @@ import std.os
 
 const MAX_BLUR_RECTS = 8
 struct Rect { x:i32, y:i32, right:i32, bottom:i32 }
+// What a window manager asks for around a window, in _LOPIX_WINDOW_STYLE_V1.
+// Pixels, 0xRRGGBB and alpha 0..255. The radius is that of the ring's outside.
+struct Style {
+    radius:i32, ring:i32, color:u32, shadow:u32,
+    y1:i32, blur1:i32, alpha1:i32, y2:i32, blur2:i32, alpha2:i32,
+}
 struct Layer {
+    style:Style, styled:bool, pendingStyle:bool,
     window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
     // Its owner asks for it as it is, at once: no fade, no shadow, no move.
@@ -104,6 +111,38 @@ fn updateMask(d:Display,l:*Layer,alpha:u16) {
 // Fold the client bits into the low resource number before probing.
 fn slot(w:Xid) -> i64 { return ((w ^ (w>>13) ^ (w>>20)) % 8192) as i64 }
 
+// Malformed or out of range is the same as no style.
+const STYLE_WORDS = 10
+fn readStyle(d:Display,w:Xid,atom:Xid,l:*Layer) {
+    l.styled = false
+    l.style = Style {}
+    if atom==0 { return }
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let status = XGetWindowProperty(d,w,atom,0,STYLE_WORDS,0,6,&actual,&format,&count,&left,&data)
+    if data==null { return }
+    defer XFree(data)
+    if status!=0 || actual!=6 || format!=32 || count!=STYLE_WORDS as u64 || left!=0 { return }
+    let most = [96u64,48,0xffffff,0xffffff,48,160,255,48,160,255]
+    var v:[STYLE_WORDS]i32
+    for i in 0..STYLE_WORDS {
+        let n = (data as *u64)[i] & 0xffffffff
+        if n>most[i] { return }
+        v[i] = n as i32
+    }
+    l.style = Style { radius:v[0],ring:v[1],color:v[2] as u32,shadow:v[3] as u32,
+        y1:v[4],blur1:v[5],alpha1:v[6],y2:v[7],blur2:v[8],alpha2:v[9] }
+    l.styled = true
+}
+fn sameStyle(a:*const Style,b:*const Style) -> bool {
+    return a.radius==b.radius && a.ring==b.ring && a.color==b.color && a.shadow==b.shadow &&
+        a.y1==b.y1 && a.blur1==b.blur1 && a.alpha1==b.alpha1 &&
+        a.y2==b.y2 && a.blur2==b.blur2 && a.alpha2==b.alpha2
+}
+
 // Serialize geometry changes. Disconnects can still retire a child mid-query.
 // Ungrab before painting. Named pixmaps then live independently of their windows.
 var importUs:i64 = 0
@@ -151,7 +190,7 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -215,6 +254,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
             layer.alpha = 65535
             layer.maskAlpha = 65535
             layer.plain = asksPlain(d,w,plainAtom)
+            layer.pendingStyle = true
             if fadeMs>0 && !layer.plain {
                 layer.animAlpha = 0
                 layer.fadeStartNs = nowNs
@@ -248,6 +288,8 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
         }
         updateMask(d,&layer,alpha)
         readBlurRegion(d,w,blurAtom,&layer)
+        if layer.pendingStyle { readStyle(d,w,styleAtom,&layer) }
+        layer.pendingStyle = false
         layer.pendingAlpha = false
         layer.pendingBlur = false
         layer.destination = Rect {}

@@ -2,6 +2,7 @@ import x11.api
 import control.profile
 import scene.stack
 import scene.damage
+import render.skin
 import std.os
 
 struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
@@ -150,8 +151,8 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
     var top = true
     for i in 0..layers.len rev {
         let l = layers.data[i]
-        if effectiveAlpha(l)==0 || !valid(clip(l.bounds,r)) { continue }
-        if opaque(l) && contains(l.bounds,r) {
+        if effectiveAlpha(l)==0 || !valid(clip(footprint(&l,l.bounds,fx),r)) { continue }
+        if hides(&l,r) {
             // The back buffer is scratch, never a source of retained pixels.
             if top {
                 XRenderComposite(d,1,l.picture,0,t.front,r.x-l.bounds.x,r.y-l.bounds.y,0,0,r.x,r.y,w,h)
@@ -175,7 +176,10 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
         let layer = layers.data[i]
         let b = layer.bounds
         let ea = effectiveAlpha(layer)
-        if ea!=0 && sh && !layer.plain && !layer.shaped && opaque(layer) && i>=first {
+        var skin:*Skin = null
+        if ea!=0 && dressed(&layer) {
+            if valid(clip(footprint(&layer,b,fx),r)) { skin = drawAround(d,t.overlay,t.back,&layer,fx,r) }
+        } else if ea!=0 && sh && !layer.plain && !layer.shaped && opaque(layer) && i>=first {
             drawShadow(d,t,b,r,fx)
         }
         if ea!=0 && bl && layer.blurCount>0 {
@@ -183,6 +187,15 @@ fn paint(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
         }
         let q = clip(b,r)
         if ea!=0 && valid(q) {
+            if skin!=null {
+                var rest:[3]Rect
+                let n = drawRound(d,t.back,skin,&layer,r,&rest[0])
+                for j in 0..n {
+                    let part = clip(q,rest[j])
+                    if valid(part) { blend(d,t,layer,part) }
+                }
+                continue
+            }
             if !layer.shaped { blend(d,t,layer,q) continue }
             // SHAPE coordinates start inside the border. The named pixmap
             // starts at the outside edge. Server region bands are disjoint.
