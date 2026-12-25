@@ -5,16 +5,16 @@ import scene.damage
 import render.skin
 import std.os
 
-struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, blurBuf2:Xid, blurPic2:Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
+const MOST_TAPS = 7
+struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, weights:[MOST_TAPS]Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
 fn releaseBlur(d:Display,t:*Target) {
     if t.blurPic!=0 { XRenderFreePicture(d,t.blurPic); t.blurPic = 0 }
     if t.blurBuf!=0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0 }
-    if t.blurPic2!=0 { XRenderFreePicture(d,t.blurPic2); t.blurPic2 = 0 }
-    if t.blurBuf2!=0 { XFreePixmap(d,t.blurBuf2); t.blurBuf2 = 0 }
     t.blurW = 0; t.blurH = 0
 }
 fn release(d:Display,t:*Target) {
     releaseBlur(d,t)
+    for i in 0..MOST_TAPS { if t.weights[i]!=0 { XRenderFreePicture(d,t.weights[i]); t.weights[i] = 0 } }
     if t.front!=0 {
         XRenderFreePicture(d,t.front)
         XRenderFreePicture(d,t.back)
@@ -54,34 +54,38 @@ fn ensureBlurScratch(d:Display,t:*Target,w:i32,h:i32) -> bool {
     if t.blurBuf==0 { return false }
     t.blurPic = XRenderCreatePicture(d,t.blurBuf,t.blurFmt,0,null)
     if t.blurPic==0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0; return false }
-    t.blurBuf2 = XCreatePixmap(d,t.overlay,w as u32,h as u32,t.depth)
-    t.blurPic2 = XRenderCreatePicture(d,t.blurBuf2,t.blurFmt,0,null)
-    if t.blurPic2==0 { releaseBlur(d,t); return false }
     t.blurW = w; t.blurH = h
     return true
 }
 
 // The mean of samples up to dx and dy away, each laid over the mean of those before
 // it. strength blends the whole with what was there, while a window appears.
-fn smear(d:Display,from:Xid,to:Xid,q:Rect,sx:i32,sy:i32,sw:i32,sh:i32,dx:i32,dy:i32,passes:i32,strength:u16) {
+// Samples stay inside src. Without strength the weights are the same in every
+// frame, so those pictures are kept.
+fn smear(d:Display,t:*Target,from:Xid,to:Xid,q:Rect,sx:i32,sy:i32,src:Rect,dx:i32,dy:i32,passes:i32,strength:u16) {
     let reach = larger(dx,dy)
     let taps = smaller(reach/2+2,3*passes+1)
     let a = strength as f64/65535.0
+    let lasting = strength==65535 && taps<=MOST_TAPS
     let w = q.right-q.x
     let h = q.bottom-q.y
     for n in 0..(taps as i64) {
         let i = n as i32
         let share = a/(taps as f64*(1.0-a)+a*(i+1) as f64)
         let at = 2*i-(taps-1)
-        let x = larger(0,smaller(sw-w,sx+dx*at/(taps-1)))
-        let y = larger(0,smaller(sh-h,sy+dy*at/(taps-1)))
+        let x = larger(src.x,smaller(src.right-w,sx+dx*at/(taps-1)))
+        let y = larger(src.y,smaller(src.bottom-h,sy+dy*at/(taps-1)))
         var mask:Xid = 0
         if share<1.0 {
             var part = Color { alpha:(share*65535.0) as u16 }
-            mask = XRenderCreateSolidFill(d,&part)
+            if !lasting { mask = XRenderCreateSolidFill(d,&part) }
+            else {
+                if t.weights[i]==0 { t.weights[i] = XRenderCreateSolidFill(d,&part) }
+                mask = t.weights[i]
+            }
         }
         XRenderComposite(d,3,from,mask,to,x,y,0,0,q.x,q.y,w as u32,h as u32)
-        if mask!=0 { XRenderFreePicture(d,mask) }
+        if mask!=0 && !lasting { XRenderFreePicture(d,mask) }
         blurOps += 1
     }
 }
@@ -102,17 +106,14 @@ fn drawBlurRegions(d:Display,t:*Target,layers:*Stack,index:i64,r:Rect,fx:Effects
         let q = clip(parts[j],r)
         if !valid(q) || covered(layers,index+1,q) { continue }
         let src = clip(expandRect(q,rad),t.bounds)
-        let sw = src.right-src.x
         let sh = src.bottom-src.y
         let qw = q.right-q.x
         let qh = q.bottom-q.y
-        if !ensureBlurScratch(d,t,sw,sh) { return }
-        XRenderComposite(d,1,t.back,0,t.blurPic,src.x,src.y,0,0,0,0,sw as u32,sh as u32)
-        // Along the rows into the second scratch, then along the columns into q
-        // only. Nothing outside q is written.
-        let left = q.x-src.x
-        smear(d,t.blurPic,t.blurPic2,Rect { x:left,right:left+qw,bottom:sh },left,0,sw,sh,rad,0,passes,65535)
-        smear(d,t.blurPic2,t.back,q,left,q.y-src.y,sw,sh,0,rad,passes,l.animAlpha)
+        if !ensureBlurScratch(d,t,qw,sh) { return }
+        // Along the rows into the scratch, then along the columns into q only.
+        // The back buffer changes in the second step, which no longer reads it.
+        smear(d,t,t.back,t.blurPic,Rect { right:qw,bottom:sh },q.x,src.y,src,rad,0,passes,65535)
+        smear(d,t,t.blurPic,t.back,q,0,q.y-src.y,Rect { right:qw,bottom:sh },0,rad,passes,l.animAlpha)
         blurPixels += (qw as i64)*(qh as i64)
     }
     let dt = (os_clock_ns()-t0)/1000
