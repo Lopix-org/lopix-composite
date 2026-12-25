@@ -393,12 +393,12 @@ fn checkRefresh() -> bool {
             pacerMarkPresented(&p,all,now)
             frames += 1
             let left = period-(now-s.refresh_ns)%period
-            if frames>2 && (left>leadNs(s)+100 || left<leadNs(s)-100000) { return false }
+            if frames>2 && s.early_ns!=now && (left>leadNs(s)+100 || left<leadNs(s)-100000) { return false }
         }
         if pacerTimeout(&p,now)>period*5/4 { return false }
         now += 100000
     }
-    if frames<39 || frames>42 { return false }
+    if frames<39 || frames>45 { return false }
     // Once in each refresh, up to a tenth of it early or late, at any phase.
     for phase in 0..10 {
         for i in 1..60 {
@@ -408,6 +408,20 @@ fn checkRefresh() -> bool {
             pacerMarkPresented(&p,all,at)
         }
     }
+    // One change too early makes a frame wait. The program must get out of that.
+    for phase in 0..10 {
+        var waited:i64 = 0
+        let first = 9000*ms+(phase*100)*period+phase*period/10
+        s.refresh_ns = 9000*ms+(phase*100)*period
+        for i in 0..60 {
+            var at = first+i*period
+            if i%6==5 { at -= period/2 }
+            if pacerShouldPresent(&p,all,at) { pacerMarkPresented(&p,all,at) continue }
+            waited += 1
+            if s.due_ns<at+period { pacerMarkPresented(&p,all,s.due_ns) }
+        }
+        if waited>20 { return false }
+    }
     // A slow frame begins earlier, but never more than half a refresh.
     pacerCost(&p,all,2*ms)
     let slow = leadNs(s)
@@ -415,6 +429,7 @@ fn checkRefresh() -> bool {
     if slow<=1600000 || leadNs(s)!=period/2 { return false }
     // An old answer is not used, and a frame without anything to show ends.
     s.last_present_ns = s.refresh_ns+20000*ms
+    s.change_ns = s.last_present_ns
     let later = s.last_present_ns+ms
     if pacerShouldPresent(&p,all,later) || s.due_ns!=s.last_present_ns+period { return false }
     pacerSettle(&p,later)

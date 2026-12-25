@@ -61,6 +61,9 @@ struct OutputSlot {
     // When the frame that waits is due, a refresh of this monitor, zero when it
     // is not known, and what a frame costs the server.
     due_ns:i64, refresh_ns:i64, cost_ns:i64,
+    // When the change came that waits, the one of the last frame, when a frame
+    // was last shown early to get out of waiting, and when that did not help.
+    asked_ns:i64, change_ns:i64, early_ns:i64, failed_ns:i64,
 }
 struct OutputPacer { count:i64, slots:[MAX_OUTPUTS]OutputSlot }
 
@@ -150,9 +153,15 @@ fn pacedNs(s:*const OutputSlot,after:i64) -> i64 {
 
 // The first change after a while is shown at once. A program that draws once in
 // every refresh, a little early or late, never waits. Whatever comes faster
-// goes together into one frame for each refresh.
+// goes together into one frame for each refresh. After a frame that waited, the
+// next change of such a program comes soon, and would wait again for ever. So its
+// distance to the last change counts as well. A program that draws all the time
+// looks the same, but then the next change comes too soon again. After that this
+// is not tried for a while.
+const EARLY_REFRESHES = 16i64
 fn pacerDue(s:*const OutputSlot,nowNs:i64) -> i64 {
     if s.pending { return s.due_ns }
+    if nowNs-s.change_ns>=s.period_ns*3/4 && nowNs-s.failed_ns>=EARLY_REFRESHES*s.period_ns { return nowNs }
     if s.last_present_ns==0 || nowNs-s.last_present_ns>=s.period_ns*3/4 { return nowNs }
     var after = s.last_present_ns+s.period_ns/4
     if nowNs>after { after = nowNs }
@@ -172,6 +181,10 @@ fn pacerShouldPresent(p:*OutputPacer, r:Rect, nowNs:i64) -> bool {
     for i in 0..p.count {
         let s = &p.slots[i]
         if valid(clip(r,s.bounds)) {
+            if !s.pending {
+                s.asked_ns = nowNs
+                if s.last_present_ns==s.early_ns { s.failed_ns = nowNs }
+            }
             s.due_ns = pacerDue(s,nowNs)
             s.pending = true
             s.skipped += 1
@@ -196,6 +209,9 @@ fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
     for i in 0..p.count {
         let s = &p.slots[i]
         if valid(clip(r,s.bounds)) {
+            s.change_ns = nowNs
+            if s.pending { s.change_ns = s.asked_ns }
+            else if nowNs-s.last_present_ns<s.period_ns*3/4 { s.early_ns = nowNs }
             s.last_present_ns = nowNs
             s.presented += 1
             s.pending = false
