@@ -212,6 +212,33 @@ fn join(p:*Repairs,layers:*const Stack,fx:Effects) {
     }
 }
 
+// The largest part of r that an opaque window above hides, whatever is drawn
+// there before. A blur reads around itself, so it keeps that distance.
+fn hiddenPart(layers:*const Stack,start:i64,r:Rect,fx:Effects) -> Rect {
+    var best:Rect
+    for j in start..layers.len {
+        let l = &layers.data[j]
+        var h = l.bounds
+        if l.styled && l.style.radius>l.style.ring {
+            let n = l.style.radius-l.style.ring
+            h = Rect { x:h.x,y:h.y+n,right:h.right,bottom:h.bottom-n }
+        }
+        if !hides(l,h) { continue }
+        h = clip(expandRect(h,-2*effectiveBlur(fx)),r)
+        if valid(h) && (!valid(best) || size(h)>size(best)) { best = h }
+    }
+    return best
+}
+// r without h, which lies inside. Returns the number of parts.
+fn without(r:Rect,h:Rect,out:*Rect) -> i64 {
+    if !valid(h) { out[0] = r return 1 }
+    let all = [Rect { x:r.x,y:r.y,right:r.right,bottom:h.y },Rect { x:r.x,y:h.y,right:h.x,bottom:h.bottom },
+        Rect { x:h.right,y:h.y,right:r.right,bottom:h.bottom },Rect { x:r.x,y:h.bottom,right:r.right,bottom:r.bottom }]
+    var n:i64 = 0
+    for part in all { if valid(part) { out[n] = part n += 1 } }
+    return n
+}
+
 fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     for i in start..layers.len {
         if hides(&layers.data[i],r) { return true }

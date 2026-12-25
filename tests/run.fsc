@@ -115,7 +115,24 @@ fn checkJoin() -> bool {
     add(&q,layers.data[1].bounds)
     add(&q,Rect { x:16,y:48,right:20,bottom:248 })
     join(&q,&layers,fx)
-    return q.len==2
+    if q.len!=2 { return false }
+    // What is below it is drawn around it, further off for a blur.
+    var parts:[4]Rect
+    let h = hiddenPart(&layers,1,screen,fx)
+    if h.x!=20 || h.y!=48 || h.right!=260 || h.bottom!=250 || without(screen,h,&parts[0])!=4 { return false }
+    var left:i64 = 0
+    for i in 0..4 {
+        left += size(parts[i])
+        if valid(clip(parts[i],h)) { return false }
+        for j in 0..i { if valid(clip(parts[i],parts[j])) { return false } }
+    }
+    if left!=size(screen)-size(h) || without(h,h,&parts[0])!=0 { return false }
+    let far = hiddenPart(&layers,1,screen,Effects { version:2,blur:10 })
+    if far.x!=40 || far.y!=68 || far.right!=240 || far.bottom!=230 { return false }
+    layers.data[1].animAlpha = 32768
+    layers.data[1].maskAlpha = 32768
+    let none = hiddenPart(&layers,1,screen,fx)
+    return !valid(none) && without(screen,none,&parts[0])==1 && size(parts[0])==size(screen)
 }
 
 fn checkV2Profile() -> bool {

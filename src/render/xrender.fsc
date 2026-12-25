@@ -182,11 +182,11 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
                 let n = drawRound(d,t.back,skin,&layer,r,&rest[0])
                 for j in 0..n {
                     let part = clip(q,rest[j])
-                    if valid(part) { blend(d,t,layer,part) }
+                    if valid(part) { blend(d,t,layers,i,part,fx) }
                 }
                 continue
             }
-            if !layer.shaped { blend(d,t,layer,q) continue }
+            if !layer.shaped { blend(d,t,layers,i,q,fx) continue }
             // SHAPE coordinates start inside the border. The named pixmap
             // starts at the outside edge. Server region bands are disjoint.
             for j in 0..(layer.count as i64) {
@@ -194,7 +194,7 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
                 let x = b.x+layer.border+a.x as i32
                 let y = b.y+layer.border+a.y as i32
                 let part = clip(q,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
-                if valid(part) { blend(d,t,layer,part) }
+                if valid(part) { blend(d,t,layers,i,part,fx) }
             }
         }
     }
@@ -203,9 +203,15 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     if dtP > 0 { copyUs += dtP }
 }
 
-fn blend(d:Display,t:*Target,layer:Layer,q:Rect) {
+fn blend(d:Display,t:*Target,layers:*const Stack,index:i64,area:Rect,fx:Effects) {
+    let layer = &layers.data[index]
     var op:i32 = 3
-    if opaque(layer) { op = 1 }
-    XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-layer.bounds.x,q.y-layer.bounds.y,0,0,
-        q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    if opaque(*layer) { op = 1 }
+    var parts:[4]Rect
+    let n = without(area,hiddenPart(layers,index+1,area,fx),&parts[0])
+    for k in 0..n {
+        let q = parts[k]
+        XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-layer.bounds.x,q.y-layer.bounds.y,0,0,
+            q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    }
 }
