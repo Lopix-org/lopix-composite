@@ -1,6 +1,6 @@
 // Which windows are let past the compositor: one that fills an output, lets
 // nothing through and has nothing above it. The server shows it by itself then,
-// without a copy and, on one output, with variable refresh and direct scanout.
+// without a copy, and may use variable refresh and direct scanout on that output.
 import x11.api
 import x11.manager
 import control.profile
