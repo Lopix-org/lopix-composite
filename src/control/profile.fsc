@@ -43,10 +43,23 @@ fn effectiveBlur(fx:Effects) -> i32 {
     }
     return fx.blur
 }
+// How often the picture is halved before it is blurred.
 fn effectiveBlurPasses(fx:Effects) -> i32 {
-    if effectiveBlur(fx)<=0 { return 0 }
-    if fx.low_power { return 1 }
+    let radius = effectiveBlur(fx)
+    if radius<=0 { return 0 }
+    if radius<8 { return 1 }
     return 2
+}
+// How many small pixels the bell takes on each side.
+const MOST_SPREAD = 6
+const BLUR_SPREAD:[17]i32 = [0,1,1,1,2,3,4,5,2,3,3,4,4,5,5,6,6]
+fn blurSpread(fx:Effects) -> i32 { return BLUR_SPREAD[effectiveBlur(fx)] }
+// How far a pixel shows in the blur, with what shrinking and enlarging add.
+fn blurReach(fx:Effects) -> i32 {
+    let passes = effectiveBlurPasses(fx)
+    if passes==0 { return 0 }
+    let one = (1<<passes) as i32
+    return one*(blurSpread(fx)+1)+one/2-1
 }
 fn blurEnabled(fx:Effects) -> bool { return effectiveBlur(fx)>0 }
 fn effectiveFadeMs(fx:Effects) -> i32 {

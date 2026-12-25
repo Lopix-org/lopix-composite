@@ -58,7 +58,7 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     }
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -155,7 +155,7 @@ fn checkJoin() -> bool {
     }
     if left!=size(screen)-size(h) || without(h,h,&parts[0])!=0 { return false }
     let far = hiddenPart(&layers,1,screen,Effects { version:2,blur:10 })
-    if far.x!=40 || far.y!=68 || far.right!=240 || far.bottom!=230 { return false }
+    if far.x!=54 || far.y!=82 || far.right!=226 || far.bottom!=216 { return false }
     layers.data[1].animAlpha = 32768
     layers.data[1].maskAlpha = 32768
     let none = hiddenPart(&layers,1,screen,fx)
@@ -240,10 +240,10 @@ fn checkBlur() -> bool {
     layers.data[1] = Layer { bounds:Rect { x:100,y:100,right:300,bottom:250 }, animAlpha:32768,glass:65535, alpha:65535, maskAlpha:32768, blurCount:1 }
     layers.data[1].blurRects[0] = Rect { x:10,y:10,right:90,bottom:60 } // root: [110..190, 110..160]
     let lb = layerBounds(&layers.data[1],normFx)
-    if lb.x!=100 || lb.y!=100 || lb.right!=300 || lb.bottom!=250 { return false }
-    layers.data[1].blurRects[0] = Rect { x:0,y:0,right:90,bottom:60 } // root: [100..190, 100..160], margin: [92..198, 92..168]
+    if lb.x!=97 || lb.y!=97 || lb.right!=300 || lb.bottom!=250 { return false }
+    layers.data[1].blurRects[0] = Rect { x:0,y:0,right:90,bottom:60 } // root: [100..190, 100..160], margin: [87..203, 87..173]
     let lbEdge = layerBounds(&layers.data[1],normFx)
-    if lbEdge.x!=92 || lbEdge.y!=92 || lbEdge.right!=300 || lbEdge.bottom!=250 { return false }
+    if lbEdge.x!=87 || lbEdge.y!=87 || lbEdge.right!=300 || lbEdge.bottom!=250 { return false }
     var far = Repairs { screen:Rect { right:640,bottom:480 } }
     add(&far,Rect { x:400,y:400,right:440,bottom:440 })
     expandBlurDamage(&layers,&far,normFx)
@@ -255,11 +255,15 @@ fn checkBlur() -> bool {
     var sawMargined = false
     for i in 0..hit.len {
         let r = hit.items[i]
-        if r.x==87 && r.y==87 && r.right==113 && r.bottom==113 { sawMargined = true }
+        if r.x==82 && r.y==82 && r.right==118 && r.bottom==118 { sawMargined = true }
     }
     if !sawMargined { return false }
     let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
-    if wide.x!=84 || wide.bottom!=129 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
+    if wide.x!=74 || wide.bottom!=139 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
+    // Only what is shown is blurred, and around it for a blurred window above.
+    let shown = Rect { x:120,y:120,right:130,bottom:130 }
+    if blurNeeded(&layers,0,shown,normFx).x!=107 || blurNeeded(&layers,1,shown,normFx).x!=120 ||
+       blurNeeded(&layers,0,far.items[0],normFx).x!=400 { return false }
     // When blur is disabled, damage stays untouched.
     var offRep = Repairs { screen:Rect { right:640,bottom:480 } }
     add(&offRep,Rect { x:95,y:95,right:105,bottom:105 })
@@ -535,7 +539,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if strcmp(argv[1],"effects")==0 {
             var tested = false
             if access(server,1)==0 {
-                if !isolate("effects-lopix",server,null,null) { return 1 }
+                if !isolate("effects-lopix",server,null,null) || !isolate("effects-gles",server,null,null) { return 1 }
                 tested = true
             }
             if access("/usr/bin/Xvfb",1)==0 {

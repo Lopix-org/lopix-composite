@@ -6,6 +6,7 @@ import scene.stack
 import scene.damage
 import scene.through
 import render.xrender
+import render.blur
 import render.skin
 import render.behind
 import render.glx

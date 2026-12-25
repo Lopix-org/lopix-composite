@@ -51,7 +51,7 @@ fn fits(o:*const Through,layers:*const Stack,index:i64,fx:Effects) -> bool {
         if (effectiveAlpha(*a)==0 && !a.fadeActive) || (a.shaped && a.count==0) { continue }
         var area = layerBounds(a,fx)
         // A blur reads what lies around it.
-        if a.blurCount>0 { area = expandRect(area,2*effectiveBlur(fx)) }
+        if a.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
         if valid(clip(area,l.bounds)) { return false }
     }
     return true

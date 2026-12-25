@@ -69,6 +69,7 @@ fn cookie() -> bool {
 
 var serverPid:i32
 var heads:bool = false
+var gles:bool = false // The server draws with OpenGL ES, on Mesa's software driver.
 var deliveryRate:Arg = null
 extern "libc.so.6" fn snprintf(buf:*u8,n:u64,form:Arg,a:i32,b:i32,c:i32) -> i32
 fn number(n:i64,out:*u8) { snprintf(out,24,"%d",n as i32,0,0) }
@@ -100,7 +101,9 @@ fn host(lopix:bool) -> bool {
         let args = ["build/lopix-server",":73","--headless","--software","--no-reset","--width","640","--height","480","--auth-out",AUTH,null as Arg]
         let two = ["build/lopix-server",":73","--headless","--software","--no-reset","--output","LEFT,640x480+0+0,300x200",
             "--output","RIGHT,400x300+640+0,200x150","--auth-out",AUTH,null as Arg]
+        let device = ["build/lopix-server",":73","--headless","--software","--renderer=gles","--no-reset","--width","640","--height","480","--auth-out",AUTH,null as Arg]
         if heads { pid = spawn(two[..],-1,"/tmp/server") }
+        else if gles { pid = spawn(device[..],-1,"/tmp/server") }
         else { pid = spawn(args[..],-1,"/tmp/server") }
         }
     } else {
@@ -249,7 +252,14 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"effects-lopix")==0 || strcmp(argv[1],"effects-xvfb")==0 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
-        if !effects() || !plainWindows() || !styledWindows() || !steadyWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        if !effects() || !plainWindows() || !styledWindows() || !smoothBlur() || !steadyWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        return 0
+    }
+    if strcmp(argv[1],"effects-gles")==0 {
+        gles = true
+        if !host(true) { return 2 }
+        if !awaitText("/tmp/server","Drawing with OpenGL ES") { dump("/tmp/server") return 2 }
+        if !smoothBlur() { dump(LOG) return 18 }
         return 0
     }
     if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
@@ -854,6 +864,96 @@ fn steadyWindows() -> bool {
     var buf:[8192]u8
     if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
     io_println("steady windows passed: soft shadow, raise, resize, glass and a full screen")
+    return true
+}
+
+// The green of 320 pixels to the right, or 320 downwards.
+fn strip(d:Display,x:i32,y:i32,down:bool,out:*i64) -> bool {
+    var w:u32 = 320
+    var h:u32 = 1
+    if down { w = 1 h = 320 }
+    let image = XGetImage(d,XRootWindow(d,0),x,y,w,h,4294967295,2)
+    if image==null { return false }
+    defer XDestroyImage(image)
+    for i in 0..320 {
+        if down { out[i] = (XGetPixel(image,0,i as i32)>>8 & 255) as i64 }
+        else { out[i] = (XGetPixel(image,i as i32,0)>>8 & 255) as i64 }
+    }
+    return true
+}
+// One hill: up to its top and down again, without a gap or a second top.
+fn hill(v:*const i64,what:Arg,blur:Arg) -> bool {
+    var top:i64 = 0
+    for i in 0..320 { if v[i]>v[top] { top = i } }
+    var good = v[top]>4 && v[top]<200
+    for i in 1..320 {
+        if i<=top && v[i]<v[i-1] { good = false }
+        if i>top && v[i]>v[i-1] { good = false }
+    }
+    if good { return true }
+    io_print("blur ") io_print(blur) io_print(", ") io_print(what) io_print(" is not smooth:")
+    for i in top-24..top+25 { if i<0 || i>319 { continue } io_print(" ") io_print_i64(v[i]) }
+    io_println("")
+    return false
+}
+// Thin lines, as in letters, below a window with nothing but its blur.
+fn smoothBlur() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let profiles = ["v2 backdrop=basic blur=2\n"[..],"v2 backdrop=basic blur=4\n"[..],"v2 backdrop=basic blur=7\n"[..],
+        "v2 backdrop=basic blur=10\n"[..],"v2 backdrop=basic blur=16\n"[..],"v2 backdrop=basic blur=10 power=low\n"[..]]
+    let names = ["2" as Arg,"4","7","10","16","10 with low power"]
+    let _ = unlink(LOG)
+    if !replaceProfile(profiles[0]) { return false }
+    let args = [CM,"--profile",PROFILE,"--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    let below = mapped(d,0,0,640,480,0x000000,0)
+    let upright = mapped(d,300,60,2,340,0xffffff,0)
+    let level = mapped(d,80,301,140,2,0xffffff,0)
+    let cover = XCreateSimpleWindow(d,XRootWindow(d,0),70,50,500,360,0,0,0x000000)
+    var all:[4]u64 = [0,0,32767,32767]
+    var one:[1]u64 = [1]
+    XChangeProperty(d,cover,XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0),6,32,0,&all[0],4)
+    XChangeProperty(d,cover,XInternAtom(d,"_LOPIX_GLASS_V1",0),6,32,0,&one[0],1)
+    XMapWindow(d,cover)
+    XSync(d,0)
+    var row:[320]i64
+    var column:[320]i64
+    var again:[320]i64
+    for i,profile in profiles {
+        if i>0 && (!replaceProfile(profile) || kill(cm,1)!=0) { return false }
+        os_sleep_ms(120)
+        if !strip(d,140,180,false,&row[0]) || !strip(d,150,85,true,&column[0]) { return false }
+        if !hill(&row[0],"an upright line",names[i]) || !hill(&column[0],"a level line",names[i]) { return false }
+        // Another place on the grid of small pixels, and only a part repaired.
+        XMoveWindow(d,upright,301,60)
+        XSync(d,0)
+        os_sleep_ms(80)
+        if !strip(d,140,180,false,&row[0]) || !hill(&row[0],"a moved line",names[i]) { return false }
+        let piece = mapped(d,290,170,9,17,0x00ff00,0)
+        XRaiseWindow(d,cover)
+        XSync(d,0)
+        os_sleep_ms(80)
+        for color in [0xffffff as u64,0x000000] { XSetWindowBackground(d,piece,color) XClearWindow(d,piece) XSync(d,0) os_sleep_ms(60) }
+        if !strip(d,140,180,false,&again[0]) { return false }
+        for k in 0..320 { if again[k]!=row[k] { io_print("blur ") io_print(names[i]) io_println(", a repaired part differs from the whole") return false } }
+        XDestroyWindow(d,piece)
+        XMoveWindow(d,upright,300,60)
+        XSync(d,0)
+    }
+    // From one edge of the screen to the other it is a blur as well.
+    XMoveResizeWindow(d,cover,0,0,640,480)
+    XSync(d,0)
+    os_sleep_ms(120)
+    if !strip(d,140,180,false,&row[0]) || !hill(&row[0],"a line below a full width","10 with low power") { return false }
+    for id in [cover,level,upright,below] { XDestroyWindow(d,id) }
+    XSync(d,0)
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    var buf:[8192]u8
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_println("smooth blur passed: lines, five strengths, low power, repaired parts and the full width")
     return true
 }
 

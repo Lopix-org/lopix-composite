@@ -1,0 +1,190 @@
+// The blur behind a window. The picture is halved once or twice, blurred there
+// with a soft bell that takes every pixel, and enlarged again with a linear
+// filter. Halving takes the mean of 2x2 pixels, so nothing is left out: samples
+// with gaps between them would show text as a grid. The small pixels lie on a
+// grid that starts at the corner of the screen, whatever part is repaired, so
+// parts blurred at different times fit together.
+import x11.api
+import control.profile
+import scene.stack
+import scene.damage
+import render.skin
+
+extern "libXrender.so.1" fn XRenderSetPictureTransform(d:Display,p:Xid,matrix:*const i32)
+extern "libXrender.so.1" fn XRenderSetPictureFilter(d:Display,p:Xid,name:*const u8,values:*const i32,n:i32)
+extern "libm.so.6" fn cos(x:f64) -> f64
+extern "libm.so.6" fn sqrt(x:f64) -> f64
+
+// The middle, and on both sides two neighbours at a time.
+const MOST_TAPS = 2*((MOST_SPREAD+1)/2)+1
+const ONE:i32 = 65536 // Of the 16.16 numbers in a transform.
+// One step of the bell: this picture, moved by whole pixels, over the steps
+// before it with the strength of mask.
+struct Tap { picture:Xid, at:i32, mask:Xid }
+struct Small { pixmap:Xid, plain:Xid }
+struct Blur {
+    radius:i32, passes:i32, spread:i32, w:i32, h:i32, taps:i64,
+    half:Small, small:Small, other:Small,
+    // How the next one reads: the back buffer and half shrunk, small enlarged.
+    wide:Xid, halved:Xid, enlarged:Xid,
+    rows:[MOST_TAPS]Tap, columns:[MOST_TAPS]Tap,
+}
+var blurOps:i64 = 0
+var blurPixels:i64 = 0
+
+fn releaseSmall(d:Display,s:*Small) {
+    if s.plain!=0 { XRenderFreePicture(d,s.plain) }
+    if s.pixmap!=0 { XFreePixmap(d,s.pixmap) }
+}
+fn releaseBlur(d:Display,b:*Blur) {
+    for i in 0..b.taps {
+        if b.rows[i].picture!=b.small.plain { XRenderFreePicture(d,b.rows[i].picture) }
+        if b.columns[i].picture!=b.other.plain { XRenderFreePicture(d,b.columns[i].picture) }
+        // Both directions share it.
+        if b.rows[i].mask!=0 { XRenderFreePicture(d,b.rows[i].mask) }
+    }
+    for p in [b.wide,b.halved,b.enlarged] { if p!=0 { XRenderFreePicture(d,p) } }
+    releaseSmall(d,&b.half)
+    releaseSmall(d,&b.small)
+    releaseSmall(d,&b.other)
+    *b = Blur {}
+}
+
+fn newSmall(d:Display,like:Xid,format:*u8,w:i32,h:i32) -> Small {
+    var s:Small
+    let depth = (format as *const PictureFormat).depth
+    s.pixmap = XCreatePixmap(d,like,w as u32,h as u32,depth as u32)
+    s.plain = XRenderCreatePicture(d,s.pixmap,format,0,null)
+    return s
+}
+// Reads pixmap at scale times the place, moved by x and y, between its pixels.
+// Outside, the pixels of its edge go on.
+fn reader(d:Display,pixmap:Xid,format:*u8,scale:i32,x:i32,y:i32) -> Xid {
+    var pad:[16]i32
+    pad[0] = 2
+    let p = XRenderCreatePicture(d,pixmap,format,1,&pad[0] as *u8)
+    let matrix:[9]i32 = [scale,0,x,0,scale,y,0,0,ONE]
+    XRenderSetPictureTransform(d,p,&matrix[0])
+    XRenderSetPictureFilter(d,p,"bilinear",null,0)
+    return p
+}
+
+// A bell that ends softly. One that is cut off lets the letters of a text through.
+fn weight(i:i32,width:f64) -> f64 {
+    if i as f64>=width { return 0.0 }
+    let c = cos(1.5707963267948966*i as f64/width)
+    return c*c
+}
+
+// Two neighbours are read as one, between them, nearer to the stronger. Then each
+// step is laid over the mean of those before it.
+fn makeTaps(d:Display,b:*Blur,format:*u8) {
+    // As strong as asked for, without what shrinking and enlarging add.
+    let whole = b.radius as f64*0.65/(1<<b.passes) as f64
+    var rest = whole*whole-0.25
+    if rest<0.17 { rest = 0.17 }
+    // This bell is so many deviations wide.
+    let width = 2.766*sqrt(rest)
+    b.rows[0] = Tap { picture:b.small.plain }
+    b.columns[0] = Tap { picture:b.other.plain }
+    b.taps = 1
+    var sum = 1.0
+    var i:i32 = 1
+    while i<=b.spread {
+        let near = weight(i,width)
+        var far = 0.0
+        if i<b.spread { far = weight(i+1,width) }
+        // The filter knows 128 places between two pixels, 512 apart.
+        let part = ((far/(near+far)*128.0+0.5) as i32)*512
+        for side in 0..2 {
+            var at = i
+            var between = part
+            if side==1 { at = -i if part!=0 { at = -i-1 between = ONE-part } }
+            sum += near+far
+            var share = Color { alpha:((near+far)/sum*65535.0) as u16 }
+            let mask = XRenderCreateSolidFill(d,&share)
+            var row = b.small.plain
+            var column = b.other.plain
+            if between!=0 {
+                row = reader(d,b.small.pixmap,format,ONE,between,0)
+                column = reader(d,b.other.pixmap,format,ONE,0,between)
+            }
+            b.rows[b.taps] = Tap { picture:row,at:at,mask:mask }
+            b.columns[b.taps] = Tap { picture:column,at:at,mask:mask }
+            b.taps += 1
+        }
+        i += 2
+    }
+}
+
+// Room for w times h small pixels, and all that reads and writes them.
+fn prepareBlur(d:Display,b:*Blur,buffer:Xid,format:*u8,fx:Effects,w:i32,h:i32) -> bool {
+    let radius = effectiveBlur(fx)
+    let passes = effectiveBlurPasses(fx)
+    if b.radius==radius && b.passes==passes && b.w>=w && b.h>=h { return true }
+    let alpha = XRenderFindStandardFormat(d,0)
+    if alpha==null || format==null { return false }
+    let most = Rect { right:larger(w,b.w),bottom:larger(h,b.h) }
+    releaseBlur(d,b)
+    b.radius = radius
+    b.passes = passes
+    b.spread = blurSpread(fx)
+    b.w = most.right
+    b.h = most.bottom
+    // Pixman has fast ways for pictures with alpha, all of them opaque here.
+    b.small = newSmall(d,buffer,alpha,b.w,b.h)
+    b.other = newSmall(d,buffer,alpha,b.w,b.h)
+    b.wide = reader(d,buffer,format,2*ONE,0,0)
+    if passes==2 {
+        b.half = newSmall(d,buffer,format,2*b.w,2*b.h)
+        b.halved = reader(d,b.half.pixmap,format,2*ONE,0,0)
+    }
+    b.enlarged = reader(d,b.small.pixmap,alpha,ONE>>passes,0,0)
+    makeTaps(d,b,alpha)
+    return true
+}
+
+fn smear(d:Display,taps:*const Tap,n:i64,to:Xid,x:i32,y:i32,dx:i32,dy:i32,w:i32,h:i32) {
+    for i in 0..n {
+        let t = &taps[i]
+        var op:i32 = 3
+        if t.mask==0 { op = 1 }
+        XRenderComposite(d,op,t.picture,t.mask,to,x+dx*t.at,y+dy*t.at,0,0,0,0,w as u32,h as u32)
+    }
+    blurOps += n
+}
+
+// Blurs q of the back buffer, whose pixels are in buffer. strength blends it with
+// what was there, while a window appears.
+fn blurPart(d:Display,b:*Blur,buffer:Xid,back:Xid,format:*u8,q:Rect,fx:Effects,strength:u16) -> bool {
+    let passes = effectiveBlurPasses(fx)
+    let n = blurSpread(fx)
+    // The small pixels that q is enlarged from, one more on each side.
+    let x = (q.x>>passes)-1
+    let y = (q.y>>passes)-1
+    let w = ((q.right-1)>>passes)+2-x
+    let h = ((q.bottom-1)>>passes)+2-y
+    let allW = w+2*n
+    let allH = h+2*n
+    if !prepareBlur(d,b,buffer,format,fx,allW,allH) { return false }
+    if passes==2 {
+        XRenderComposite(d,1,b.wide,0,b.half.plain,2*(x-n),2*(y-n),0,0,0,0,(2*allW) as u32,(2*allH) as u32)
+        XRenderComposite(d,1,b.halved,0,b.small.plain,0,0,0,0,0,0,allW as u32,allH as u32)
+    } else {
+        XRenderComposite(d,1,b.wide,0,b.small.plain,x-n,y-n,0,0,0,0,allW as u32,allH as u32)
+    }
+    smear(d,&b.rows[0],b.taps,b.other.plain,n,0,1,0,w,allH)
+    smear(d,&b.columns[0],b.taps,b.small.plain,0,n,0,1,w,h)
+    var op:i32 = 1
+    var mask:Xid = 0
+    if strength!=65535 {
+        var part = Color { alpha:strength }
+        mask = XRenderCreateSolidFill(d,&part)
+        op = 3
+    }
+    XRenderComposite(d,op,b.enlarged,mask,back,q.x-(x<<passes),q.y-(y<<passes),0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    if mask!=0 { XRenderFreePicture(d,mask) }
+    blurOps += (passes+1) as i64
+    blurPixels += size(q)
+    return true
+}

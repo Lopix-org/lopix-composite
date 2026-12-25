@@ -95,7 +95,7 @@ fn blurParts(l:*const Layer,idx:i64,fx:Effects,out:*Rect) -> i64 {
 }
 fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
     var out = footprint(l,l.bounds,fx)
-    let m = effectiveBlur(fx)
+    let m = blurReach(fx)
     if m>0 && l.blurCount>0 {
         for j in 0..l.blurCount {
             let br = expandRect(blurRectRoot(l,j),m)
@@ -109,7 +109,7 @@ fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
 // A change shows in a blurred region as far as the blur reaches. Grow the
 // dirty rects near a region by that much: one larger rect costs less than several.
 fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
-    let m = effectiveBlur(fx)
+    let m = blurReach(fx)
     if m<=0 || p.len==0 { return }
     let initial = p.len
     var grown:[MAX_REPAIRS]bool
@@ -131,7 +131,7 @@ fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
 // What has to be composed so that r is right: the blur reads around it. Twice as
 // far, because a menu can lie over a blurred taskbar.
 fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
-    let m = effectiveBlur(fx)
+    let m = blurReach(fx)
     if m<=0 { return r }
     for i in 0..layers.len {
         let l = &layers.data[i]
@@ -141,6 +141,19 @@ fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
         }
     }
     return r
+}
+
+// What of the blur of this layer is needed so that shown is right. What lies
+// around it is only read, unless a window above blurs it once more.
+fn blurNeeded(layers:*const Stack,index:i64,shown:Rect,fx:Effects) -> Rect {
+    for i in index+1..layers.len {
+        let l = &layers.data[i]
+        if effectiveAlpha(*l)==0 { continue }
+        for j in 0..l.blurCount {
+            if valid(clip(blurRectRoot(l,j),shown)) { return expandRect(shown,blurReach(fx)) }
+        }
+    }
+    return shown
 }
 
 const MAX_REPAIRS = 64
@@ -224,7 +237,7 @@ fn hiddenPart(layers:*const Stack,start:i64,r:Rect,fx:Effects) -> Rect {
             h = Rect { x:h.x,y:h.y+n,right:h.right,bottom:h.bottom-n }
         }
         if !hides(l,h) { continue }
-        h = clip(expandRect(h,-2*effectiveBlur(fx)),r)
+        h = clip(expandRect(h,-2*blurReach(fx)),r)
         if valid(h) && (!valid(best) || size(h)>size(best)) { best = h }
     }
     return best
