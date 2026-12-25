@@ -2,6 +2,7 @@ import x11.api
 import x11.manager
 import control.profile
 import scene.stack
+import render.behind
 
 fn smaller(a:i32,b:i32) -> i32 { if a<b { return a } return b }
 fn larger(a:i32,b:i32) -> i32 { if a>b { return a } return b }
@@ -190,15 +191,16 @@ fn oneWindow(layers:*const Stack,r:Rect,fx:Effects) -> bool {
 // A moved window leaves strips beside its new place. Each repair composes all
 // layers and shows its part on its own, so repairs that fill most of the area
 // around them become one: less work, and the whole move appears at once.
-// A part that one opaque window fills is a plain copy and stays one.
+// A large part that one opaque window fills is a plain copy and stays one.
 fn join(p:*Repairs,layers:*const Stack,fx:Effects) {
     var i:i64 = 0
     while i<p.len {
         var j = i+1
         while j<p.len {
             let all = around(p.items[i],p.items[j])
-            if size(all)*8>(size(p.items[i])+size(p.items[j]))*9 ||
-                oneWindow(layers,p.items[i],fx) || oneWindow(layers,p.items[j],fx) { j += 1 continue }
+            var most = p.items[i]
+            if size(p.items[j])>size(most) { most = p.items[j] }
+            if size(all)*8>(size(p.items[i])+size(p.items[j]))*9 || oneWindow(layers,most,fx) { j += 1 continue }
             p.items[i] = all
             p.len -= 1
             p.items[j] = p.items[p.len]
@@ -226,6 +228,7 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
         let b = layer.bounds
         let visible = clip(b,p.screen)
         if effectiveAlpha(layer)==0 || !valid(visible) || covered(layers,i+1,visible) {
+            touchBackdrops(d,i,b)
             XDamageSubtract(d,layer.damage,0,0)
             hidden += 1
             return
@@ -236,6 +239,7 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
         defer XFree(rects as *u8)
         if rects==null || n<=0 || n>MAX_REPAIRS {
             fallbacks += 1
+            touchBackdrops(d,i,b)
             add(p,b)
             return
         }
@@ -245,6 +249,7 @@ fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
             let y = b.y+a.y as i32
             let r = clip(visible,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
             if !valid(r) { continue }
+            touchBackdrops(d,i,r)
             if covered(layers,i+1,r) { hidden += 1 }
             else { add(p,r) }
         }

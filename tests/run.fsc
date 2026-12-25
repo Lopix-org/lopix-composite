@@ -89,6 +89,35 @@ fn checkRepairs(damaged:bool) -> bool {
     return area as i64==241*200+4*8
 }
 
+// What a moved window leaves behind belongs to its new place. Far parts and
+// large plain copies stay on their own.
+fn checkJoin() -> bool {
+    let fx = Effects { version:1 }
+    let screen = Rect { right:640,bottom:480 }
+    var layers = Stack { len:2 }
+    layers.data[0] = Layer { bounds:screen,animAlpha:65535,glass:65535,alpha:65535,maskAlpha:65535,rectangularRGB:true }
+    layers.data[1] = Layer { bounds:Rect { x:20,y:50,right:260,bottom:250 },animAlpha:32768,glass:65535,alpha:65535,maskAlpha:32768,rectangularRGB:true }
+    var p = Repairs { screen:screen }
+    add(&p,Rect { x:500,y:400,right:520,bottom:420 })
+    add(&p,Rect { x:16,y:48,right:20,bottom:248 })
+    add(&p,Rect { x:16,y:44,right:256,bottom:48 })
+    add(&p,Rect { x:20,y:48,right:260,bottom:250 })
+    join(&p,&layers,fx)
+    if p.len!=2 || p.items[0].x!=500 { return false }
+    let all = p.items[1]
+    if all.x!=16 || all.y!=44 || all.right!=260 || all.bottom!=250 { return false }
+    // The same window without translucency is one copy.
+    layers.data[1].animAlpha = 65535
+    layers.data[1].maskAlpha = 65535
+    layers.data[1].bounds = Rect { x:20,y:48,right:260,bottom:250 }
+    if !oneWindow(&layers,layers.data[1].bounds,fx) || oneWindow(&layers,all,fx) { return false }
+    var q = Repairs { screen:screen }
+    add(&q,layers.data[1].bounds)
+    add(&q,Rect { x:16,y:48,right:20,bottom:248 })
+    join(&q,&layers,fx)
+    return q.len==2
+}
+
 fn checkV2Profile() -> bool {
     var fx:Effects
     let good = "v2 backdrop=slate shadow=12 shadow_alpha=90 fade_ms=120 move_ms=150 reduced_motion=0"[..]
@@ -237,6 +266,7 @@ fn checkPacing() -> bool {
 
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
+    if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }

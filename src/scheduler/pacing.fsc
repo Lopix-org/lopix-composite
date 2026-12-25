@@ -6,6 +6,7 @@ import scene.stack
 import scene.damage
 import render.xrender
 import render.skin
+import render.behind
 import render.glx
 import std.io
 import std.os
@@ -208,6 +209,7 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print(" blur_passes=") io_print_i64(effectiveBlurPasses(fx) as i64)
     io_print(" blur_ops=") io_print_i64(blurOps)
     io_print(" blur_pixels=") io_print_i64(blurPixels)
+    io_print(" blur_kept=") io_print_i64(backdropHits)
     io_print(" blur_us=") io_print_i64(blurUs)
     if fx.low_power { io_print(" power=low") } else { io_print(" power=normal") }
     io_print(" fade_steps=") io_print_i64(fadeFrames)
@@ -388,12 +390,14 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if poll(&fds[0],2,timeout)<0 { return 1 }
         let nowNs = os_clock_ns()
         var dirty = Repairs { screen:target.bounds }
+        var reloaded = false
         if fds[1].ready!=0 {
             var info:[32]u32
             if read(stop,&info[0],128)!=128 { return 1 }
             if info[0]==10 { report(frames,events,damages,rebuilds,p.fx) }
             else if info[0]==1 {
                 if reload(p) {
+                    reloaded = true
                     target.backdrop = backdrop(p.id)
                     glxTarget.backdrop = backdrop(p.id)
                     publish(d,out,p)
@@ -454,6 +458,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
         if lost { break }
+        // Damage alone says what changed. After anything else blurs start again.
+        if structural || incremental || resized || reloaded || hasActiveAnim(&layers) { dropBackdrops(d) }
         if resized {
             if activeBackend==1 {
                 if !resizeGlx(d,overlay,&glxTarget) { return 1 }

@@ -1,0 +1,62 @@
+// The blurred background of a glass window, kept while nothing below the
+// window changes. Its own content, and what lies above, can then be drawn
+// again and again without another blur.
+import x11.api
+import scene.stack
+import scene.damage
+
+const BACKDROPS = 4
+// Quiet counts blurs of the whole window without a change below. The second
+// one is kept, so a window that moves pays nothing.
+struct Backdrop { window:Xid, layer:i64, area:Rect, reach:i32, quiet:i32, pixmap:Xid, picture:Xid, used:i64 }
+var backdrops:[BACKDROPS]Backdrop
+var backdropClock:i64 = 0
+var backdropHits:i64 = 0
+
+fn dropBackdrop(d:Display,b:*Backdrop) {
+    if b.picture!=0 { XRenderFreePicture(d,b.picture) }
+    if b.pixmap!=0 { XFreePixmap(d,b.pixmap) }
+    *b = Backdrop {}
+}
+// Places, order, styles or effects may have changed.
+fn dropBackdrops(d:Display) {
+    for i in 0..BACKDROPS { if backdrops[i].window!=0 { dropBackdrop(d,&backdrops[i]) } }
+}
+// The layer drew into r. The windows above it that blur r have to do it again.
+fn touchBackdrops(d:Display,layer:i64,r:Rect) {
+    for i in 0..BACKDROPS {
+        let b = &backdrops[i]
+        if b.window!=0 && layer<b.layer && valid(clip(expandRect(b.area,b.reach),r)) { dropBackdrop(d,b) }
+    }
+}
+fn findBackdrop(window:Xid) -> *Backdrop {
+    for i in 0..BACKDROPS { if backdrops[i].window==window { return &backdrops[i] } }
+    return null
+}
+// Puts part back as it was blurred before.
+fn showBackdrop(d:Display,b:*Backdrop,to:Xid,part:Rect) {
+    backdropClock += 1
+    b.used = backdropClock
+    backdropHits += 1
+    XRenderComposite(d,1,b.picture,0,to,part.x-b.area.x,part.y-b.area.y,0,0,part.x,part.y,
+        (part.right-part.x) as u32,(part.bottom-part.y) as u32)
+}
+// Called when all of area, the visible window, has its blur in from.
+fn keepBackdrop(d:Display,overlay:Xid,from:Xid,fmt:*u8,depth:u32,window:Xid,layer:i64,area:Rect,reach:i32) {
+    var b = findBackdrop(window)
+    if b==null {
+        b = &backdrops[0]
+        for i in 1..BACKDROPS { if backdrops[i].used<b.used { b = &backdrops[i] } }
+        dropBackdrop(d,b)
+        *b = Backdrop { window:window,layer:layer,area:area,reach:reach }
+    }
+    backdropClock += 1
+    b.used = backdropClock
+    b.quiet += 1
+    if b.quiet<2 || b.picture!=0 { return }
+    let w = (area.right-area.x) as u32
+    let h = (area.bottom-area.y) as u32
+    b.pixmap = XCreatePixmap(d,overlay,w,h,depth)
+    b.picture = XRenderCreatePicture(d,b.pixmap,fmt,0,null)
+    XRenderComposite(d,1,from,0,b.picture,area.x,area.y,0,0,0,0,w,h)
+}

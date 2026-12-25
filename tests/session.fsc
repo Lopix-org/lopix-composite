@@ -543,6 +543,39 @@ fn effects() -> bool {
         io_print(" px=") io_print_i64(normPx) io_println("")
         return false
     }
+    // Drawing in the window alone keeps the blurred background, drawing below
+    // it does not.
+    for _ in 0..4 { XClearWindow(d,glass) XSync(d,0) os_sleep_ms(40) }
+    if snapshot(cm,buf[..])<0 { return false }
+    let keptOps = lastCounter(&buf," blur_ops=")
+    let kept = lastCounter(&buf," blur_kept=")
+    let glassPixel = pixel(d,280,200)
+    XClearWindow(d,glass)
+    XSync(d,0)
+    os_sleep_ms(40)
+    if snapshot(cm,buf[..])<0 { return false }
+    if kept<1 || lastCounter(&buf," blur_kept=")<=kept || lastCounter(&buf," blur_ops=")!=keptOps {
+        io_println("the blurred background was not kept") return false
+    }
+    let under = XCreateSimpleWindow(d,XRootWindow(d,0),240,160,160,120,0,0,0x3060c0)
+    XMapWindow(d,under)
+    XRaiseWindow(d,under)
+    XRaiseWindow(d,glass)
+    XSync(d,0)
+    for _ in 0..4 { os_sleep_ms(40) XClearWindow(d,glass) XSync(d,0) }
+    os_sleep_ms(40)
+    let before = pixel(d,280,200)
+    XSetWindowBackground(d,under,0xc06030)
+    XClearWindow(d,under)
+    XSync(d,0)
+    os_sleep_ms(60)
+    if before==glassPixel || pixel(d,280,200)==before {
+        io_println("a change below the glass does not show") return false
+    }
+    XDestroyWindow(d,under)
+    XSync(d,0)
+    os_sleep_ms(60)
+    if pixel(d,280,200)!=glassPixel { io_println("the glass kept an old background") return false }
     if !replaceProfile("v2 backdrop=basic shadow=0 shadow_alpha=0 fade_ms=0 move_ms=0 blur=8 power=low reduced_motion=1\n"[..]) { return false }
     let beforeLow = load(LOG,buf[..])
     if beforeLow<0 || kill(cm,1)!=0 { return false }
