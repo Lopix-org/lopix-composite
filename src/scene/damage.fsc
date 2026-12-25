@@ -246,41 +246,53 @@ fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     return false
 }
 
+// A window was drawn on. The server says so once, until its damage is taken.
+fn noteDamage(d:Display,layers:*Stack,e:*Event) {
+    for i in 0..layers.len {
+        let layer = &layers.data[i]
+        if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
+        layer.damaged = true
+        // A kept blur may have its old pixels.
+        if covered(layers,i+1,layer.bounds) { touchBackdrops(d,i,layer.bounds) hidden += 1 }
+        return
+    }
+}
+
+// Where a drawn window can be seen, or nothing. While it cannot be seen its
+// damage stays with the server, which then has nothing to tell.
+fn damagedPart(layers:*Stack,i:i64,screen:Rect) -> Rect {
+    let layer = &layers.data[i]
+    if !layer.damaged || layer.damage==0 || effectiveAlpha(*layer)==0 { return Rect {} }
+    let visible = clip(layer.bounds,screen)
+    if !valid(visible) || covered(layers,i+1,visible) { return Rect {} }
+    return visible
+}
+
 // Subtract snapshots all writes through this request, including writes
 // after the NonEmpty transition. Later writes trigger a new notification.
-fn consume(d:Display,layers:*Stack,e:*Event,p:*Repairs,parts:Xid) {
-    for i in 0..layers.len {
-        let layer = layers.data[i]
-        if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
-        let b = layer.bounds
-        let visible = clip(b,p.screen)
-        if effectiveAlpha(layer)==0 || !valid(visible) || covered(layers,i+1,visible) {
-            touchBackdrops(d,i,b)
-            XDamageSubtract(d,layer.damage,0,0)
-            hidden += 1
-            return
-        }
-        XDamageSubtract(d,layer.damage,0,parts)
-        var n:i32
-        let rects = XFixesFetchRegion(d,parts,&n)
-        defer XFree(rects as *u8)
-        if rects==null || n<=0 || n>MAX_REPAIRS {
-            fallbacks += 1
-            touchBackdrops(d,i,b)
-            add(p,b)
-            return
-        }
-        for j in 0..(n as i64) {
-            let a = rects[j]
-            let x = b.x+a.x as i32
-            let y = b.y+a.y as i32
-            let r = clip(visible,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
-            if !valid(r) { continue }
-            touchBackdrops(d,i,r)
-            if covered(layers,i+1,r) { hidden += 1 }
-            else { add(p,r) }
-        }
+fn takeDamage(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,parts:Xid) {
+    let layer = &layers.data[i]
+    let b = layer.bounds
+    layer.damaged = false
+    XDamageSubtract(d,layer.damage,0,parts)
+    var n:i32
+    let rects = XFixesFetchRegion(d,parts,&n)
+    defer XFree(rects as *u8)
+    if rects==null || n<0 || n>MAX_REPAIRS {
+        fallbacks += 1
+        touchBackdrops(d,i,b)
+        add(p,b)
         return
+    }
+    for j in 0..(n as i64) {
+        let a = rects[j]
+        let x = b.x+a.x as i32
+        let y = b.y+a.y as i32
+        let r = clip(visible,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
+        if !valid(r) { continue }
+        touchBackdrops(d,i,r)
+        if covered(layers,i+1,r) { hidden += 1 }
+        else { add(p,r) }
     }
 }
 

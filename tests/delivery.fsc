@@ -29,11 +29,12 @@ fn untilTime(ns:i64) -> bool {
 
 // A single read covers both newly exposed and newly covered pixels.
 // The increasing right edge has never been covered by a previous position.
+var wide:i32 = 240
 fn observed(d:Display,root:Xid,x:i32,limit:i64) -> i64 {
     loop {
-        let image = XGetImage(d,root,x-1,100,241,1,4294967295,2)
+        let image = XGetImage(d,root,x-1,100,(wide+1) as u32,1,4294967295,2)
         if image==null { return -1 }
-        let hit = (XGetPixel(image,0,0)&16777215)==BG && (XGetPixel(image,240,0)&16777215)==FG
+        let hit = (XGetPixel(image,0,0)&16777215)==BG && (XGetPixel(image,wide,0)&16777215)==FG
         XDestroyImage(image)
         let now = os_clock_ns()
         if hit { return now }
@@ -119,8 +120,14 @@ fn measure(mode:Arg,hz:i64,server:i32,cm:i32,sample:fn(i32,[]u8)->i64) -> bool {
     }
     let owner = XGetSelectionOwner(d,atom)
     if (owner==0)!=(cm==0) { io_println("selection mismatch") return false }
-    let back = XCreateSimpleWindow(d,root,0,0,640,480,0,0,BG)
-    let w = XCreateSimpleWindow(d,root,20,50,240,200,0,0,FG)
+    // The moving window takes the same part of the first monitor at every size.
+    var a:Attr
+    if XGetWindowAttributes(d,root,&a)==0 { return false }
+    var screen = a.w
+    if a.w>3*a.h { screen = a.w/2 }
+    wide = screen*3/8
+    let back = XCreateSimpleWindow(d,root,0,0,a.w as u32,a.h as u32,0,0,BG)
+    let w = XCreateSimpleWindow(d,root,20,50,wide as u32,(a.h*5/12) as u32,0,0,FG)
     XMapWindow(d,back)
     XMapWindow(d,w)
     if observed(d,root,20,os_clock_ns()+1000000000)<=0 { return false }

@@ -103,6 +103,7 @@ fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects) -> bool {
         // Redirected this way it has a pixmap again and is still on the screen.
         XCompositeRedirectWindow(d,l.window,0)
         l.pixmap = XCompositeNameWindowPixmap(d,l.window)
+        l.damaged = false
         l.damage = XDamageCreate(d,l.pixmap,3)
         l.picture = XRenderCreatePicture(d,l.pixmap,XRenderFindVisualFormat(d,a.visual),0,null)
     }
