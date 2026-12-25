@@ -502,15 +502,14 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
         if ready.len>0 {
+            // Before they are joined: a part may reach over the edge of another output then.
+            for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
             if activeBackend==1 {
                 paintGlx(d,&glxTarget,&layers,p.fx)
-                for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
                 frames += 1
             } else {
-                for i in 0..ready.len {
-                    paint(d,&target,&layers,ready.items[i],p.fx)
-                    pacerMarkPresented(&pacer,ready.items[i],nowNs)
-                }
+                join(&ready,&layers,p.fx)
+                for i in 0..ready.len { paint(d,&target,&layers,ready.items[i],p.fx) }
                 let tSync0 = os_clock_ns()
                 XSync(d,0)
                 let dtSync = (os_clock_ns() - tSync0) / 1000

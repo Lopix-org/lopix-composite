@@ -175,6 +175,41 @@ fn add(p:*Repairs,area:Rect) {
     p.len += 1
 }
 
+fn around(a:Rect,b:Rect) -> Rect {
+    return Rect { x:smaller(a.x,b.x),y:smaller(a.y,b.y),right:larger(a.right,b.right),bottom:larger(a.bottom,b.bottom) }
+}
+fn size(r:Rect) -> i64 { return (r.right-r.x) as i64*(r.bottom-r.y) as i64 }
+// Whether nothing but one opaque window is seen in r.
+fn oneWindow(layers:*const Stack,r:Rect,fx:Effects) -> bool {
+    for i in 0..layers.len rev {
+        let l = &layers.data[i]
+        if effectiveAlpha(*l)!=0 && valid(clip(footprint(l,l.bounds,fx),r)) { return hides(l,r) }
+    }
+    return false
+}
+// A moved window leaves strips beside its new place. Each repair composes all
+// layers and shows its part on its own, so repairs that fill most of the area
+// around them become one: less work, and the whole move appears at once.
+// A part that one opaque window fills is a plain copy and stays one.
+fn join(p:*Repairs,layers:*const Stack,fx:Effects) {
+    var i:i64 = 0
+    while i<p.len {
+        var j = i+1
+        while j<p.len {
+            let all = around(p.items[i],p.items[j])
+            if size(all)*8>(size(p.items[i])+size(p.items[j]))*9 ||
+                oneWindow(layers,p.items[i],fx) || oneWindow(layers,p.items[j],fx) { j += 1 continue }
+            p.items[i] = all
+            p.len -= 1
+            p.items[j] = p.items[p.len]
+            // The larger one may now take in those before it.
+            i = 0
+            j = 1
+        }
+        i += 1
+    }
+}
+
 fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     for i in start..layers.len {
         if hides(&layers.data[i],r) { return true }
