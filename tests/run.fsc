@@ -395,11 +395,15 @@ fn main(argc:i64,argv:**u8) -> i64 {
                 if !isolate("backend-fallback",server,null,null) { return 1 }
                 tested = true
             }
+            if tested { return 0 }
+            return 1
+        }
+        // Opens the real graphics card, so nothing else may run this by itself.
+        if strcmp(argv[1],"backend-card")==0 {
             if access(server,1)==0 && access("/dev/dri/renderD128",0)==0 {
                 if !isolate("backend-lopix-hw",server,null,null) { return 1 }
-                tested = true
+                return 0
             }
-            if tested { return 0 }
             return 1
         }
         if strcmp(argv[1],"wm")==0 && isolate("wm",server,null,null) { return 0 }

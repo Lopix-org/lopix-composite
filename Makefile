@@ -30,6 +30,10 @@ test-effects: all $(TOOLS)
 	build/run effects
 test-backend: all $(TOOLS)
 	build/run backend
+# Only when the user asks: opens the real graphics card.
+.PHONY: test-backend-card
+test-backend-card: all $(TOOLS)
+	build/run backend-card
 test-pacing: all $(TOOLS)
 	build/run pacing
 strict: check | build
