@@ -1,0 +1,103 @@
+// When each monitor refreshes, from the Present extension. Without it frames
+// only keep their distance. It is asked while frames come faster than the
+// monitor shows them, and never while nothing changes.
+import x11.api
+import scene.stack
+import scheduler.pacing
+import std.dynlib
+
+extern "libX11-xcb.so.1" fn XGetXCBConnection(d:Display) -> *void
+extern "libxcb.so.1" fn xcb_generate_id(c:*void) -> u32
+extern "libxcb.so.1" fn xcb_flush(c:*void) -> i32
+extern "libxcb.so.1" fn xcb_register_for_special_xge(c:*void,ext:*void,id:u32,stamp:*u32) -> *void
+extern "libxcb.so.1" fn xcb_poll_for_special_event(c:*void,queue:*void) -> *u8
+extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
+
+// Ask again after this, and trust an answer no longer than that.
+const ASK_NS = 2000000000i64
+const TRUST_NS = 10000000000i64
+
+struct Refresh {
+    c:*void, parent:Xid, id:*void, queue:[MAX_OUTPUTS]*void, ids:[MAX_OUTPUTS]u32, windows:[MAX_OUTPUTS]Xid,
+    count:i64, round:u32, asked:[MAX_OUTPUTS]i64,
+    select:extern fn(*void,u32,u32,u32) -> u32,
+    notify:extern fn(*void,u32,u32,u64,u64,u64) -> u32,
+}
+
+fn openRefresh(d:Display,parent:Xid,r:*Refresh) {
+    var major:i32
+    var event:i32
+    var error:i32
+    if XQueryExtension(d,"Present",&major,&event,&error)==0 { return }
+    // Mesa needs this library as well. It stays open like the others.
+    let lib = dynlib_open_pinned("libxcb-present.so.0",2)
+    if lib==null { return }
+    let id = dynlib_sym(lib,"xcb_present_id")
+    let select = dynlib_sym(lib,"xcb_present_select_input")
+    let notify = dynlib_sym(lib,"xcb_present_notify_msc")
+    if id==null || select==null || notify==null { return }
+    r.id = id
+    r.select = select as extern fn(*void,u32,u32,u32) -> u32
+    r.notify = notify as extern fn(*void,u32,u32,u64,u64,u64) -> u32
+    r.parent = parent
+    r.c = XGetXCBConnection(d)
+}
+
+// One small window on each output, never shown: Present answers for the output
+// that a window is on. The parent is in the corner of the screen.
+fn watchOutputs(d:Display,r:*Refresh,p:*OutputPacer) {
+    if r.c==null { return }
+    for i in 0..r.count { XDestroyWindow(d,r.windows[i]) }
+    r.count = p.count
+    r.round += 1
+    for i in 0..p.count {
+        let b = p.slots[i].bounds
+        r.windows[i] = XCreateSimpleWindow(d,r.parent,b.x+(b.right-b.x)/2,b.y+(b.bottom-b.y)/2,1,1,0,0,0)
+        if r.queue[i]==null {
+            let id = xcb_generate_id(r.c)
+            r.queue[i] = xcb_register_for_special_xge(r.c,r.id,id,null)
+            r.ids[i] = id
+        }
+        r.asked[i] = 0
+        // PresentCompleteNotify
+        r.select(r.c,r.ids[i],r.windows[i] as u32,2)
+    }
+    xcb_flush(r.c)
+}
+
+fn serialOf(r:*const Refresh,second:u32) -> u32 { return r.round*2+second }
+
+// A frame has to wait for this output. Its refreshes are asked for in two steps:
+// the count now, then the time when the next refresh begins.
+fn askRefresh(r:*Refresh,p:*OutputPacer,nowNs:i64) {
+    if r.c==null { return }
+    var asked = false
+    for i in 0..r.count {
+        if !p.slots[i].pending || (r.asked[i]!=0 && nowNs-r.asked[i]<ASK_NS) { continue }
+        r.asked[i] = nowNs
+        r.notify(r.c,r.windows[i] as u32,serialOf(r,0),0,0,0)
+        asked = true
+    }
+    if asked { xcb_flush(r.c) }
+}
+
+struct Told { head:[20]u8, serial:u32, ust:[2]u32, full:u32, msc:[2]u32 }
+fn takeRefresh(r:*Refresh,p:*OutputPacer) {
+    if r.c==null { return }
+    for i in 0..r.count {
+        if r.queue[i]==null || r.asked[i]==0 { continue }
+        loop {
+            let e = xcb_poll_for_special_event(r.c,r.queue[i])
+            if e==null { break }
+            defer XFree(e)
+            let t = e as *const Told
+            let msc = t.msc[0] as u64 | (t.msc[1] as u64)<<32
+            if t.serial==serialOf(r,0) {
+                r.notify(r.c,r.windows[i] as u32,serialOf(r,1),msc+1,0,0)
+                xcb_flush(r.c)
+            } else if t.serial==serialOf(r,1) {
+                p.slots[i].refresh_ns = (t.ust[0] as i64 | (t.ust[1] as i64)<<32)*1000
+            }
+        }
+    }
+}
