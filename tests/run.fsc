@@ -259,7 +259,13 @@ fn checkBlur() -> bool {
     }
     if !sawMargined { return false }
     let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
-    if wide.x!=74 || wide.bottom!=139 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
+    if wide.x!=87 || wide.bottom!=126 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
+    // A second one that blurs only reads what the first one blurred.
+    layers.data[0].blurCount = 1
+    layers.data[0].blurRects[0] = Rect { x:0,y:114,right:640,bottom:480 }
+    let two = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
+    layers.data[0].blurCount = 0
+    if two.x!=74 || two.bottom!=139 { return false }
     // Only what is shown is blurred, and around it for a blurred window above.
     let shown = Rect { x:120,y:120,right:130,bottom:130 }
     if blurNeeded(&layers,0,shown,normFx).x!=107 || blurNeeded(&layers,1,shown,normFx).x!=120 ||

@@ -129,18 +129,27 @@ fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
 }
 
 // What has to be composed so that r is right: the blur reads around it. Twice as
-// far, because a menu can lie over a blurred taskbar.
+// far where two windows blur, because a menu can lie over a blurred taskbar.
 fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
     let m = blurReach(fx)
     if m<=0 { return r }
+    let around = expandRect(r,m)
+    var inside = false
+    var near:i32 = 0
     for i in 0..layers.len {
         let l = &layers.data[i]
-        if effectiveAlpha(*l)==0 { continue }
+        if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
+        var reads = false
         for j in 0..l.blurCount {
-            if valid(clip(blurRectRoot(l,j),r)) { return clip(expandRect(r,2*m),screen) }
+            let region = blurRectRoot(l,j)
+            if valid(clip(region,r)) { inside = true }
+            if valid(clip(region,around)) { reads = true }
         }
+        if reads { near += 1 }
     }
-    return r
+    if !inside { return r }
+    if near>1 { return clip(expandRect(r,2*m),screen) }
+    return clip(around,screen)
 }
 
 // What of the blur of this layer is needed so that shown is right. What lies

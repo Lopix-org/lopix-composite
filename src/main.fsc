@@ -1,11 +1,13 @@
 import x11.controls
 import control.profile
+import control.crash_trace
 import x11.api
 import x11.manager
 import scheduler.pacing
 import std.io
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    watch()
     var stats = false
     var query = false
     var basic = false
