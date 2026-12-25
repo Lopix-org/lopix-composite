@@ -3,6 +3,7 @@ import process
 import control.profile
 import scene.stack
 import scene.damage
+import render.skin
 import scheduler.pacing
 import std.io
 
@@ -67,12 +68,12 @@ fn checkRepairs(damaged:bool) -> bool {
     let crossing = Rect { x:18,y:80,right:22,bottom:88 }
     let next = Rect { x:21,y:50,right:261,bottom:250 }
     var layers = Stack { len:1 }
-    layers.data[0] = Layer { bounds:old,destination:next,animAlpha:65535,alpha:65535,maskAlpha:65535 }
+    layers.data[0] = Layer { bounds:old,destination:next,animAlpha:65535,glass:65535,alpha:65535,maskAlpha:65535 }
     var exposed = old
     if damaged { add(&p,old) }
     else { exposed.right = next.x }
     add(&p,crossing)
-    applyChanges(null,&layers,0,0,0,&p,Effects { version:1 })
+    applyChanges(null,&layers,0,0,0,0,&p,Effects { version:1 })
     if p.len!=3 || p.collapsed { return false }
     var area:i32
     var found:[3]bool
@@ -117,17 +118,29 @@ fn checkV2Profile() -> bool {
 fn checkStyles() -> bool {
     drawsStyles = true
     defer { drawsStyles = false }
-    var l = Layer { bounds:Rect { x:100,y:100,right:300,bottom:300 },alpha:65535,animAlpha:65535,maskAlpha:65535,rectangularRGB:true,styled:true }
+    var l = Layer { bounds:Rect { x:100,y:100,right:300,bottom:300 },alpha:65535,animAlpha:65535,glass:65535,maskAlpha:65535,rectangularRGB:true,styled:true }
     l.style = Style { radius:8,ring:1,y1:12,blur1:36,alpha1:153 }
     let plain = Effects { version:1 }
     let b = footprint(&l,l.bounds,plain)
     if b.x!=42 || b.right!=358 || b.y!=42 || b.bottom!=358 { return false }
     let none = footprint(&l,l.bounds,Effects { version:2 })
     if none.x!=99 || none.bottom!=301 { return false }
-    let full = styleOf(&l,Effects { version:2,shadow:18,shadow_alpha:115 })
-    let less = styleOf(&l,Effects { version:2,shadow:9,shadow_alpha:60 })
-    if !sameStyle(&full,&l.style) || less.blur1!=18 || less.alpha1!=79 || less.radius!=8 { return false }
+    let asked = styleOf(&l,Effects { version:2,shadow:10,shadow_alpha:77 })
+    let less = styleOf(&l,Effects { version:2,shadow:5,shadow_alpha:40 })
+    if !sameStyle(&asked,&l.style) || less.blur1!=18 || less.alpha1!=79 || less.radius!=8 { return false }
+    // The largest still fits the masks.
+    let most = Effects { version:2,shadow:24,shadow_alpha:255 }
+    var big = l
+    big.style = Style { radius:96,ring:1,y1:48,blur1:160,alpha1:255,y2:48,blur2:160,alpha2:255 }
+    let grown = styleOf(&big,most)
+    if 2*(grown.radius+2*(styleReach(&grown)-1))+1>SIDE as i32 { return false }
     if hides(&l,l.bounds) || !hides(&l,Rect { x:107,y:100,right:293,bottom:300 }) || hides(&l,Rect { x:100,y:100,right:110,bottom:110 }) { return false }
+    // Without a style it has the shadow of the profile, but not over a whole monitor.
+    var other = l
+    other.styled = false
+    if footprint(&other,l.bounds,Effects { version:2,shadow:10,shadow_alpha:77 }).bottom!=331 || footprint(&other,l.bounds,plain).x!=100 { return false }
+    other.full = true
+    if footprint(&other,l.bounds,Effects { version:2,shadow:10,shadow_alpha:77 }).x!=100 { return false }
     l.plain = true
     return hides(&l,l.bounds) && footprint(&l,l.bounds,plain).x==100
 }
@@ -150,8 +163,8 @@ fn checkBlur() -> bool {
     // Verify effect margins expand damage ONLY when touching a requested blur region.
     let normFx = Effects { version:2, blur:8, low_power:false }
     var layers = Stack { len:2 }
-    layers.data[0] = Layer { bounds:Rect { x:0,y:0,right:640,bottom:480 }, animAlpha:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
-    layers.data[1] = Layer { bounds:Rect { x:100,y:100,right:300,bottom:250 }, animAlpha:32768, alpha:65535, maskAlpha:32768, blurCount:1 }
+    layers.data[0] = Layer { bounds:Rect { x:0,y:0,right:640,bottom:480 }, animAlpha:65535,glass:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
+    layers.data[1] = Layer { bounds:Rect { x:100,y:100,right:300,bottom:250 }, animAlpha:32768,glass:65535, alpha:65535, maskAlpha:32768, blurCount:1 }
     layers.data[1].blurRects[0] = Rect { x:10,y:10,right:90,bottom:60 } // root: [110..190, 110..160]
     let lb = layerBounds(&layers.data[1],normFx)
     if lb.x!=100 || lb.y!=100 || lb.right!=300 || lb.bottom!=250 { return false }
@@ -165,12 +178,15 @@ fn checkBlur() -> bool {
     var hit = Repairs { screen:Rect { right:640,bottom:480 } }
     add(&hit,Rect { x:95,y:95,right:105,bottom:105 })
     expandBlurDamage(&layers,&hit,normFx)
+    // Only that far as the blur of the dirty part reaches.
     var sawMargined = false
     for i in 0..hit.len {
         let r = hit.items[i]
-        if r.x==92 && r.y==92 && r.right==198 && r.bottom==168 { sawMargined = true }
+        if r.x==87 && r.y==87 && r.right==113 && r.bottom==113 { sawMargined = true }
     }
     if !sawMargined { return false }
+    let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
+    if wide.x!=84 || wide.bottom!=129 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
     // When blur is disabled, damage stays untouched.
     var offRep = Repairs { screen:Rect { right:640,bottom:480 } }
     add(&offRep,Rect { x:95,y:95,right:105,bottom:105 })
@@ -180,7 +196,7 @@ fn checkBlur() -> bool {
     var occ = Stack { len:3 }
     occ.data[0] = layers.data[0]
     occ.data[1] = layers.data[1]
-    occ.data[2] = Layer { bounds:Rect { x:90,y:90,right:210,bottom:180 }, animAlpha:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
+    occ.data[2] = Layer { bounds:Rect { x:90,y:90,right:210,bottom:180 }, animAlpha:65535,glass:65535, alpha:65535, maskAlpha:65535, rectangularRGB:true }
     return covered(&occ,2,Rect { x:100,y:100,right:190,bottom:160 })
 }
 

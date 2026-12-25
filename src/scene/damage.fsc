@@ -9,16 +9,21 @@ fn valid(r:Rect) -> bool { return r.x<r.right && r.y<r.bottom }
 fn clip(a:Rect,b:Rect) -> Rect {
     return Rect { x:larger(a.x,b.x),y:larger(a.y,b.y),right:smaller(a.right,b.right),bottom:smaller(a.bottom,b.bottom) }
 }
+// The GLX backend has these bounds. RENDER draws every shadow as a style.
 fn shadowBounds(b:Rect,fx:Effects) -> Rect {
     if !shadowEnabled(fx) { return b }
     let rad = fx.shadow
     let off = rad/3
     return Rect { x:b.x-rad,y:b.y-rad+off,right:b.right+rad,bottom:b.bottom+rad+off }
 }
-// The style as drawn. A profile with effects sets how strong shadows are: 18 px
-// and 45 % show them as asked for, zero takes them away.
+// A profile with this shadow, 10 px and 30 %, shows styles as asked for.
+const SAME_SIZE = 10
+const SAME_ALPHA = 77
+// The style as drawn. A profile with effects sets how strong shadows are, zero
+// takes them away. It gives one to windows that ask for nothing, too.
 fn styleOf(l:*const Layer,fx:Effects) -> Style {
-    if !drawsStyles || !l.styled || l.shaped || l.plain { return Style {} }
+    if !dressed(l,fx) { return Style {} }
+    if !l.styled { return Style { y1:fx.shadow*2/3,blur1:fx.shadow*2,alpha1:fx.shadow_alpha as i32 } }
     var s = l.style
     // A style without a use for round corners has square ones.
     let b = l.bounds
@@ -28,15 +33,20 @@ fn styleOf(l:*const Layer,fx:Effects) -> Style {
         let size = fx.shadow
         let strength = fx.shadow_alpha as i32
         if size<=0 { s.alpha1 = 0; s.alpha2 = 0 }
-        s.y1 = s.y1*size/18; s.blur1 = smaller(160,s.blur1*size/18)
-        s.y2 = s.y2*size/18; s.blur2 = smaller(160,s.blur2*size/18)
-        s.alpha1 = smaller(255,s.alpha1*strength/115); s.alpha2 = smaller(255,s.alpha2*strength/115)
+        s.y1 = smaller(48,s.y1*size/SAME_SIZE); s.blur1 = smaller(160,s.blur1*size/SAME_SIZE)
+        s.y2 = smaller(48,s.y2*size/SAME_SIZE); s.blur2 = smaller(160,s.blur2*size/SAME_SIZE)
+        s.alpha1 = smaller(255,s.alpha1*strength/SAME_ALPHA); s.alpha2 = smaller(255,s.alpha2*strength/SAME_ALPHA)
     }
     return s
 }
 // Only the RENDER backend draws them.
 var drawsStyles:bool = false
-fn dressed(l:*const Layer) -> bool { return drawsStyles && l.styled && !l.shaped && !l.plain }
+// Whether something is drawn around it. Without a style only what lets nothing
+// through gets a shadow: a translucent window often has its own inside.
+fn dressed(l:*const Layer,fx:Effects) -> bool {
+    if !drawsStyles || l.shaped || l.plain || l.full { return false }
+    return l.styled || (shadowEnabled(fx) && l.rectangularRGB && l.glass==65535)
+}
 // A blur is over after two and a half deviations, half a blur each.
 fn styleReach(s:*const Style) -> i32 {
     var reach:i32 = 0
@@ -46,14 +56,15 @@ fn styleReach(s:*const Style) -> i32 {
 }
 // Everything drawn for a window whose own pixels are b.
 fn footprint(l:*const Layer,b:Rect,fx:Effects) -> Rect {
-    if !dressed(l) { return shadowBounds(b,fx) }
+    if !drawsStyles { return shadowBounds(b,fx) }
+    if !dressed(l,fx) { return b }
     let s = styleOf(l,fx)
     return expandRect(b,styleReach(&s))
 }
 // True when nothing below shows through anywhere in r.
 fn hides(l:*const Layer,r:Rect) -> bool {
     if !opaque(*l) || !contains(l.bounds,r) { return false }
-    if !dressed(l) || l.style.radius<=l.style.ring { return true }
+    if !drawsStyles || !l.styled || l.plain || l.full || l.style.radius<=l.style.ring { return true }
     let n = l.style.radius-l.style.ring
     let b = l.bounds
     return contains(Rect { x:b.x+n,y:b.y,right:b.right-n,bottom:b.bottom },r) ||
@@ -66,6 +77,20 @@ fn blurRectRoot(l:*const Layer,idx:i64) -> Rect {
     let br = l.blurRects[idx]
     let b = l.bounds
     return clip(b,Rect { x:b.x+br.x,y:b.y+br.y,right:b.x+br.right,bottom:b.y+br.bottom })
+}
+// The blurred parts of a layer, clear of round corners.
+fn blurParts(l:*const Layer,idx:i64,fx:Effects,out:*Rect) -> i64 {
+    let r = blurRectRoot(l,idx)
+    out[0] = r
+    if !dressed(l,fx) { return 1 }
+    let s = styleOf(l,fx)
+    let n = s.radius-s.ring
+    if n<=0 { return 1 }
+    let b = l.bounds
+    out[0] = clip(r,Rect { x:b.x+n,y:b.y,right:b.right-n,bottom:b.y+n })
+    out[1] = clip(r,Rect { x:b.x,y:b.y+n,right:b.right,bottom:b.bottom-n })
+    out[2] = clip(r,Rect { x:b.x+n,y:b.bottom-n,right:b.right-n,bottom:b.bottom })
+    return 3
 }
 fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
     var out = footprint(l,l.bounds,fx)
@@ -80,27 +105,41 @@ fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
     }
     return out
 }
-// Expand damage to include any requested blur margin whose region intersects
-// an existing dirty rect, leaving unrelated regions untouched.
+// A change shows in a blurred region as far as the blur reaches. Grow the
+// dirty rects near a region by that much: one larger rect costs less than several.
 fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
     let m = effectiveBlur(fx)
     if m<=0 || p.len==0 { return }
     let initial = p.len
+    var grown:[MAX_REPAIRS]bool
     for i in 0..layers.len {
         let l = &layers.data[i]
         if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
         for j in 0..l.blurCount {
             let region = clip(blurRectRoot(l,j),p.screen)
             if !valid(region) { continue }
-            let margined = clip(expandRect(region,m),p.screen)
             for k in 0..initial {
-                if valid(clip(p.items[k],margined)) {
-                    add(p,margined)
-                    break
-                }
+                if grown[k] || !valid(clip(expandRect(p.items[k],m),region)) { continue }
+                p.items[k] = clip(expandRect(p.items[k],m),p.screen)
+                grown[k] = true
             }
         }
     }
+}
+
+// What has to be composed so that r is right: the blur reads around it. Twice as
+// far, because a menu can lie over a blurred taskbar.
+fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
+    let m = effectiveBlur(fx)
+    if m<=0 { return r }
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if effectiveAlpha(*l)==0 { continue }
+        for j in 0..l.blurCount {
+            if valid(clip(blurRectRoot(l,j),r)) { return clip(expandRect(r,2*m),screen) }
+        }
+    }
+    return r
 }
 
 const MAX_REPAIRS = 64
@@ -204,7 +243,7 @@ fn queueMove(layers:*Stack,c:*Configure,moveMs:i32,nowNs:i64) -> bool {
     return false
 }
 
-fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,p:*Repairs,fx:Effects) {
+fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,glassAtom:Xid,p:*Repairs,fx:Effects) {
     for i in 0..layers.len {
         let destination = layers.data[i].destination
         if valid(destination) {
@@ -224,6 +263,16 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,p:*R
             let changed = readBlurRegion(d,w,blurAtom,&layers.data[i])
             endImport()
             if !vanished && changed { add(p,layerBounds(&layers.data[i],fx)) }
+            layers.data[i].pendingGlass = true
+        }
+        if layers.data[i].pendingGlass {
+            layers.data[i].pendingGlass = false
+            let l = &layers.data[i]
+            let old = layerBounds(l,fx)
+            beginImport(d,l.window)
+            l.glassAsked = readGlass(d,l.window,glassAtom)
+            endImport()
+            if setGlass(d,l,drawsStyles && blurEnabled(fx)) { add(p,old); add(p,layerBounds(l,fx)) }
         }
         if layers.data[i].pendingStyle {
             layers.data[i].pendingStyle = false

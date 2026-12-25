@@ -105,10 +105,10 @@ fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
             let info = XRRGetCrtcInfo(d,res,res.crtcs[i])
             if info==null { continue }
             if info.mode!=0 && info.width>0 && info.height>0 {
-                let b = Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 }
+                // Xvfb reports a monitor larger than its screen.
+                let b = clip(Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 },fallback)
                 let mhz = modeRefreshMillihz(res,info.mode)
-                let _ = setPacerOutput(p,n,b,mhz)
-                n += 1
+                if setPacerOutput(p,n,b,mhz) { n += 1 }
             }
             XRRFreeCrtcInfo(info)
         }
@@ -202,8 +202,8 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print(" moves=") io_print_i64(moves)
     io_print(" opacity=") io_print_i64(changes)
     io_print(" fallback=") io_print_i64(fallbacks)
-    io_print(" shadow_ops=") io_print_i64(shadowOps+skinOps)
-    io_print(" shadow_us=") io_print_i64(shadowUs+skinUs)
+    io_print(" shadow_ops=") io_print_i64(skinOps)
+    io_print(" shadow_us=") io_print_i64(skinUs)
     io_print(" blur_radius=") io_print_i64(effectiveBlur(fx) as i64)
     io_print(" blur_passes=") io_print_i64(effectiveBlurPasses(fx) as i64)
     io_print(" blur_ops=") io_print_i64(blurOps)
@@ -229,6 +229,18 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
     io_println("")
+}
+
+// A game that fills a monitor gets no fade and no shadow, which another monitor
+// would show.
+fn markFull(layers:*Stack,p:*const OutputPacer) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        l.full = false
+        if !l.rectangularRGB { continue }
+        for j in 0..p.count { if contains(l.bounds,p.slots[j].bounds) { l.full = true } }
+        if l.full && l.fadeActive { l.fadeStartNs = 0 }
+    }
 }
 
 fn hasActiveAnim(layers:*Stack) -> bool {
@@ -338,6 +350,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let opacity = XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0)
     let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
     let styleAtom = XInternAtom(d,"_LOPIX_WINDOW_STYLE_V1",0)
+    let glassAtom = XInternAtom(d,"_LOPIX_GLASS_V1",0)
     let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
@@ -384,6 +397,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                     target.backdrop = backdrop(p.id)
                     glxTarget.backdrop = backdrop(p.id)
                     publish(d,out,p)
+                    for i in 0..layers.len { setGlass(d,&layers.data[i],drawsStyles && blurEnabled(p.fx)) }
                     if p.fx.reduced_motion { snapAnims(d,&layers,&dirty,p.fx) }
                     add(&dirty,target.bounds)
                     io_println("reload applied")
@@ -416,6 +430,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else if e.kind==28 && e.detail==styleAtom {
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingStyle = true incremental = true break }
+                }
+            } else if e.kind==28 && e.detail==glassAtom {
+                for i in 0..layers.len {
+                    if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
@@ -452,12 +470,13 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // another painter, and must not let through what is below.
             var fade = effectiveFadeMs(p.fx)
             if rebuilds==0 { fade = 0 }
-            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,styleAtom,fade,nowNs) { return 1 }
+            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),fade,nowNs) { return 1 }
             rebuilds += 1
+            markFull(&layers,&pacer)
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,&dirty,p.fx) }
+        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); markFull(&layers,&pacer) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         // Merge any deferred repairs whose output interval is now due.

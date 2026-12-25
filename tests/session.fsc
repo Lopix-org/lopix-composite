@@ -14,6 +14,7 @@ extern "libc.so.6" fn setenv(name:Arg,value:Arg,overwrite:i32) -> i32
 extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
 extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
 extern "libX11.so.6" fn XMoveResizeWindow(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XRaiseWindow(d:Display,w:Xid) -> i32
 extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
 
 const CM = "/fixtures/xcompmgr"
@@ -217,7 +218,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"effects-lopix")==0 || strcmp(argv[1],"effects-xvfb")==0 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
-        if !effects() || !plainWindows() || !styledWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        if !effects() || !plainWindows() || !styledWindows() || !steadyWindows() { dump(LOG) dump("/tmp/query") return 18 }
         return 0
     }
     if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
@@ -724,6 +725,60 @@ fn styledWindows() -> bool {
     if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
     if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
     io_println("styled windows passed: corners, ring, shadow, redraw, move and removal")
+    return true
+}
+
+// The effects of a desktop: only a new window fades, the shadow has no steps, a
+// taskbar shows its blurred background, and nothing of it over a whole screen.
+fn steadyWindows() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let _ = unlink(LOG)
+    let below = mapped(d,0,0,640,480,0xffffff,0)
+    let low = mapped(d,100,60,200,150,0x00ff00,0)
+    let high = mapped(d,200,100,200,150,0x0000ff,0)
+    if !replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=300 move_ms=0 blur=4 reduced_motion=0\n"[..]) { return false }
+    let args = [CM,"--profile",PROFILE,"--stats",null as Arg]
+    let cm = spawn(args[..],-1,LOG)
+    if cm<=0 || !awaitText(LOG,"ready") { return false }
+    // Every pixel below the middle of a window is as light as the last or lighter.
+    var last = lum(pixel(d,300,250))/3
+    if last>225 { io_println("no shadow") return false }
+    for y in 251..290 {
+        let now = lum(pixel(d,300,y as i32))/3
+        if now<last || now-last>6 { io_print("a step in the shadow at ") io_print_i64(y) io_println("") return false }
+        last = now
+    }
+    if last!=255 { io_println("the shadow does not end") return false }
+    XRaiseWindow(d,low)
+    XSync(d,0)
+    if !onlyBetween(d,150,80,0x00ff00,0x00ff00,"raised") { return false }
+    if !becomes(d,250,150,0x00ff00,"above the other") { return false }
+    XMoveResizeWindow(d,low,100,60,240,170)
+    XSync(d,0)
+    if !onlyBetween(d,150,80,0x00ff00,0x00ff00,"another size") { return false }
+    // Half of it lets the white through, and no shadow is around it.
+    let glass = XInternAtom(d,"_LOPIX_GLASS_V1",0)
+    var half:[1]u64 = [128]
+    var area:[4]u64 = [0,0,32767,32767]
+    let bar = mapped(d,0,440,640,40,0x000000,0)
+    XChangeProperty(d,bar,XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0),6,32,0,&area[0],4)
+    XChangeProperty(d,bar,glass,6,32,0,&half[0],1)
+    XSync(d,0)
+    if !becomes(d,500,460,0x7f7f7f,"glass") || !becomes(d,500,436,0xffffff,"around glass") { return false }
+    if !replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 blur=0 reduced_motion=1\n"[..]) || kill(cm,1)!=0 { return false }
+    if !becomes(d,500,460,0x000000,"solid without blur") { return false }
+    if !replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=1000 move_ms=0 blur=4 reduced_motion=0\n"[..]) || kill(cm,1)!=0 { return false }
+    if !becomes(d,500,460,0x7f7f7f,"glass again") { return false }
+    let game = mapped(d,0,0,640,480,0xff00ff,0)
+    if !onlyBetween(d,30,20,0xffffff,0xff00ff,"a full screen") { return false }
+    for id in [game,bar,high,low,below] { XDestroyWindow(d,id) }
+    XSync(d,0)
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    var buf:[8192]u8
+    if load(LOG,buf[..])<=0 || strstr(&buf," errors=0\n")==null { return false }
+    io_println("steady windows passed: soft shadow, raise, resize, glass and a full screen")
     return true
 }
 

@@ -17,6 +17,12 @@ struct Layer {
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
     // Its owner asks for it as it is, at once: no fade, no shadow, no move.
     plain:bool,
+    // Covers a whole monitor and lets nothing through, as a game does. No
+    // effects either, see markFull.
+    full:bool,
+    // How strong it is above its blurred background, as its owner asks for and
+    // as it is now. Without blur it is solid.
+    glassAsked:u16, glass:u16, pendingGlass:bool,
     shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
     animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
     moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
@@ -57,11 +63,12 @@ fn invalidate(layers:*Stack,e:*Event) {
     }
 }
 
-fn effectiveAlpha(l:Layer) -> u16 {
-    if l.animAlpha==65535 { return l.alpha }
-    if l.alpha==65535 { return l.animAlpha }
-    return ((l.alpha as u64 * l.animAlpha as u64 + 32767) / 65535) as u16
+fn times(a:u16,b:u16) -> u16 {
+    if a==65535 { return b }
+    if b==65535 { return a }
+    return ((a as u64 * b as u64 + 32767) / 65535) as u16
 }
+fn effectiveAlpha(l:Layer) -> u16 { return times(times(l.alpha,l.animAlpha),l.glass) }
 
 fn readAlpha(d:Display,w:Xid,atom:Xid) -> u16 {
     var actual:Xid
@@ -76,6 +83,31 @@ fn readAlpha(d:Display,w:Xid,atom:Xid) -> u16 {
     // Xlib expands format 32 into native longs.
     let value = (data as *u64)[0] & 0xffffffff
     return ((value+32768)/65537) as u16
+}
+
+// _LOPIX_GLASS_V1, one CARDINAL 1..255. Anything else is solid.
+fn readGlass(d:Display,w:Xid,atom:Xid) -> u16 {
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let status = XGetWindowProperty(d,w,atom,0,1,0,6,&actual,&format,&count,&left,&data)
+    if data==null { return 65535 }
+    defer XFree(data)
+    if status!=0 || actual!=6 || format!=32 || count!=1 || left!=0 { return 65535 }
+    let value = (data as *u64)[0] & 0xffffffff
+    if value<1 || value>255 { return 65535 }
+    return (value*257) as u16
+}
+// True when the layer looks different now.
+fn setGlass(d:Display,l:*Layer,on:bool) -> bool {
+    var now:u16 = 65535
+    if on && l.blurCount>0 { now = l.glassAsked }
+    if l.glass==now { return false }
+    l.glass = now
+    syncMask(d,l)
+    return true
 }
 
 // _NET_WM_BYPASS_COMPOSITOR = 1. Composition itself goes on.
@@ -190,7 +222,7 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,fadeMs:i32,nowNs:i64) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -204,7 +236,6 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
     // Open addressing, at most half full. Zero denotes an empty slot.
     var prior:[8192]i64
     for i in 0..layers.len {
-        if layers.data[i].stale { continue }
         var k = slot(layers.data[i].window)
         while prior[k]!=0 { k = (k+1)%8192 }
         prior[k] = i+1
@@ -222,10 +253,12 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
         while prior[k]!=0 && layers.data[prior[k]-1].window!=w { k = (k+1)%8192 }
         var layer:Layer
         var isNew = false
+        var known:i64 = -1
         if prior[k]!=0 {
             let index = prior[k]-1
+            known = index
             let b = layers.data[index].bounds
-            if b.right-b.x==r.right-r.x && b.bottom-b.y==r.bottom-r.y {
+            if !layers.data[index].stale && b.right-b.x==r.right-r.x && b.bottom-b.y==r.bottom-r.y {
                 layer = layers.data[index]
                 layers.data[index] = Layer {}
             }
@@ -255,7 +288,15 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
             layer.maskAlpha = 65535
             layer.plain = asksPlain(d,w,plainAtom)
             layer.pendingStyle = true
-            if fadeMs>0 && !layer.plain {
+            layer.pendingGlass = true
+            layer.glass = 65535
+            if known>=0 && !layer.plain {
+                // Another size or another place in the stack. It was here
+                // before, so it does not appear again.
+                layer.animAlpha = layers.data[known].animAlpha
+                layer.fadeStartNs = layers.data[known].fadeStartNs
+                layer.fadeActive = layers.data[known].fadeActive
+            } else if fadeMs>0 && !layer.plain {
                 layer.animAlpha = 0
                 layer.fadeStartNs = nowNs
                 layer.fadeActive = true
@@ -290,6 +331,9 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
         readBlurRegion(d,w,blurAtom,&layer)
         if layer.pendingStyle { readStyle(d,w,styleAtom,&layer) }
         layer.pendingStyle = false
+        if layer.pendingGlass { layer.glassAsked = readGlass(d,w,glassAtom) }
+        layer.pendingGlass = false
+        setGlass(d,&layer,glassOn)
         layer.pendingAlpha = false
         layer.pendingBlur = false
         layer.destination = Rect {}
