@@ -29,6 +29,7 @@ var moveFrames:i64 = 0
 var moveUs:i64 = 0
 var pacedSkips:i64 = 0
 var activeOutputs:i64 = 1
+var knownRefreshes:i64 = 0
 
 const MAX_OUTPUTS = 16
 const DEFAULT_PERIOD_NS = 16666666i64 // 60 Hz fallback
@@ -290,6 +291,7 @@ fn report(o:*const Through,frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Eff
         io_print(" present_us=") io_print_i64(presentUs)
     }
     io_print(" outputs=") io_print_i64(activeOutputs)
+    io_print(" refresh_known=") io_print_i64(knownRefreshes)
     io_print(" paced_skips=") io_print_i64(pacedSkips)
     io_print(" through=") io_print_i64(o.opened)
     io_print(" back=") io_print_i64(o.closed)

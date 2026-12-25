@@ -373,12 +373,63 @@ fn checkPacing() -> bool {
     return !pacerHasPending(&p) && pacerTimeout(&p,tNow + 20000000)==-1
 }
 
+// Known refreshes: one frame for each, shortly before it, however fast a program
+// is. A program at the rate of the monitor never waits, early or late.
+fn checkRefresh() -> bool {
+    let all = Rect { right:1920,bottom:1080 }
+    let ms = 1000000i64
+    var p:OutputPacer
+    if !setPacerOutput(&p,0,all,144000) { return false }
+    let s = &p.slots[0]
+    let period = s.period_ns
+    s.refresh_ns = 100*ms
+    s.cost_ns = 300000
+    var frames:i64 = 0
+    // Drawn on every 0.1 ms for 40 refreshes, looked at when it is due as well.
+    var now = 200*ms
+    let end = now+40*period
+    while now<end {
+        if pacerShouldPresent(&p,all,now) {
+            pacerMarkPresented(&p,all,now)
+            frames += 1
+            let left = period-(now-s.refresh_ns)%period
+            if frames>2 && (left>leadNs(s)+100 || left<leadNs(s)-100000) { return false }
+        }
+        if pacerTimeout(&p,now)>period*5/4 { return false }
+        now += 100000
+    }
+    if frames<39 || frames>42 { return false }
+    // Once in each refresh, up to a tenth of it early or late, at any phase.
+    for phase in 0..10 {
+        for i in 1..60 {
+            let shift = ((i*7919)%201-100)*period/1000
+            let at = 1000*ms+(phase*100+i)*period+phase*period/10+shift
+            if i>1 && !pacerShouldPresent(&p,all,at) { return false }
+            pacerMarkPresented(&p,all,at)
+        }
+    }
+    // A slow frame begins earlier, but never more than half a refresh.
+    pacerCost(&p,all,2*ms)
+    let slow = leadNs(s)
+    pacerCost(&p,all,50*ms)
+    if slow<=1600000 || leadNs(s)!=period/2 { return false }
+    // An old answer is not used, and a frame without anything to show ends.
+    s.last_present_ns = s.refresh_ns+20000*ms
+    let later = s.last_present_ns+ms
+    if pacerShouldPresent(&p,all,later) || s.due_ns!=s.last_present_ns+period { return false }
+    pacerSettle(&p,later)
+    if !pacerHasPending(&p) { return false }
+    pacerSettle(&p,s.due_ns)
+    return !pacerHasPending(&p)
+}
+
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }
     if !checkThrough() { io_println("full screen regression") return 1 }
+    if !checkRefresh() { io_println("refresh regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }

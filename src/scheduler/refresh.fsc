@@ -96,6 +96,7 @@ fn takeRefresh(r:*Refresh,p:*OutputPacer) {
                 r.notify(r.c,r.windows[i] as u32,serialOf(r,1),msc+1,0,0)
                 xcb_flush(r.c)
             } else if t.serial==serialOf(r,1) {
+                if p.slots[i].refresh_ns==0 { knownRefreshes += 1 }
                 p.slots[i].refresh_ns = (t.ust[0] as i64 | (t.ust[1] as i64)<<32)*1000
             }
         }

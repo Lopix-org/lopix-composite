@@ -255,7 +255,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"pacing-lopix")==0 || strcmp(argv[1],"pacing-xvfb")==0 {
         let dual = strcmp(argv[1],"pacing-xvfb")==0
         if !host(!dual) { return 2 }
-        if !pacingEval() { dump(LOG) return 20 }
+        if !pacingEval(!dual) { dump(LOG) return 20 }
         return 0
     }
     if strcmp(argv[1],"through-lopix")==0 || strcmp(argv[1],"through-xvfb")==0 {
@@ -945,7 +945,8 @@ fn backendEval(kind:Arg) -> bool {
     return true
 }
 
-fn pacingEval() -> bool {
+// timed: this server tells the time of a refresh.
+fn pacingEval(timed:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
     defer XCloseDisplay(d)
@@ -1014,8 +1015,10 @@ fn pacingEval() -> bool {
     io_print("PACING passed: outputs=") io_print_i64(outputs)
     io_print(" direct=") io_print_i64(direct)
     io_print(" burst_frames=") io_print_i64(burstFrames)
-    io_print(" paced_skips=") io_print_i64(skips) io_println("")
-    return outputs>=1 && burstFrames>0
+    io_print(" paced_skips=") io_print_i64(skips)
+    let known = lastCounter(&buf," refresh_known=")
+    io_print(" refresh_known=") io_print_i64(known) io_println("")
+    return outputs>=1 && burstFrames>0 && (known==outputs || !timed)
 }
 
 extern "libX11.so.6" fn XResizeWindow(d:Display,w:Xid,width:u32,height:u32) -> i32
