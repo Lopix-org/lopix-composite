@@ -21,6 +21,10 @@ check: compiler
 	$(FICSHC) $(TESTFLAGS) --check tests/observer.fsc
 	$(FICSHC) $(TESTFLAGS) --check tests/session.fsc
 	$(FICSHC) $(TESTFLAGS) --check tests/run.fsc
+# The server to test with, as in the other repositories.
+ifdef SERVER
+export LOPIX_SERVER := $(abspath $(SERVER))
+endif
 test: all $(TOOLS)
 	build/run
 .PHONY: test-controls test-effects test-backend test-pacing

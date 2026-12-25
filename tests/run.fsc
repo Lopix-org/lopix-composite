@@ -289,6 +289,10 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkPacing() { io_println("pacing regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
+    if argc<=2 && access(server,1)!=0 {
+        io_print("Nothing tested, there is no server at ") io_println(server)
+        return 1
+    }
     // Follow up a rotation at the shortest deadline. Balance both
     // position and order over all six permutations of three binaries.
     if argc==5 && strcmp(argv[1],"delivery240")==0 {
