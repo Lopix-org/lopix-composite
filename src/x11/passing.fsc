@@ -1,0 +1,68 @@
+// What it takes to give one window back to the server and to take it again.
+import x11.api
+import x11.manager
+
+extern "libXcomposite.so.1" fn XCompositeRedirectWindow(d:Display,w:Xid,mode:i32)
+extern "libXcomposite.so.1" fn XCompositeUnredirectWindow(d:Display,w:Xid,mode:i32)
+extern "libXfixes.so.3" fn XFixesSubtractRegion(d:Display,out:Xid,a:Xid,b:Xid)
+extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XUnmapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XLowerWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XSetWindowBackgroundPixmap(d:Display,w:Xid,p:Xid) -> i32
+extern "libX11.so.6" fn XClearArea(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,expose:i32) -> i32
+extern "libX11.so.6" fn XChangeWindowAttributes(d:Display,w:Xid,mask:u64,a:*WindowSettings) -> i32
+
+struct WindowSettings {
+    bgPixmap:Xid, background:u64, edgePixmap:Xid, edge:u64,
+    gravity:i32, winGravity:i32, backing:i32, planes:u64, pixel:u64,
+    save:i32, events:i64, propagate:i64, bypass:i32, colormap:Xid, cursor:Xid,
+}
+struct PictureSettings {
+    repeat:i32, alphaMap:Xid, alphaX:i32, alphaY:i32, clipX:i32, clipY:i32, clip:Xid,
+    exposures:i32, inferiors:i32, edge:i32, mode:i32, dither:Xid, component:i32,
+}
+
+// Whether a client that redirects all children can let a single one go. The
+// extension does not say so, thus it is tried with a window of its own that is
+// never mapped.
+fn canLetGo(d:Display,own:Xid) -> bool {
+    XSync(d,0)
+    probing = true
+    refused = false
+    XCompositeUnredirectWindow(d,own,1)
+    XCompositeRedirectWindow(d,own,1)
+    XSync(d,0)
+    probing = false
+    return !refused
+}
+
+// A window of the compositor's own, for the moment of a change. The window
+// manager leaves it alone, the pointer goes through, and it is not mapped yet.
+fn helper(d:Display,parent:Xid) -> Xid {
+    let w = XCreateSimpleWindow(d,parent,0,0,1,1,0,0,0)
+    var a = WindowSettings { bypass:1 }
+    XChangeWindowAttributes(d,w,512,&a)
+    let empty = XFixesCreateRegion(d,null,0)
+    XFixesSetWindowShapeRegion(d,w,2,0,0,empty)
+    XFixesDestroyRegion(d,empty)
+    return w
+}
+
+// A picture of a window with everything in it.
+fn wholePicture(d:Display,w:Xid,fmt:*u8) -> Xid {
+    var a = PictureSettings { inferiors:1 }
+    return XRenderCreatePicture(d,w,fmt,256,&a as *u8)
+}
+
+// Everything but the holes. Without holes it has no shape at all.
+fn cutHoles(d:Display,w:Xid,width:i32,height:i32,holes:*Rectangle,count:i64) {
+    if count==0 { XFixesSetWindowShapeRegion(d,w,0,0,0,0) return }
+    var all = Rectangle { width:width as u16,height:height as u16 }
+    let shape = XFixesCreateRegion(d,&all as *u8,1)
+    let gone = XFixesCreateRegion(d,holes as *u8,count as i32)
+    XFixesSubtractRegion(d,shape,shape,gone)
+    XFixesSetWindowShapeRegion(d,w,0,0,0,shape)
+    XFixesDestroyRegion(d,shape)
+    XFixesDestroyRegion(d,gone)
+}

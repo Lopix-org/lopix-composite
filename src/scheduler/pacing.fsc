@@ -4,10 +4,13 @@ import x11.api
 import x11.manager
 import scene.stack
 import scene.damage
+import scene.through
 import render.xrender
 import render.skin
 import render.behind
 import render.glx
+import render.switch
+import x11.passing
 import std.io
 import std.os
 
@@ -191,7 +194,7 @@ fn stopDescriptor() -> i32 {
 extern "libc.so.6" fn read(fd:i32,buf:*u32,n:u64) -> i64
 
 var activeBackend:i32 = 0 // 0=xrender, 1=glx
-fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
+fn report(o:*const Through,frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print("frames=") io_print_i64(frames)
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
@@ -227,6 +230,8 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     }
     io_print(" outputs=") io_print_i64(activeOutputs)
     io_print(" paced_skips=") io_print_i64(pacedSkips)
+    io_print(" through=") io_print_i64(o.opened)
+    io_print(" back=") io_print_i64(o.closed)
     io_print(" stale_window=") io_print_i64(staleWindows)
     io_print(" stale_damage=") io_print_i64(staleDamage)
     io_print(" errors=") io_print_i64(errors)
@@ -235,14 +240,34 @@ fn report(frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
 
 // A game that fills a monitor gets no fade and no shadow, which another monitor
 // would show.
-fn markFull(layers:*Stack,p:*const OutputPacer) {
+fn markFull(layers:*Stack,p:*const OutputPacer) -> bool {
+    var any = false
     for i in 0..layers.len {
         let l = &layers.data[i]
         l.full = false
         if !l.rectangularRGB { continue }
         for j in 0..p.count { if contains(l.bounds,p.slots[j].bounds) { l.full = true } }
         if l.full && l.fadeActive { l.fadeStartNs = 0 }
+        any = any || l.full
     }
+    return any
+}
+
+// Whether another program has windows in the overlay.
+fn othersIn(d:Display,overlay:Xid,lid:Xid) -> bool {
+    var root:Xid
+    var parent:Xid
+    var children:*Xid
+    var count:u32
+    if XQueryTree(d,overlay,&root,&parent,&children,&count)==0 || children==null { return false }
+    defer XFree(children as *u8)
+    for i in 0..(count as i64) { if children[i]!=lid { return true } }
+    return false
+}
+
+fn pastDueMs(wakeNs:i64,nowNs:i64) -> i32 {
+    if wakeNs<=nowNs { return 0 }
+    return ((wakeNs-nowNs+999999)/1000000) as i32
 }
 
 fn hasActiveAnim(layers:*Stack) -> bool {
@@ -374,6 +399,20 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     }
     drawsStyles = activeBackend==0
     if drawsStyles { publishStyles(d,out) }
+    // Only what is copied anyway can be let through.
+    var past = Through { able:activeBackend==0 && canLetGo(d,out.owner) }
+    let atoms = AskAtoms { bypass:plainAtom,managed:XInternAtom(d,"WM_STATE",0),
+        kind:XInternAtom(d,"_NET_WM_WINDOW_TYPE",0),desktop:XInternAtom(d,"_NET_WM_WINDOW_TYPE_DESKTOP",0) }
+    if past.able {
+        past.floor = helper(d,root)
+        // Like every child of the root it is redirected, but this one is to be seen.
+        XCompositeUnredirectWindow(d,past.floor,1)
+        past.lid = helper(d,overlay)
+        past.busy = othersIn(d,overlay,past.lid)
+    }
+    // Whether a window fills an output, and when the next one may go.
+    var filled = false
+    var wakeNs:i64 = 0
     var structural = true
     var resized = true
     var pacer:OutputPacer
@@ -387,6 +426,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if structural || XPending(d)>0 { timeout = 0 }
         else if pacerHasPending(&pacer) { timeout = pacerTimeoutMs(&pacer,os_clock_ns()) }
         else if hasActiveAnim(&layers) { timeout = 8 }
+        if wakeNs!=0 && timeout!=0 {
+            let ms = pastDueMs(wakeNs,os_clock_ns())
+            if timeout<0 || ms<timeout { timeout = ms }
+        }
         if poll(&fds[0],2,timeout)<0 { return 1 }
         let nowNs = os_clock_ns()
         var dirty = Repairs { screen:target.bounds }
@@ -394,7 +437,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if fds[1].ready!=0 {
             var info:[32]u32
             if read(stop,&info[0],128)!=128 { return 1 }
-            if info[0]==10 { report(frames,events,damages,rebuilds,p.fx) }
+            if info[0]==10 { report(&past,frames,events,damages,rebuilds,p.fx) }
             else if info[0]==1 {
                 if reload(p) {
                     reloaded = true
@@ -410,6 +453,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         if (fds[0].ready & 56)!=0 { return 1 }
         var incremental = false
+        var otherwise = false
         var batch:i64 = 0
         var lost = false
         let mms = effectiveMoveMs(p.fx)
@@ -439,6 +483,15 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
+            } else if e.kind==28 && e.detail==plainAtom {
+                for i in 0..layers.len {
+                    let l = &layers.data[i]
+                    if l.window==e.window || l.client==e.window { l.asked = false; l.asks = 0; l.fitNs = 0; otherwise = true break }
+                }
+            } else if e.kind>=16 && e.kind<=22 && e.window==overlay {
+                if e.detail!=past.lid { past.busy = othersIn(d,overlay,past.lid); otherwise = true }
+            } else if e.kind>=16 && e.kind<=22 && past.floor!=0 && e.detail==past.floor {
+                // Our own.
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
@@ -459,7 +512,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         if lost { break }
         // Damage alone says what changed. After anything else blurs start again.
-        if structural || incremental || resized || reloaded || hasActiveAnim(&layers) { dropBackdrops(d) }
+        let changed = structural || incremental || resized || reloaded || hasActiveAnim(&layers)
+        let everything = resized
+        if changed { dropBackdrops(d) }
         if resized {
             if activeBackend==1 {
                 if !resizeGlx(d,overlay,&glxTarget) { return 1 }
@@ -468,6 +523,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if !resize(d,overlay,&target) { return 1 }
             }
             refreshOutputs(d,root,target.bounds,&pacer)
+            past.outputCount = pacer.count
+            for i in 0..pacer.count { past.outputs[i] = pacer.slots[i].bounds }
             deferred = Repairs { screen:target.bounds }
             resized = false
         }
@@ -476,14 +533,24 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // another painter, and must not let through what is below.
             var fade = effectiveFadeMs(p.fx)
             if rebuilds==0 { fade = 0 }
-            if !rebuild(d,root,overlay,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),fade,nowNs) { return 1 }
+            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),fade,nowNs) { return 1 }
             rebuilds += 1
-            markFull(&layers,&pacer)
+            filled = markFull(&layers,&pacer)
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); markFull(&layers,&pacer) }
+        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) }
+        if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
+           look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
+            // All of it at once, whatever else was to be painted.
+            if comeBack(d,&target,&past,&layers,p.fx) { structural = true }
+            noteClosed(&past,nowNs)
+            dirty = Repairs { screen:target.bounds }
+            deferred = Repairs { screen:target.bounds }
+            pacerMarkPresented(&pacer,target.bounds,nowNs)
+            frames += 1
+        }
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         // Merge any deferred repairs whose output interval is now due.
         var ready = Repairs { screen:target.bounds }
@@ -527,8 +594,15 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 io_println("ready")
             }
         }
+        if past.waiting==0 { wakeNs = 0 continue }
+        let due = nextDue(&past,&layers,nowNs,&wakeNs)
+        if due>=0 && !structural {
+            if letThrough(d,&target,&past,&layers,due,p.fx) { past.waiting -= 1; noteOpened(&past,nowNs) }
+            else { layers.data[due].fitNs = nowNs }
+            wakeNs = nowNs
+        }
     }
-    if stats { report(frames,events,damages,rebuilds,p.fx) }
+    if stats { report(&past,frames,events,damages,rebuilds,p.fx) }
     return 0
 }
 

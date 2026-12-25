@@ -68,11 +68,15 @@ fn cookie() -> bool {
 }
 
 var serverPid:i32
+var heads:bool = false
 fn host(lopix:bool) -> bool {
     var pid:i32
     if lopix {
         let args = ["build/lopix-server",":73","--headless","--software","--no-reset","--width","640","--height","480","--auth-out",AUTH,null as Arg]
-        pid = spawn(args[..],-1,"/tmp/server")
+        let two = ["build/lopix-server",":73","--headless","--software","--no-reset","--output","LEFT,640x480+0+0,300x200",
+            "--output","RIGHT,400x300+640+0,200x150","--auth-out",AUTH,null as Arg]
+        if heads { pid = spawn(two[..],-1,"/tmp/server") }
+        else { pid = spawn(args[..],-1,"/tmp/server") }
     } else {
         if !cookie() { return false }
         let args = ["Xvfb",":73","-auth",AUTH,"-nolisten","tcp","-noreset","-screen","0","640x480x24","-screen","1","640x480x24",null as Arg]
@@ -225,6 +229,17 @@ fn main(argc:i64,argv:**u8) -> i64 {
         let dual = strcmp(argv[1],"pacing-xvfb")==0
         if !host(!dual) { return 2 }
         if !pacingEval() { dump(LOG) return 20 }
+        return 0
+    }
+    if strcmp(argv[1],"through-lopix")==0 || strcmp(argv[1],"through-xvfb")==0 {
+        if !host(strcmp(argv[1],"through-lopix")==0) { return 2 }
+        if !letPast() { dump(LOG) return 21 }
+        return 0
+    }
+    if strcmp(argv[1],"through-heads")==0 {
+        heads = true
+        if !host(true) { return 2 }
+        if !twoOutputs() { dump(LOG) return 22 }
         return 0
     }
     if strcmp(argv[1],"backend-xvfb")==0 || strcmp(argv[1],"backend-fallback")==0 || strcmp(argv[1],"backend-lopix-hw")==0 {
@@ -974,4 +989,247 @@ fn pacingEval() -> bool {
     io_print(" burst_frames=") io_print_i64(burstFrames)
     io_print(" paced_skips=") io_print_i64(skips) io_println("")
     return outputs>=1 && burstFrames>0
+}
+
+extern "libX11.so.6" fn XResizeWindow(d:Display,w:Xid,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XUnmapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XReparentWindow(d:Display,w:Xid,p:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XDeleteProperty(d:Display,w:Xid,atom:Xid) -> i32
+extern "libX11.so.6" fn XChangeWindowAttributes(d:Display,w:Xid,mask:u64,a:*u64) -> i32
+extern "libX11.so.6" fn XKillClient(d:Display,w:Xid) -> i32
+
+var cmPid:i32
+extern "libc.so.6" fn lseek(fd:i32,at:i64,from:i32) -> i64
+// The end of a log of any length. Returns that length.
+fn tail(path:Arg,buf:[]u8) -> i64 {
+    let fd = os_open(path,OS_O_RDONLY,0)
+    if fd<0 { return -1 }
+    defer os_close(fd)
+    let size = lseek(fd as i32,0,2)
+    if size>=buf.len { lseek(fd as i32,1-buf.len,2) } else { lseek(fd as i32,0,0) }
+    let n = os_read(fd,buf.ptr,buf.len-1)
+    if n<0 { return -1 }
+    buf[n] = 0
+    return size
+}
+// A counter of the compositor now, -1 after an error.
+fn count(key:Arg) -> i64 {
+    var buf:[2048]u8
+    let before = tail(LOG,buf[..])
+    if before<0 || kill(cmPid,10)!=0 { return -1 }
+    for _ in 0..200 {
+        os_sleep_ms(5)
+        if tail(LOG,buf[..])>before && buf[strlen(&buf)-1]==10 {
+            if lastCounter(&buf," errors=")!=0 { return -1 }
+            return lastCounter(&buf,key)
+        }
+    }
+    return -1
+}
+// Waits until the compositor has let so many windows go in all.
+fn gone(n:i64,what:Arg) -> bool {
+    var now:i64 = -1
+    for _ in 0..100 {
+        now = count(" through=")
+        if now>=n || now<0 { break }
+        os_sleep_ms(40)
+    }
+    if now!=n { io_print(what) io_print(": let through ") io_print_i64(now) io_println("") }
+    return now==n
+}
+fn stays(n:i64,what:Arg) -> bool { os_sleep_ms(500) return gone(n,what) }
+
+struct Look { x:i32, y:i32, from:i64, to:i64 }
+// From here on each place shows its old color, then its new one, and nothing else.
+// Nothing sleeps in between, so each state the server shows for longer is seen.
+fn cleanly(d:Display,places:[]const Look,ms:i64,what:Arg) -> bool {
+    var turned:[8]bool
+    let start = os_clock_ns()
+    var looks:i64 = 0
+    while os_clock_ns()-start<ms*1000000 {
+        looks += 1
+        for i,p in places {
+            let now = pixel(d,p.x,p.y)
+            if now==p.to { turned[i] = true }
+            if (now!=p.to && now!=p.from) || (turned[i] && now!=p.to) {
+                io_print(what) io_print(": place ") io_print_i64(i as i64) io_print(" shows ") io_print_i64(now) io_println("")
+                return false
+            }
+        }
+    }
+    for i in 0..places.len {
+        if !turned[i] { io_print(what) io_print(": nothing new at place ") io_print_i64(i) io_println("") return false }
+    }
+    return looks>20
+}
+
+fn word(d:Display,w:Xid,name:Arg,value:u64) {
+    var v:[1]u64 = [value]
+    XChangeProperty(d,w,XInternAtom(d,name,0),6,32,0,&v[0],1)
+}
+fn unmanaged(d:Display,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    let id = XCreateSimpleWindow(d,XRootWindow(d,0),x,y,w,h,0,0,rgb)
+    var a:[14]u64
+    a[11] = 1
+    XChangeWindowAttributes(d,id,512,&a[0])
+    XMapWindow(d,id)
+    XSync(d,0)
+    return id
+}
+
+const PINK = 0xff00ff
+const SAND = 0xc0b080
+// A window that fills the screen goes past the compositor and comes back, with
+// the right picture at every moment.
+fn letPast() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let root = XRootWindow(d,0)
+    let _ = unlink(LOG)
+    let below = mapped(d,0,0,640,480,SAND,0)
+    let side = mapped(d,400,300,100,100,0x0000ff,0)
+    let args = [CM,"--stats",null as Arg]
+    cmPid = spawn(args[..],-1,LOG)
+    if cmPid<=0 || !awaitText(LOG,"ready") { return false }
+    if !stays(0,"a desktop with two windows") { return false }
+    // As a window manager does it: the program lies in a frame.
+    let frame = XCreateSimpleWindow(d,root,0,0,640,480,0,0,0x101010)
+    let game = XCreateSimpleWindow(d,frame,0,0,640,480,0,0,PINK)
+    var state:[2]u64 = [1,0]
+    let managed = XInternAtom(d,"WM_STATE",0)
+    XChangeProperty(d,game,managed,managed,32,0,&state[0],2)
+    XMapWindow(d,game)
+    XMapWindow(d,frame)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:SAND,to:PINK },Look { x:450,y:350,from:0x0000ff,to:PINK }][..],500,"a game starts") || !gone(1,"a game") { return false }
+    // It draws, and no frame of the compositor is made for that.
+    let frames = count("frames=")
+    for i in 0..20 {
+        XSetWindowBackground(d,game,0x100000+i as u64)
+        XClearWindow(d,game)
+        XSync(d,0)
+        if pixel(d,300,200)!=0x100000+i { io_println("the game does not show at once") return false }
+    }
+    XSetWindowBackground(d,game,PINK)
+    XClearWindow(d,game)
+    XSync(d,0)
+    if count("frames=")!=frames { io_println("the compositor still copies") return false }
+    // What is hidden may draw.
+    XSetWindowBackground(d,side,0x00ffff)
+    XClearWindow(d,side)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:450,y:350,from:PINK,to:PINK }][..],60,"a hidden window draws") || count(" back=")!=0 { return false }
+    // Something shows over it, and goes again.
+    let note = unmanaged(d,500,20,120,60,0x00ff00)
+    if !cleanly(d,[Look { x:550,y:40,from:PINK,to:0x00ff00 },Look { x:300,y:200,from:PINK,to:PINK }][..],150,"a notification") || count(" back=")!=1 { return false }
+    XSetWindowBackground(d,game,0xeeee00)
+    XClearWindow(d,game)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:300,y:200,from:PINK,to:0xeeee00 },Look { x:550,y:40,from:0x00ff00,to:0x00ff00 }][..],80,"drawing below a notification") { return false }
+    XDestroyWindow(d,note)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:550,y:40,from:0x00ff00,to:0xeeee00 },Look { x:300,y:200,from:0xeeee00,to:0xeeee00 }][..],700,"after a notification") || !gone(2,"after a notification") { return false }
+    // It leaves full screen. What is below shows at once, not black.
+    XMoveResizeWindow(d,frame,100,100,200,150)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:0xeeee00,to:SAND },Look { x:450,y:350,from:0xeeee00,to:0x00ffff },Look { x:150,y:150,from:0xeeee00,to:0xeeee00 }][..],150,"leaving full screen") { return false }
+    XMoveResizeWindow(d,frame,0,0,640,480)
+    XSync(d,0)
+    if !gone(3,"full screen again") { return false }
+    // It lasted, so the next time it need not wait longer again.
+    os_sleep_ms(2100)
+    word(d,frame,"_NET_WM_WINDOW_OPACITY",0x80808080)
+    XSync(d,0)
+    if !becomes(d,20,20,0xd7cf40,"translucent") || count(" back=")!=3 { return false }
+    XDeleteProperty(d,frame,XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0))
+    XSync(d,0)
+    if !gone(4,"solid again") { return false }
+    XUnmapWindow(d,frame)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:0xeeee00,to:SAND },Look { x:450,y:350,from:0xeeee00,to:0x00ffff }][..],150,"unmapped") { return false }
+    // Never, says the program. Later it says nothing any more.
+    word(d,game,"_NET_WM_BYPASS_COMPOSITOR",2)
+    XMapWindow(d,frame)
+    XSync(d,0)
+    if !stays(4,"asks for the compositor") { return false }
+    XDeleteProperty(d,game,XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0))
+    XSync(d,0)
+    if !gone(5,"asks no more") { return false }
+    word(d,game,"_NET_WM_BYPASS_COMPOSITOR",2)
+    XSync(d,0)
+    os_sleep_ms(60)
+    if count(" back=")!=5 { io_println("a new answer is not heard") return false }
+    XDestroyWindow(d,frame)
+    // A lock screen and an overview show themselves past the window manager.
+    let cover = unmanaged(d,0,0,640,480,0x111111)
+    if !stays(5,"unmanaged") { return false }
+    XDestroyWindow(d,cover)
+    // Another program puts something into the overlay itself, then crashes. So does the game.
+    let other = XOpenDisplay(":73")
+    if other==null { return false }
+    let video = mapped(other,0,0,640,480,PINK,XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0))
+    if !gone(6,"asks to go past") { return false }
+    let layer = XCompositeGetOverlayWindow(d,root)
+    let twin = XCreateSimpleWindow(d,root,0,0,640,480,0,0,0x222222)
+    XReparentWindow(d,twin,layer,0,0)
+    XMapWindow(d,twin)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:PINK,to:0x222222 },Look { x:300,y:200,from:PINK,to:0x222222 }][..],300,"a lock screen in the overlay") || count(" back=")!=6 { return false }
+    XDestroyWindow(d,twin)
+    XCompositeReleaseOverlayWindow(d,root)
+    XSync(d,0)
+    if !gone(7,"unlocked") { return false }
+    XKillClient(d,video)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:PINK,to:SAND },Look { x:450,y:350,from:PINK,to:0x00ffff }][..],150,"a crash") { return false }
+    // The compositor ends while a window is past it.
+    let last = mapped(d,0,0,640,480,PINK,0)
+    if !gone(8,"the last one") || kill(cmPid,15)!=0 || !finish(cmPid,3,0) || pixel(d,20,20)!=PINK { return false }
+    for id in [last,side,below] { XDestroyWindow(d,id) }
+    XSync(d,0)
+    var buf:[2048]u8
+    if tail(LOG,buf[..])<=0 || strstr(&buf,"X error")!=null || lastCounter(&buf," errors=")!=0 { return false }
+    io_println("a full screen past the compositor passed: both ways without a wrong picture")
+    return true
+}
+
+// One window on one of two outputs. The other output goes on as before.
+fn twoOutputs() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let args = [CM,"--stats",null as Arg]
+    let below = mapped(d,0,0,1040,480,SAND,0)
+    cmPid = spawn(args[..],-1,LOG)
+    if cmPid<=0 || !awaitText(LOG,"ready") { return false }
+    let left = mapped(d,0,0,640,480,PINK,0)
+    if !gone(1,"left") { return false }
+    // A window beside it moves up to its edge, one over the edge brings it back.
+    let side = mapped(d,700,50,100,100,0x0000ff,0)
+    if !cleanly(d,[Look { x:750,y:100,from:SAND,to:0x0000ff },Look { x:20,y:20,from:PINK,to:PINK }][..],100,"beside") { return false }
+    XMoveWindow(d,side,640,50)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:645,y:100,from:SAND,to:0x0000ff },Look { x:635,y:100,from:PINK,to:PINK }][..],100,"at the edge") || count(" back=")!=0 { return false }
+    XMoveWindow(d,side,600,50)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:635,y:100,from:PINK,to:0x0000ff },Look { x:20,y:20,from:PINK,to:PINK }][..],100,"over the edge") || count(" back=")!=1 { return false }
+    XDestroyWindow(d,side)
+    // Each output has its own, and only one of them ends.
+    let right = mapped(d,640,0,400,300,0x00ff00,0)
+    if !gone(3,"both") { return false }
+    XDestroyWindow(d,left)
+    XSync(d,0)
+    if !cleanly(d,[Look { x:20,y:20,from:PINK,to:SAND },Look { x:700,y:100,from:0x00ff00,to:0x00ff00 }][..],100,"one ends") || count(" back=")!=2 { return false }
+    // It covers one output and a part of the other, which is not enough.
+    XMoveResizeWindow(d,right,600,0,440,300)
+    XSync(d,0)
+    if !stays(3,"over two outputs in part") { return false }
+    for id in [right,below] { XDestroyWindow(d,id) }
+    XSync(d,0)
+    if kill(cmPid,15)!=0 || !finish(cmPid,3,0) { return false }
+    var buf:[2048]u8
+    if tail(LOG,buf[..])<=0 || strstr(&buf,"X error")!=null || lastCounter(&buf," errors=")!=0 { return false }
+    io_println("two outputs passed: each lets its own window through")
+    return true
 }

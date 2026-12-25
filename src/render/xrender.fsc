@@ -7,7 +7,9 @@ import render.behind
 import std.os
 
 const MOST_TAPS = 7
-struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, weights:[MOST_TAPS]Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color }
+struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blurBuf:Xid, blurPic:Xid, weights:[MOST_TAPS]Xid, blurW:i32, blurH:i32, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color,
+    // Composes into the back buffer and shows nothing yet.
+    hold:bool }
 fn releaseBlur(d:Display,t:*Target) {
     if t.blurPic!=0 { XRenderFreePicture(d,t.blurPic); t.blurPic = 0 }
     if t.blurBuf!=0 { XFreePixmap(d,t.blurBuf); t.blurBuf = 0 }
@@ -146,7 +148,13 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
         if effectiveAlpha(l)==0 || !valid(clip(footprint(&l,l.bounds,fx),r)) { continue }
         if hides(&l,r) {
             // The back buffer is scratch, never a source of retained pixels.
-            if top {
+            if top && !t.hold {
+                if l.picture==0 {
+                    // The server shows it.
+                    repairs -= 1
+                    pixels -= (w as i64)*(h as i64)
+                    return
+                }
                 XRenderComposite(d,1,l.picture,0,t.front,shown.x-l.bounds.x,shown.y-l.bounds.y,0,0,
                     shown.x,shown.y,(shown.right-shown.x) as u32,(shown.bottom-shown.y) as u32)
                 directCopies += 1
@@ -166,6 +174,7 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     let bl = blurEnabled(fx)
     for i in first..layers.len {
         let layer = layers.data[i]
+        if layer.picture==0 { continue }
         let b = layer.bounds
         let ea = effectiveAlpha(layer)
         var skin:*Skin = null
@@ -198,6 +207,7 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
             }
         }
     }
+    if t.hold { return }
     XRenderComposite(d,1,t.back,0,t.front,shown.x,shown.y,0,0,shown.x,shown.y,(shown.right-shown.x) as u32,(shown.bottom-shown.y) as u32)
     let dtP = (os_clock_ns() - tPaint0) / 1000
     if dtP > 0 { copyUs += dtP }

@@ -1,0 +1,154 @@
+// Which windows are let past the compositor: one that fills an output, lets
+// nothing through and has nothing above it. The server shows it by itself then,
+// without a copy and, on one output, with variable refresh and direct scanout.
+import x11.api
+import x11.manager
+import control.profile
+import scene.stack
+import scene.damage
+
+const MOST_OPEN = 16
+// So long nothing may change before a window goes. One that asks goes sooner.
+const STEADY_NS = 200000000i64
+const ASKED_NS = 50000000i64
+// Back again within LIVED_NS makes the next wait twice as long.
+const LIVED_NS = 2000000000i64
+const DAMP_NS = 400000000i64
+const DAMP_MOST_NS = 3200000000i64
+
+struct Opening { window:Xid, bounds:Rect, close:bool }
+struct Through {
+    able:bool,
+    // Ours, see render/switch.fsc. One lies below all windows, one in the overlay.
+    floor:Xid, lid:Xid,
+    // Another program shows something in the overlay, as a lock screen does.
+    busy:bool,
+    items:[MOST_OPEN]Opening, count:i64,
+    outputs:[MOST_OPEN]Rect, outputCount:i64,
+    // Windows that only have to wait.
+    waiting:i64,
+    damp:i64, openedNs:i64, opened:i64, closed:i64,
+}
+struct AskAtoms { bypass:Xid, managed:Xid, kind:Xid, desktop:Xid }
+
+fn sameRect(a:Rect,b:Rect) -> bool { return contains(a,b) && contains(b,a) }
+fn layerOf(layers:*const Stack,w:Xid) -> i64 {
+    for i in 0..layers.len { if layers.data[i].window==w { return i } }
+    return -1
+}
+
+// Whether the server would show the same as the compositor in this window's place.
+fn fits(o:*const Through,layers:*const Stack,index:i64,fx:Effects) -> bool {
+    let l = &layers.data[index]
+    if o.busy || !l.full || l.barred || l.asks==2 || l.border!=0 || l.moveActive || l.fadeActive ||
+       valid(l.destination) || !opaque(*l) { return false }
+    // An output is given away as a whole or not at all.
+    for i in 0..o.outputCount {
+        if valid(clip(l.bounds,o.outputs[i])) && !contains(l.bounds,o.outputs[i]) { return false }
+    }
+    for i in index+1..layers.len {
+        let a = &layers.data[i]
+        if (effectiveAlpha(*a)==0 && !a.fadeActive) || (a.shaped && a.count==0) { continue }
+        var area = layerBounds(a,fx)
+        // A blur reads what lies around it.
+        if a.blurCount>0 { area = expandRect(area,2*effectiveBlur(fx)) }
+        if valid(clip(area,l.bounds)) { return false }
+    }
+    return true
+}
+
+// What the program says. With a window manager it says it on its own window,
+// which lies somewhere in the one that is a child of the root.
+fn ask(d:Display,l:*Layer,a:*const AskAtoms) {
+    l.asked = true
+    l.client = 0
+    l.asks = readWord(d,l.window,a.bypass,6)
+    var at = l.window
+    beginImport(d,at)
+    if readWord(d,at,a.managed,0)>=0 { l.client = at }
+    for depth in 0..3 {
+        if l.client!=0 || at==0 { break }
+        var root:Xid
+        var parent:Xid
+        var children:*Xid
+        var count:u32
+        if XQueryTree(d,at,&root,&parent,&children,&count)==0 { break }
+        at = 0
+        if children==null { break }
+        defer XFree(children as *u8)
+        for i in 0..(count as i64) rev {
+            importing = children[i]
+            if at==0 { at = children[i] }
+            if readWord(d,children[i],a.managed,0)>=0 { l.client = children[i] break }
+        }
+        if at!=0 { importing = at }
+    }
+    var named = l.window
+    if l.client!=0 && l.client!=l.window {
+        named = l.client
+        importing = named
+        XSelectInput(d,named,4194304)
+        let own = readWord(d,named,a.bypass,6)
+        if own>=0 { l.asks = own }
+    }
+    // A program that shows itself past the window manager is a lock screen, an
+    // overview or an animation. It gains nothing, and it is gone in a moment.
+    // Neither does the wallpaper.
+    l.barred = (l.override && l.client==0) || readWord(d,named,a.kind,4)==a.desktop as i64
+    endImport()
+}
+
+// Looks again after a change. Returns how many windows have to come back.
+fn look(d:Display,o:*Through,layers:*Stack,atoms:*const AskAtoms,fx:Effects,all:bool,nowNs:i64) -> i64 {
+    var back:i64 = 0
+    for k in 0..o.count {
+        let item = &o.items[k]
+        let i = layerOf(layers,item.window)
+        item.close = true
+        if i>=0 {
+            let l = &layers.data[i]
+            if !l.asked { ask(d,l,atoms) }
+            item.close = all || !sameRect(l.bounds,item.bounds) || !fits(o,layers,i,fx)
+        }
+        if item.close { back += 1 }
+    }
+    o.waiting = 0
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.through || !l.full { continue }
+        if all || !fits(o,layers,i,fx) { l.fitNs = 0 continue }
+        if !l.asked { ask(d,l,atoms); if !fits(o,layers,i,fx) { l.fitNs = 0 continue } }
+        if l.fitNs==0 { l.fitNs = nowNs }
+        o.waiting += 1
+    }
+    return back
+}
+
+fn waitNs(o:*const Through,l:*const Layer) -> i64 {
+    if l.asks==1 { return if_larger(ASKED_NS,o.damp) }
+    return if_larger(STEADY_NS,o.damp)
+}
+fn if_larger(a:i64,b:i64) -> i64 { if a>b { return a } return b }
+
+// The next window whose time has come, or -1 and when to look again, 0 for never.
+fn nextDue(o:*const Through,layers:*const Stack,nowNs:i64,wake:*i64) -> i64 {
+    wake[0] = 0
+    if o.waiting==0 || o.count==MOST_OPEN { return -1 }
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.through || l.fitNs==0 { continue }
+        let due = l.fitNs+waitNs(o,l)
+        if due<=nowNs { return i }
+        if wake[0]==0 || due<wake[0] { wake[0] = due }
+    }
+    return -1
+}
+
+fn noteOpened(o:*Through,nowNs:i64) { o.opened += 1; o.openedNs = nowNs }
+fn noteClosed(o:*Through,nowNs:i64) {
+    o.closed += 1
+    if nowNs-o.openedNs>=LIVED_NS { o.damp = 0 return }
+    o.damp = o.damp*2
+    if o.damp<DAMP_NS { o.damp = DAMP_NS }
+    if o.damp>DAMP_MOST_NS { o.damp = DAMP_MOST_NS }
+}

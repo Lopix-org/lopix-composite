@@ -6,11 +6,15 @@ import std.io
 var errors:i64 = 0
 var staleDamage:i64 = 0
 var damageError:i32 = -1
+// Set while canLetGo asks what the server can do.
+var probing:bool = false
+var refused:bool = false
 fn recordError(d:Display,e:*Error) -> i32 {
+    if probing { refused = true return 0 }
     if importing!=0 && e.resource==importing && e.serial>=firstRequest {
         // Only requests against this root child during its synchronous import.
         let shape = e.request as i32==shapeOpcode && (e.minor==5 || e.minor==6 || e.minor==8)
-        let core = e.request==2 || e.request==3 || e.request==20
+        let core = e.request==2 || e.request==3 || e.request==15 || e.request==20
         let name = e.request as i32==compositeOpcode && e.minor==6
         if (e.code==3 && (core || name || shape)) || (e.code==9 && e.request==14) {
             if name { nameFailed = true }
@@ -103,7 +107,8 @@ fn openOverlay(d:Display,root:Xid) -> Xid {
     // ShapeInput is empty so clients below the overlay receive input.
     XFixesSetWindowShapeRegion(d,win,2,0,0,empty)
     XFixesDestroyRegion(d,empty)
-    XSelectInput(d,win,32768)
+    // Exposure, and what other programs put into it.
+    XSelectInput(d,win,557056)
     XSync(d,0)
     return win
 }

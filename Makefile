@@ -40,6 +40,10 @@ test-backend-card: all $(TOOLS)
 	build/run backend-card
 test-pacing: all $(TOOLS)
 	build/run pacing
+# One of its sessions alone: through-lopix, through-xvfb or through-heads.
+through-lopix through-xvfb through-heads: all $(TOOLS)
+	build/run $@
+.PHONY: through-lopix through-xvfb through-heads
 strict: check | build
 	mkdir -p build/strict
 	$(FICSHC) $(FLAGS) --memory=strict src/main.fsc -o build/strict/lopix-composite

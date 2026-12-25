@@ -27,6 +27,9 @@ struct Layer {
     animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
     moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
     blurRects:[MAX_BLUR_RECTS]Rect, blurCount:i64, pendingBlur:bool,
+    // The server shows it by itself, so it has no pixmap here. See scene/through.fsc,
+    // also for the rest: since when it could go, and what its program says.
+    through:bool, fitNs:i64, asked:bool, asks:i64, barred:bool, override:bool, client:Xid,
 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
@@ -38,6 +41,23 @@ fn releaseShapes(layers:*Stack) {
         let rects = layers.data[i].rectangles
         if rects!=null { XFree(rects as *u8) }
     }
+}
+
+// Its content only. What is known about the window stays.
+fn dropPixels(d:Display,l:*Layer) {
+    XDamageDestroy(d,l.damage)
+    XRenderFreePicture(d,l.picture)
+    XFreePixmap(d,l.pixmap)
+    l.damage = 0
+    l.picture = 0
+    l.pixmap = 0
+}
+
+fn removeLayer(d:Display,layers:*Stack,index:i64) {
+    releaseLayer(d,layers.data[index])
+    layers.len -= 1
+    for i in index..layers.len { layers.data[i] = layers.data[i+1] }
+    layers.data[layers.len] = Layer {}
 }
 
 fn releaseLayer(d:Display,layer:Layer) {
@@ -110,18 +130,23 @@ fn setGlass(d:Display,l:*Layer,on:bool) -> bool {
     return true
 }
 
-// _NET_WM_BYPASS_COMPOSITOR = 1. Composition itself goes on.
-fn asksPlain(d:Display,w:Xid,atom:Xid) -> bool {
+// One word of 32 bits of this type, 0 for any type. -1 when there is none.
+fn readWord(d:Display,w:Xid,atom:Xid,kind:Xid) -> i64 {
     var actual:Xid
     var format:i32
     var count:u64
     var left:u64
     var data:*u8
-    let status = XGetWindowProperty(d,w,atom,0,1,0,6,&actual,&format,&count,&left,&data)
-    if data==null { return false }
+    let status = XGetWindowProperty(d,w,atom,0,1,0,kind,&actual,&format,&count,&left,&data)
+    if data==null { return -1 }
     defer XFree(data)
-    return status==0 && actual==6 && format==32 && count==1 && left==0 && ((data as *u64)[0] & 0xffffffff)==1
+    if status!=0 || actual==0 || (kind!=0 && actual!=kind) || format!=32 || count!=1 || (kind!=0 && left!=0) { return -1 }
+    return ((data as *u64)[0] & 0xffffffff) as i64
 }
+
+// _NET_WM_BYPASS_COMPOSITOR = 1: no effects. Whether it is composited at all is
+// decided in scene/through.fsc.
+fn asksPlain(d:Display,w:Xid,atom:Xid) -> bool { return readWord(d,w,atom,6)==1 }
 
 fn syncMask(d:Display,l:*Layer) {
     let eff = effectiveAlpha(*l)
@@ -222,7 +247,7 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
-fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,fadeMs:i32,nowNs:i64) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,fadeMs:i32,nowNs:i64) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -243,7 +268,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
     for i in 0..(count as i64) {
         let w = children[i]
         var a:Attr
-        if w==overlay { continue }
+        if w==overlay || w==floor { continue }
         beginImport(d,w)
         defer endImport()
         if XGetWindowAttributes(d,w,&a)==0 || vanished || a.mapped!=2 || a.kind!=1 { continue }
@@ -271,6 +296,9 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
             XSelectInput(d,w,4194304)
             layer.window = w
             layer.border = a.border
+            layer.override = a.overrideRedirect!=0
+            // It has no pixmap before it is redirected again.
+            layer.through = known>=0 && layers.data[known].through
             let format = fmt as *PictureFormat
             layer.hasAlpha = format.kind==1 && format.direct[7]!=0
             layer.visualId = XVisualIDFromVisual(a.visual)
@@ -281,7 +309,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
                 if vanished { releaseLayer(d,layer) continue }
             }
             let ti0 = os_clock_ns()
-            layer.pixmap = XCompositeNameWindowPixmap(d,w)
+            if !layer.through { layer.pixmap = XCompositeNameWindowPixmap(d,w) }
             let dtImp = (os_clock_ns() - ti0) / 1000
             if dtImp > 0 { importUs += dtImp }
             layer.alpha = 65535
@@ -319,7 +347,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid
             releaseLayer(d,layer)
             continue
         }
-        if layer.picture==0 {
+        if layer.picture==0 && !layer.through {
             let ti1 = os_clock_ns()
             // The compositor owns both the named pixmap and its Damage ID.
             layer.damage = XDamageCreate(d,layer.pixmap,3)
