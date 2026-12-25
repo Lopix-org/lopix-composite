@@ -202,6 +202,11 @@ fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
     }
 }
 
+// The frame that waited had nothing to show after all.
+fn pacerSettle(p:*OutputPacer,nowNs:i64) {
+    for i in 0..p.count { if p.slots[i].due_ns<=nowNs { p.slots[i].pending = false } }
+}
+
 fn pacerHasPending(p:*const OutputPacer) -> bool {
     if p==null { return false }
     for i in 0..p.count {
@@ -530,7 +535,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             if e.kind==29 { lost = true break }
             if e.kind==base {
                 damages += 1
-                consume(d,&layers,&e,&dirty,parts)
+                noteDamage(d,&layers,&e)
             } else if e.kind==28 && e.detail==opacity {
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingAlpha = true incremental = true break }
@@ -616,6 +621,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             pacerMarkPresented(&pacer,target.bounds,nowNs)
             frames += 1
         }
+        // What was drawn is taken when a frame can show it, and everything since the
+        // last one together. A fast program then costs one question each refresh.
+        for i in 0..layers.len {
+            let part = damagedPart(&layers,i,target.bounds)
+            if valid(part) && (frames==0 || pacerShouldPresent(&pacer,part,nowNs)) { takeDamage(d,&layers,i,part,&dirty,parts) }
+        }
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         // Merge any deferred repairs whose output interval is now due.
         var ready = Repairs { screen:target.bounds }
@@ -662,6 +673,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 io_println("ready")
             }
         }
+        pacerSettle(&pacer,nowNs)
         if pacerHasPending(&pacer) { askRefresh(&refresh,&pacer,nowNs) }
         if past.waiting==0 { wakeNs = 0 continue }
         let due = nextDue(&past,&layers,nowNs,&wakeNs)
