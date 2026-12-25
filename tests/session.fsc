@@ -300,7 +300,25 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !wm && (os_write(pipe[1] as i64,"b",1)!=1 || !finish(client,3,0)) { return 14 }
     var buf:[8192]u8
     if load(LOG,buf[..])<=0 || strstr(&buf,"X error=")!=null || strstr(&buf," errors=0\n")==null { return 15 }
+    if !crashes() { return 19 }
     return 0
+}
+
+// One that crashes says where, still ends by the signal and leaves the screen to the next.
+fn crashes() -> bool {
+    let args = [CM,"-n","--display",":73",null as Arg]
+    // The words of the last one are not those of the next.
+    let _ = unlink(LOG)
+    var pid = spawn(args[..],-1,LOG)
+    var status:i32
+    if pid<=0 || !awaitText(LOG,"ready") || kill(pid,11)!=0 || waitpid(pid,&status,0)!=pid || (status & 127)!=11 { return false }
+    var buf:[8192]u8
+    if load(LOG,buf[..])<=0 { return false }
+    let line = strstr(&buf,"\nlopix-crash: ")
+    if line==null || strtol(line+14,null,10)!=pid as i64 || strstr(line," 11 ")==null { return false }
+    let _ = unlink(LOG)
+    pid = spawn(args[..],-1,LOG)
+    return pid>0 && awaitText(LOG,"ready") && kill(pid,15)==0 && finish(pid,3,0)
 }
 
 fn lastCounter(log:Arg,key:Arg) -> i64 {
