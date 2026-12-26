@@ -430,6 +430,29 @@ fn sameWhileMoving(d:Display) -> bool {
     return true
 }
 
+// Each rebuild of the scene once cleared a second one of 2.4 MB, on the stack.
+fn smallStack(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let w = solid(d,100,100,200,150,PLAIN_ROSE)
+    if !drawn(d) { return false }
+    var path:[64]u8
+    let digits = "/proc/%d/status"
+    snprintf(&path,64,digits,cm as u64 as Arg,null,null)
+    let fd = os_open(&path,OS_O_RDONLY,0)
+    if fd<0 { return timedFail("no status") }
+    var text:[4096]u8
+    let n = os_read(fd,&text[0],4095)
+    os_close(fd)
+    if n<=0 { return timedFail("no status") }
+    let line = strstr(&text,"VmStk:")
+    if line==null { return timedFail("no size of the stack") }
+    let size = strtol(line+6,null,10)
+    if size<=0 || size>3600 { io_print_i64(size) io_print(" kB. ") return timedFail("a second scene on the stack") }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+
 fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
@@ -446,7 +469,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     if lopix { output = "Lopix-0" }
     if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
-       !solidClaims(d) || !sameWhileMoving(d) { return false }
-    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions and round corners below movements")
+       !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
+    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions, round corners below movements and a small stack")
     return true
 }

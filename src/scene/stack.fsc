@@ -280,17 +280,15 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
+// The scene that is being read. It is too large to be made anew each time, so its
+// places are written before they are read, and only the first len of them count.
+var reading:Stack
 fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool) -> bool {
-    XGrabServer(d)
-    defer XUngrabServer(d)
-    var parent:Xid
-    var screen:Xid
-    var children:*Xid
-    var count:u32
-    if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return false }
-    defer XFree(children as *u8)
-    var next:Stack
-    defer releaseShapes(&next)
+    // All that needs no answer comes first: nobody else is served after the grab.
+    reading.len = 0
+    defer { releaseShapes(&reading) reading.len = 0 }
+    var ghosts:[MOST_KEPT]Layer
+    var above:[MOST_KEPT]i64
     // Open addressing, at most half full. Zero denotes an empty slot.
     var prior:[8192]i64
     var place:[LIMIT]i64 // Where the old layers are now, from 1.
@@ -300,6 +298,14 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         while prior[k]!=0 { k = (k+1)%8192 }
         prior[k] = i+1
     }
+    XGrabServer(d)
+    defer XUngrabServer(d)
+    var parent:Xid
+    var screen:Xid
+    var children:*Xid
+    var count:u32
+    if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return false }
+    defer XFree(children as *u8)
     for i in 0..(count as i64) {
         let w = children[i]
         var a:Attr
@@ -307,7 +313,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         beginImport(d,w)
         defer endImport()
         if XGetWindowAttributes(d,w,&a)==0 || vanished || a.mapped!=2 || a.kind!=1 { continue }
-        if next.len==LIMIT { io_println("Too many visible windows") return false }
+        if reading.len==LIMIT { io_println("Too many visible windows") return false }
         let r = Rect { x:a.x,y:a.y,right:a.x+a.w+2*a.border,bottom:a.y+a.h+2*a.border }
         var k = slot(w)
         while prior[k]!=0 && layers.data[prior[k]-1].window!=w { k = (k+1)%8192 }
@@ -410,19 +416,17 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         layer.pendingAlpha = false
         layer.pendingBlur = false
         layer.destination = Rect {}
-        next.data[next.len] = layer
-        next.len += 1
-        if known>=0 { place[known] = next.len }
+        reading.data[reading.len] = layer
+        reading.len += 1
+        if known>=0 { place[known] = reading.len }
     }
-    var ghosts:[MOST_KEPT]Layer
-    var above:[MOST_KEPT]i64
     var count2:i64 = 0
     var highest:i64 = 0
     for i in 0..layers.len {
         let l = &layers.data[i]
         if place[i]>highest { highest = place[i] }
         if !l.ghost && (!keep || l.window==0 || place[i]!=0 || l.reparented || l.picture==0 || l.plain || l.full) { continue }
-        if count2==MOST_KEPT || next.len+count2==LIMIT { break }
+        if count2==MOST_KEPT || reading.len+count2==LIMIT { break }
         if !l.ghost {
             l.ghost = true
             l.was = l.window
@@ -441,11 +445,11 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     }
     clear(d,layers)
     var g:i64 = 0
-    for i in 0..next.len+1 {
+    for i in 0..reading.len+1 {
         while g<count2 && above[g]==i { layers.data[layers.len] = ghosts[g]; layers.len += 1; g += 1 }
-        if i<next.len { layers.data[layers.len] = next.data[i]; layers.len += 1 }
+        if i<reading.len { layers.data[layers.len] = reading.data[i]; layers.len += 1 }
     }
-    next.len = 0
+    reading.len = 0
     return true
 }
 
