@@ -125,22 +125,29 @@ fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
 }
 // A change shows in a blurred region as far as the blur reaches. Grow the
 // dirty rects near a region by that much: one larger rect costs less than several.
+// All of the blur that changes may lie in the rect already, as with a small glass
+// window above one that is drawn anew. Then it stays as it is. A blur above
+// another one changes as well where only the lower one did.
 fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
     let m = blurReach(fx)
     if m<=0 || p.len==0 { return }
-    let initial = p.len
-    var grown:[MAX_REPAIRS]bool
-    for i in 0..layers.len {
-        let l = &layers.data[i]
-        if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
-        for j in 0..l.blurCount {
-            let region = clip(blurRectRoot(l,j),p.screen)
-            if !valid(region) { continue }
-            for k in 0..initial {
-                if grown[k] || !valid(clip(expandRect(p.items[k],m),region)) { continue }
-                p.items[k] = clip(expandRect(p.items[k],m),p.screen)
-                grown[k] = true
+    for k in 0..p.len {
+        var news = p.items[k]
+        var grown = false
+        for i in 0..layers.len {
+            let l = &layers.data[i]
+            if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
+            var next = news
+            for j in 0..l.blurCount {
+                let region = clip(blurRectRoot(l,j),p.screen)
+                let reached = clip(expandRect(news,m),region)
+                if !valid(reached) { continue }
+                next = around(next,reached)
+                if contains(p.items[k],reached) { continue }
+                if !grown { p.items[k] = clip(expandRect(p.items[k],m),p.screen) grown = true }
+                p.items[k] = around(p.items[k],reached)
             }
+            news = next
         }
     }
 }

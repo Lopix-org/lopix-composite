@@ -397,6 +397,15 @@ fn checkBlur() -> bool {
         if r.x==82 && r.y==82 && r.right==118 && r.bottom==118 { sawMargined = true }
     }
     if !sawMargined { return false }
+    // A blur that lies in the rect with all that changes in it does not make it larger.
+    var over = Repairs { screen:Rect { right:640,bottom:480 } }
+    add(&over,Rect { x:80,y:90,right:320,bottom:270 })
+    expandBlurDamage(&layers,&over,normFx)
+    if over.len!=1 || over.items[0].x!=80 || over.items[0].bottom!=270 { return false }
+    // One row less, and the blur changes there.
+    over.items[0] = Rect { x:80,y:90,right:320,bottom:159 }
+    expandBlurDamage(&layers,&over,normFx)
+    if over.items[0].bottom!=172 { return false }
     let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
     if wide.x!=87 || wide.bottom!=126 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
     // A second one that blurs only reads what the first one blurred.

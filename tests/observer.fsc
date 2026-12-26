@@ -668,7 +668,7 @@ fn draw(d:Display,s:*const Sheet,turn:i64,from:i64,to:i64) {
     XUngrabServer(d)
 }
 
-enum Over { None, Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar, Faint }
+enum Over { None, Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar, Faint, Low }
 fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
     let soft = [14u64,1,0x8090ff,0,12,36,153,2,8,102]
     match what {
@@ -704,6 +704,8 @@ fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
             put(d,out[0],"_NET_WM_WINDOW_OPACITY",[0x90000000u64][..])
             return 1
         }
+        // Over a round corner of the large window.
+        Over.Low => { out[0] = glass(d,root,521,391,111,81,0x204060) return 1 }
         Over.Outside => { out[0] = popup(d,root,561,201,75,91,0x2040a0) return 1 }
         _ => { out[0] = glass(d,root,0,440,640,40,0x101010) out[1] = popup(d,root,421,33,181,71,0x2040a0) return 2 }
     }
@@ -716,6 +718,14 @@ fn mark(n:*i64,kind:*const u8) -> bool {
     io_print("at ") io_print_i64(n[0]) io_print(" ") io_println(kind)
     var byte:u8
     return read(0,&byte,1)==1
+}
+// A window that nobody sees comes and goes, and with that all is painted again.
+// So the first picture does not depend on what was taken for changed.
+fn again(d:Display,root:Xid) -> bool {
+    let id = popup(d,root,-90,-90,9,9,0)
+    XMapWindow(d,id)
+    defer XDestroyWindow(d,id)
+    return settled(d,root,false)
 }
 fn split(d:Display,root:Xid) -> i64 {
     let scenes = [
@@ -737,6 +747,11 @@ fn split(d:Display,root:Xid) -> i64 {
         Scene { name:"a ring and a shadow",x:21,y:19,w:601,h:441,edge:Edge.Ring,to:99,split:true },
         Scene { name:"the lower corners",x:21,y:19,w:601,h:441,edge:Edge.Ring,from:4,to:99,split:true },
         Scene { name:"a ring below a style",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Styled,to:99,split:true },
+        // Its blur reaches over the edge, and so does the repair.
+        Scene { name:"a corner below glass",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Low,to:99 },
+        Scene { name:"glass over a window",x:21,y:19,w:601,h:441,over:Over.Glass,to:99,split:true },
+        Scene { name:"glass over a ring",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Glass,to:99,split:true },
+        Scene { name:"a pile over a window",x:21,y:19,w:601,h:441,over:Over.Pile,to:99,split:true },
         Scene { name:"half opacity",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Faint,to:99,split:true },
     ]
     var n:i64 = 0
@@ -760,6 +775,7 @@ fn split(d:Display,root:Xid) -> i64 {
             for turn in 0..2 {
                 draw(d,&cover,turn+1,s.from,s.to)
                 if !settled(d,root,true) { io_println(s.name) return 62 }
+                if pass==0 && !again(d,root) { return 65 }
                 if pass==0 { for i in 0..WIDE*HIGH { full[turn*WIDE*HIGH+i] = seen[i] } }
                 else {
                     let wrong = unlike(&full[turn*WIDE*HIGH],&seen[0])
