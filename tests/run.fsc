@@ -125,6 +125,47 @@ fn checkChildReads() -> bool {
         !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
 }
 
+fn checkSeam() -> bool {
+    let all = Rect { right:640,bottom:480 }
+    var layers = Stack { len:3 }
+    let solid = Layer { bounds:all,picture:9,rectangularRGB:true,alpha:65535,animAlpha:65535,glass:65535 }
+    for i in 0..3 { layers.data[i] = solid }
+    layers.data[0].damage = 1
+    layers.data[0].pixmap = 2
+    layers.data[1].bounds.right = 320
+    let right = &layers.data[2]
+    right.bounds.x = 320
+    var e = Event { detail:1,window:2 }
+    let before = hidden
+    noteDamage(null,&layers,&e,all)
+    if hidden!=before+1 || valid(damagedPart(&layers,0,all)) || !layers.data[0].damaged { return false }
+    drawsStyles = true
+    defer { drawsStyles = false }
+    let tile = *right
+    for i in 0..7 {
+        *right = tile
+        match i {
+            0 => { right.bounds.x += 1 }
+            1 => { right.alpha -= 1 }
+            2 => { right.moving = true }
+            3 => { right.blurCount = 1 }
+            4 => { right.shaped = true }
+            5 => { right.wide = 300; right.high = 480 }
+            _ => { right.styled = true; right.style.radius = 4 }
+        }
+        if !sameRect(damagedPart(&layers,0,all),all) { return false }
+    }
+    if !damageCovered(&layers,1,Rect { x:310,y:10,right:330,bottom:12 }) { return false }
+    // Even if enough strips are opaque, overflowing the list is uncertain.
+    layers.len = MOST_PARTS+2
+    for i in 1..layers.len {
+        layers.data[i] = solid
+        layers.data[i].bounds.x = (i-1) as i32
+        layers.data[i].bounds.right = i as i32
+    }
+    return !damageCovered(&layers,1,Rect { right:65,bottom:1 })
+}
+
 fn checkRevision() -> bool {
     let screen = Rect { right:1920,bottom:1080 }
     let old = Rect { x:20,y:20,right:60,bottom:52 }
@@ -703,6 +744,7 @@ fn checkRefresh() -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }

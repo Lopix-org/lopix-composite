@@ -392,14 +392,56 @@ fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     return false
 }
 
+// Damage only. Do not change which animations run or which parts of
+// the backdrop a blur samples. After the single-cover test, try a bounded
+// union of stationary opaque interiors. A gap or overflow means repaint.
+fn damageCovered(layers:*Stack,start:i64,r:Rect) -> bool {
+    if covered(layers,start,r) { return true }
+    if layers.len-start<2 { return false }
+    var holes:[MOST_PARTS]Rect
+    var n:i64 = 0
+    for i in start..layers.len {
+        let l = &layers.data[i]
+        if l.blurCount!=0 { return false }
+        if l.moving || l.ghost || l.shaped || l.stale || l.through || valid(l.destination) { continue }
+        let area = clip(r,l.bounds)
+        if !valid(area) || !opaque(*l) || scaled(l) { continue }
+        if hides(l,area) {
+            if n==MOST_PARTS { return false }
+            holes[n] = area
+            n += 1
+            continue
+        }
+        // A rounded opaque window has two overlapping rectangular
+        // interiors. Leave the four corner squares to the painter.
+        let margin = l.style.radius-l.style.ring
+        var x = l.bounds
+        var y = l.bounds
+        x.x += margin
+        x.right -= margin
+        y.y += margin
+        y.bottom -= margin
+        for inner in [clip(area,x),clip(area,y)] {
+            if !valid(inner) || !hides(l,inner) { continue }
+            if n==MOST_PARTS { return false }
+            holes[n] = inner
+            n += 1
+        }
+    }
+    if n<2 { return false }
+    var left:[MOST_PARTS]Rect
+    return leftOver(r,&holes[0],n,&left[0])==0
+}
+
 // A window was drawn on. The server says so once, until its damage is taken.
-fn noteDamage(d:Display,layers:*Stack,e:*Event) {
+fn noteDamage(d:Display,layers:*Stack,e:*Event,screen:Rect) {
     for i in 0..layers.len {
         let layer = &layers.data[i]
         if layer.damage!=e.detail || layer.pixmap!=e.window { continue }
         layer.damaged = true
         // A kept blur may have its old pixels.
-        if covered(layers,i+1,layer.bounds) { touchBackdrops(d,i,layer.bounds) hidden += 1 }
+        let visible = clip(layer.bounds,screen)
+        if valid(visible) && damageCovered(layers,i+1,visible) { touchBackdrops(d,i,layer.bounds) hidden += 1 }
         return
     }
 }
@@ -410,7 +452,7 @@ fn damagedPart(layers:*Stack,i:i64,screen:Rect) -> Rect {
     let layer = &layers.data[i]
     if !layer.damaged || layer.damage==0 || effectiveAlpha(*layer)==0 { return Rect {} }
     let visible = clip(layer.bounds,screen)
-    if !valid(visible) || covered(layers,i+1,visible) { return Rect {} }
+    if !valid(visible) || damageCovered(layers,i+1,visible) { return Rect {} }
     return visible
 }
 
@@ -442,7 +484,7 @@ fn takeDamage(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,parts:Xid) {
         let r = clip(visible,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
         if !valid(r) { continue }
         touchBackdrops(d,i,r)
-        if covered(layers,i+1,r) { hidden += 1 }
+        if damageCovered(layers,i+1,r) { hidden += 1 }
         else { add(p,r) }
     }
 }

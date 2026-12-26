@@ -538,7 +538,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             if e.kind==29 { lost = true break }
             if e.kind==base {
                 damages += 1
-                noteDamage(d,&layers,&e)
+                noteDamage(d,&layers,&e,target.bounds)
             } else if e.kind==28 && e.detail==opacity {
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingAlpha = true incremental = true break }

@@ -1426,6 +1426,7 @@ fn splits() -> bool {
     var parts:i64 = 0
     var wholes:i64 = 0
     var startPixels:i64 = 0
+    var startHidden:i64 = 0
     for n in 1..400 {
         var name:[32]u8
         snprintf(&name,32,"at %d ",n as i32,0,0)
@@ -1445,6 +1446,15 @@ fn splits() -> bool {
         let made = direct-before
         before = direct
         if strstr(found,"before ")!=null { startPixels = count(" pixels=") }
+        if strstr(found,"before hidden")!=null { startHidden = count(" hidden=") }
+        if strstr(found,"hidden seam")!=null {
+            var now = count(" hidden=")
+            for _ in 0..50 { if now!=startHidden { break } now = count(" hidden=") }
+            if startHidden<0 || now<=startHidden || startPixels<0 || count(" pixels=")!=startPixels {
+                io_println("hidden seam was painted or missed")
+                return false
+            }
+        }
         if strstr(found,"local repair")!=null {
             let cost = count(" pixels=")-startPixels
             if startPixels<0 || cost<=0 || cost>=640*480 { io_print("local pixels=") io_print_i64(cost) io_println("") return false }

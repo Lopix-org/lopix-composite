@@ -739,6 +739,28 @@ fn compareFull(d:Display,root:Xid,n:*i64) -> bool {
     return settled(d,root,false)
 }
 
+fn seamPictures(d:Display,root:Xid,n:*i64) -> bool {
+    let base = popup(d,root,40,40,400,200,0x304060)
+    let left = popup(d,root,40,40,200,200,0x303030)
+    let right = popup(d,root,240,40,200,200,0xb09050)
+    for w in [base,left,right] {
+        put(d,w,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+        XMapWindow(d,w)
+    }
+    if !settled(d,root,false) || !mark(n,"before hidden") { return false }
+    XSetWindowBackground(d,base,0x50dd40)
+    XClearWindow(d,base)
+    XSync(d,0)
+    if !mark(n,"hidden seam") { return false }
+    XMoveWindow(d,right,241,40)
+    if !expect(d,root,240,100,0x50dd40) || !settled(d,root,true) || !compareFull(d,root,n) { return false }
+    XDestroyWindow(d,left)
+    XDestroyWindow(d,right)
+    if !expect(d,root,45,100,0x50dd40) || !settled(d,root,true) || !compareFull(d,root,n) { return false }
+    XDestroyWindow(d,base)
+    return true
+}
+
 fn structuralPictures(d:Display,root:Xid,n:*i64) -> bool {
     let w = popup(d,root,100,100,180,112,0x1040f0)
     let a = glass(d,root,245,125,144,104,0x339970)
@@ -804,6 +826,7 @@ fn split(d:Display,root:Xid) -> i64 {
     ]
     var n:i64 = 0
     if !structuralPictures(d,root,&n) { return 66 }
+    if !seamPictures(d,root,&n) { return 67 }
     for s in scenes {
         for pass in 0..3 {
             var cover:Sheet
