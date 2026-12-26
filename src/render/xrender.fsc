@@ -72,7 +72,43 @@ fn drawBlurRegions(d:Display,t:*Target,layers:*Stack,index:i64,r:Rect,shown:Rect
     if dt>0 { blurUs += dt }
 }
 
+// One opaque window is all that is seen in q.
+fn copyWindow(d:Display,t:*Target,l:*Layer,q:Rect) {
+    // A movement may have left it in another size.
+    fitPicture(d,l)
+    XRenderComposite(d,1,l.picture,0,t.front,q.x-l.bounds.x,q.y-l.bounds.y,0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    directCopies += 1
+}
+fn showBack(d:Display,t:*Target,q:Rect) {
+    XRenderComposite(d,1,t.back,0,t.front,q.x,q.y,0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+}
+
 fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
+    if !t.hold {
+        let above = smallAbove(layers,shown,fx)
+        if valid(above.place) {
+            // First what takes time and is not seen. The copies then follow each
+            // other, and together they are as large as the one they replace.
+            t.hold = true
+            paintWhole(d,t,layers,above.place,fx)
+            t.hold = false
+            let start = os_clock_ns()
+            var parts:[4]Rect
+            let n = without(shown,above.place,&parts[0])
+            for i in 0..n {
+                copyWindow(d,t,&layers.data[above.cover],parts[i])
+                repairs += 1
+                pixels += size(parts[i])
+            }
+            showBack(d,t,above.place)
+            let us = (os_clock_ns()-start)/1000
+            if us>0 { copyUs += us }
+            return
+        }
+    }
+    paintWhole(d,t,layers,shown,fx)
+}
+fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     let r = context(layers,shown,t.bounds,fx)
     let tPaint0 = os_clock_ns()
     let w = (r.right-r.x) as u32
@@ -83,20 +119,18 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     var clearArea = true
     var top = true
     for i in 0..layers.len rev {
-        let l = layers.data[i]
-        if effectiveAlpha(l)==0 || !valid(clip(footprint(&l,l.bounds,fx),r)) { continue }
-        if hides(&l,r) {
+        let l = &layers.data[i]
+        if effectiveAlpha(*l)==0 || !valid(clip(footprint(l,l.bounds,fx),r)) { continue }
+        if hides(l,r) {
             // The back buffer is scratch, never a source of retained pixels.
-            if top && !t.hold {
+            if top && !t.hold && !fadesOver(l) {
                 if l.picture==0 {
                     // The server shows it.
                     repairs -= 1
                     pixels -= (w as i64)*(h as i64)
                     return
                 }
-                XRenderComposite(d,1,l.picture,0,t.front,shown.x-l.bounds.x,shown.y-l.bounds.y,0,0,
-                    shown.x,shown.y,(shown.right-shown.x) as u32,(shown.bottom-shown.y) as u32)
-                directCopies += 1
+                copyWindow(d,t,l,shown)
                 let dtD = (os_clock_ns() - tPaint0) / 1000
                 if dtD > 0 { copyUs += dtD }
                 return
@@ -139,8 +173,12 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
         if old.maskAlpha!=0 { drawOwn(d,t,layers,i,&old,skin,r,fx) }
         if old.mask!=0 { XRenderFreePicture(d,old.mask) }
     }
-    if t.hold { return }
-    XRenderComposite(d,1,t.back,0,t.front,shown.x,shown.y,0,0,shown.x,shown.y,(shown.right-shown.x) as u32,(shown.bottom-shown.y) as u32)
+    if t.hold {
+        let us = (os_clock_ns() - tPaint0) / 1000
+        if us > 0 { copyUs += us }
+        return
+    }
+    showBack(d,t,shown)
     let dtP = (os_clock_ns() - tPaint0) / 1000
     if dtP > 0 { copyUs += dtP }
 }

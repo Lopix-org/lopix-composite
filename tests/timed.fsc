@@ -1,0 +1,63 @@
+// What depends on a moment: the compositor goes by the clock of tests/motion.fsc,
+// so nothing here waits for real time to pass.
+import x11.api
+import process
+import motion
+import std.io
+import std.os
+
+extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
+
+const PLAIN_ROSE = 0xe03080
+const PLAIN_LIME = 0x60d020
+fn timedFail(what:Arg) -> bool { io_print("timed: ") io_println(what) return false }
+fn place32(x:i64,y:i64,rgb:u32,what:Arg) -> bool {
+    if px(x,y)==rgb { return true }
+    io_print("at ") io_print_i64(x) io_print(" ") io_print_i64(y) io_print(" is ") io_print_i64(px(x,y) as i64)
+    io_print(" and not ") io_print_i64(rgb as i64) io_print(". ")
+    return timedFail(what)
+}
+
+// The last step of a movement can come late. The picture after it is a plain
+// copy, and must not keep the size of the step before, neither whole nor around
+// a small window.
+fn wholeSize(d:Display,small:bool) -> bool {
+    if !at(nowMs+1000) || !start(d,"v2 backdrop=basic fade_ms=140 move_ms=140\n"[..],"xrender",true) { return false }
+    let root = XRootWindow(d,0)
+    let w = XCreateSimpleWindow(d,root,40,40,500,350,0,0,PLAIN_ROSE)
+    let edge = XCreateSimpleWindow(d,w,492,0,8,350,0,0,PLAIN_LIME)
+    XMapWindow(d,edge)
+    XMapWindow(d,w)
+    if !drawn(d) || !after(d,35) { return false }
+    if !place32(539,200,0,"the window does not grow") { return false }
+    var note:Xid = 0
+    if small { note = bare(d,200,100,60,40,0xffffff) XMapWindow(d,note) if !drawn(d) { return false } }
+    if !after(d,2000) || value(" moving=")!=0 { return timedFail("still moving") }
+    let direct = value(" direct=")
+    if !drawn(d) { return false }
+    for turn in 0..2 {
+        if !place32(539,200,PLAIN_LIME,"after a movement") || !place32(532,380,PLAIN_LIME,"after a movement") ||
+           !place32(531,200,PLAIN_ROSE,"after a movement") || !place32(40,40,PLAIN_ROSE,"after a movement") ||
+           !place32(540,200,0,"after a movement") { return false }
+        if small && !place32(230,120,0xffffff,"a small window") { return false }
+        XClearWindow(d,w)
+        if !after(d,100) || !after(d,100) { return false }
+    }
+    if value(" direct=")<=0 || direct<0 { return timedFail("no plain copy") }
+    if small { XDestroyWindow(d,note) }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+
+fn moments() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    if !at(1000) { return false }
+    defer { os_close(clockFd) clockFd = -1 }
+    backend = "xrender"
+    if !wholeSize(d,false) || !wholeSize(d,true) { return false }
+    io_println("timed passed: a late last step")
+    return true
+}

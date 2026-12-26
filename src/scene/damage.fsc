@@ -227,6 +227,33 @@ fn oneWindow(layers:*const Stack,r:Rect,fx:Effects) -> bool {
     }
     return false
 }
+// The window in its last size is still seen over this one.
+fn fadesOver(l:*const Layer) -> bool { return l.moving && l.shot.picture!=0 }
+
+// Something small often lies above a window that hides everything else in r, as a
+// notification over a video. Only that place has to be put together then. It
+// holds all that is drawn there, with shadows and rings, and around a blur what
+// it reads. Nothing is said when it is not worth it.
+struct Above { cover:i64, place:Rect }
+const WORTH_PIXELS = 16384
+fn smallAbove(layers:*const Stack,r:Rect,fx:Effects) -> Above {
+    var place:Rect
+    for i in 0..layers.len rev {
+        let l = &layers.data[i]
+        if effectiveAlpha(*l)==0 { continue }
+        if hides(l,r) {
+            if !valid(place) || l.picture==0 || fadesOver(l) { break }
+            if size(place)*2>size(r) || size(r)-size(place)<WORTH_PIXELS { break }
+            return Above { cover:i,place:place }
+        }
+        var area = footprint(l,l.bounds,fx)
+        if !valid(clip(area,r)) { continue }
+        if l.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
+        area = clip(area,r)
+        if valid(place) { place = around(place,area) } else { place = area }
+    }
+    return Above { cover:-1 }
+}
 // A moved window leaves strips beside its new place. Each repair composes all
 // layers and shows its part on its own, so repairs that fill most of the area
 // around them become one: less work, and the whole move appears at once.

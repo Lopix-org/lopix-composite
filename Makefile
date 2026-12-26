@@ -13,7 +13,7 @@ build/lopix-composite: $(SOURCES) Makefile | compiler build
 TESTS = observer session run
 TOOLS = $(addprefix build/,$(TESTS))
 build/run: $(SOURCES)
-build/session: tests/delivery.fsc tests/motion.fsc
+build/session: tests/delivery.fsc tests/motion.fsc tests/timed.fsc
 build/%: tests/%.fsc tests/process.fsc src/x11/api.fsc Makefile | compiler build
 	$(FICSHC) $(TESTFLAGS) $< -o $@
 check: compiler
@@ -51,6 +51,14 @@ motion-lopix motion-xvfb motion-glx: all $(TOOLS)
 # One of its sessions alone: through-lopix, through-xvfb or through-heads.
 through-lopix through-xvfb through-heads: all $(TOOLS)
 	build/run $@
+# Small windows above a large one, on one server.
+split-lopix split-xvfb: all $(TOOLS)
+	build/run $@
+.PHONY: split-lopix split-xvfb
+# What depends on a moment, by a clock of the test.
+timed-lopix timed-xvfb: all $(TOOLS)
+	build/run $@
+.PHONY: timed-lopix timed-xvfb
 .PHONY: through-lopix through-xvfb through-heads
 strict: check | build
 	mkdir -p build/strict

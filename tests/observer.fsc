@@ -195,6 +195,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
         return 0
     }
     if strcmp(argv[1],"retained")==0 { return retained(d,root) }
+    if strcmp(argv[1],"split")==0 { return split(d,root) }
     if strcmp(argv[1],"replace")==0 {
         let atom = XInternAtom(d,"_NET_WM_CM_S1",0)
         if XGetSelectionOwner(d,atom)==0 { return 15 }
@@ -565,4 +566,194 @@ fn holeDamage(d:Display,view:Display,root:Xid) -> bool {
     XDestroyWindow(d,lower)
     XSync(d,0)
     return expect(view,root,50,50,0xff0000) && expect(view,root,80,80,0xff0000)
+}
+
+// ---- Small windows above one that hides the rest ----
+//
+// The same scene twice, and every pixel compared. The large window has an alpha
+// channel the first time. It looks the same, but nothing can be known to be
+// hidden by it then, so everything is put together in the back buffer. The
+// session counts how each picture was made.
+const WIDE = 640
+const HIGH = 480
+const TILE = 47 // Odd, so its edges fall between the small pixels of a blur.
+var full:[2*WIDE*HIGH]u32
+var seen:[WIDE*HIGH]u32
+var last:[WIDE*HIGH]u32
+var words32:[16]u64
+
+fn look(d:Display,root:Xid) -> bool {
+    let image = XGetImage(d,root,0,0,WIDE as u32,HIGH as u32,4294967295,2)
+    if image==null { return false }
+    defer XDestroyImage(image)
+    for y in 0..HIGH { for x in 0..WIDE { seen[y*WIDE+x] = (XGetPixel(image,x as i32,y as i32) & 0xffffff) as u32 } }
+    return true
+}
+fn unlike(a:*const u32,b:*const u32) -> i64 {
+    var n:i64 = 0
+    for i in 0..WIDE*HIGH { if a[i]!=b[i] { n += 1 } }
+    return n
+}
+// The next picture, when it has come and stays.
+fn settled(d:Display,root:Xid,another:bool) -> bool {
+    var before:[WIDE*HIGH]u32
+    XSync(d,0)
+    for i in 0..60 {
+        os_sleep_ms(40)
+        before = seen
+        if !look(d,root) { return false }
+        if i>0 && unlike(&before[0],&seen[0])==0 && (!another || unlike(&last[0],&seen[0])!=0) { last = seen return true }
+    }
+    io_println("no new picture")
+    return false
+}
+fn put(d:Display,w:Xid,name:*const u8,v:[]const u64) {
+    for i,x in v { words32[i] = x }
+    XChangeProperty(d,w,XInternAtom(d,name,0),6,32,0,&words32[0],v.len as i32)
+}
+fn popup(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    var a = Settings { bypass:1,background:rgb }
+    return XCreateWindow(d,root,x,y,w,h,0,0,1,null,514,&a)
+}
+fn glass(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    let id = popup(d,root,x,y,w,h,rgb)
+    put(d,id,"_LOPIX_BLUR_REGION_V1",[0u64,0,32767,32767][..])
+    put(d,id,"_LOPIX_GLASS_V1",[128u64][..])
+    return id
+}
+
+struct Sheet { window:Xid, tiles:[256]Xid, count:i64, across:i64 }
+// Covers its place with tiles of many colors.
+fn sheet(d:Display,root:Xid,x:i32,y:i32,w:i32,h:i32,alpha:bool,out:*Sheet) -> bool {
+    *out = Sheet {}
+    if alpha {
+        var v:VisualInfo
+        if XMatchVisualInfo(d,0,32,4,&v)==0 { return false }
+        var a = Settings { background:0xff000000,colormap:XCreateColormap(d,root,v.visual,0) }
+        out.window = XCreateWindow(d,root,x,y,w as u32,h as u32,0,32,1,v.visual,8202,&a)
+    } else { out.window = XCreateSimpleWindow(d,root,x,y,w as u32,h as u32,0,0,0) }
+    out.across = ((w+TILE as i32-1)/TILE as i32) as i64
+    for j in 0..((h+TILE as i32-1)/TILE as i32) as i64 { for i in 0..out.across {
+        let t = XCreateSimpleWindow(d,out.window,(i*TILE) as i32,(j*TILE) as i32,TILE as u32,TILE as u32,0,0,0xff000000)
+        XMapWindow(d,t)
+        out.tiles[out.count] = t
+        out.count += 1
+    } }
+    // Not past the compositor, and nothing around it.
+    put(d,out.window,"_NET_WM_BYPASS_COMPOSITOR",[2u64][..])
+    put(d,out.window,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+    return true
+}
+// New colors in these rows, as one change.
+fn draw(d:Display,s:*const Sheet,turn:i64,from:i64,to:i64) {
+    XGrabServer(d)
+    for i in 0..s.count {
+        let row = i/s.across
+        if row<from || row>=to { continue }
+        let mix = ((i+1)*7919+turn*104729)*2654435761 & 0xffffff
+        XSetWindowBackground(d,s.tiles[i],0xff000000|mix as u64)
+        XClearWindow(d,s.tiles[i])
+    }
+    XUngrabServer(d)
+}
+
+enum Over { Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar }
+fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
+    let soft = [14u64,1,0x8090ff,0,12,36,153,2,8,102]
+    match what {
+        Over.Note => { out[0] = popup(d,root,421,33,181,71,0x2040a0) return 1 }
+        Over.Styled => { out[0] = popup(d,root,401,303,171,97,0xd0d0e0) put(d,out[0],"_LOPIX_WINDOW_STYLE_V1",soft[..]) return 1 }
+        Over.Glass => { out[0] = glass(d,root,403,61,151,103,0x204060) return 1 }
+        Over.Edge => {
+            // Round, blurred only in a part, and not all of it on the screen.
+            out[0] = popup(d,root,561,-19,121,95,0x306020)
+            put(d,out[0],"_LOPIX_WINDOW_STYLE_V1",soft[..])
+            put(d,out[0],"_LOPIX_BLUR_REGION_V1",[7u64,5,61,81][..])
+            put(d,out[0],"_LOPIX_GLASS_V1",[90u64][..])
+            return 1
+        }
+        Over.Pile => {
+            // Each blurs what the one below has blurred.
+            out[0] = glass(d,root,381,41,151,83,0x602020)
+            out[1] = glass(d,root,433,85,147,81,0x206020)
+            out[2] = glass(d,root,477,111,133,85,0x202060)
+            out[3] = popup(d,root,351,151,57,41,0xf0f0f0)
+            return 4
+        }
+        Over.Apart => { out[0] = popup(d,root,11,13,81,51,0xa04020) out[1] = popup(d,root,541,411,83,53,0x20a040) return 2 }
+        Over.Bars => {
+            out[0] = argb(d,root,451,51,1)
+            var bars = [Rectangle { width:21,height:100 },Rectangle { x:77,width:23,height:100 }]
+            XShapeCombineRectangles(d,out[0],0,0,0,&bars[0],2,0,0)
+            return 1
+        }
+        Over.Outside => { out[0] = popup(d,root,561,201,75,91,0x2040a0) return 1 }
+        _ => { out[0] = glass(d,root,0,440,640,40,0x101010) out[1] = popup(d,root,421,33,181,71,0x2040a0) return 2 }
+    }
+}
+struct Scene { name:*const u8, x:i32, y:i32, w:i32, h:i32, round:bool, over:i64, from:i64, to:i64, split:bool }
+
+fn mark(n:*i64,kind:*const u8) -> bool {
+    n[0] += 1
+    io_print("at ") io_print_i64(n[0]) io_print(" ") io_println(kind)
+    var byte:u8
+    return read(0,&byte,1)==1
+}
+fn split(d:Display,root:Xid) -> i64 {
+    let scenes = [
+        Scene { name:"a shadow",w:640,h:480,over:Over.Note,to:99,split:true },
+        Scene { name:"a style",w:640,h:480,over:Over.Styled,to:99,split:true },
+        Scene { name:"glass",w:640,h:480,over:Over.Glass,to:99,split:true },
+        Scene { name:"glass at the edge",w:640,h:480,over:Over.Edge,to:99,split:true },
+        Scene { name:"a pile of glass",w:640,h:480,over:Over.Pile,to:99,split:true },
+        Scene { name:"a part below glass",w:640,h:480,over:Over.Glass,from:2,to:6,split:true },
+        Scene { name:"a part below a pile",w:640,h:480,over:Over.Pile,from:3,to:9,split:true },
+        Scene { name:"a shape with alpha",w:640,h:480,over:Over.Bars,to:99,split:true },
+        Scene { name:"two far apart",w:640,h:480,over:Over.Apart,to:99 },
+        Scene { name:"over a window",x:21,y:19,w:601,h:441,over:Over.Note,to:99,split:true },
+        Scene { name:"over its edge",x:21,y:19,w:601,h:441,over:Over.Outside,to:99,split:true },
+        Scene { name:"round corners",x:21,y:19,w:601,h:441,round:true,over:Over.Note,to:99 },
+        Scene { name:"between round corners",x:21,y:19,w:601,h:441,round:true,over:Over.Outside,from:1,to:8,split:true },
+        Scene { name:"beside a glass bar",w:640,h:440,over:Over.Bar,to:99 },
+    ]
+    var n:i64 = 0
+    for s in scenes {
+        for pass in 0..2 {
+            var cover:Sheet
+            if !sheet(d,root,s.x,s.y,s.w,s.h,pass==0,&cover) { return 60 }
+            if s.round { put(d,cover.window,"_LOPIX_WINDOW_STYLE_V1",[12u64,0,0,0,0,0,0,0,0,0][..]) }
+            draw(d,&cover,0,0,99)
+            XMapWindow(d,cover.window)
+            XSync(d,0)
+            var small:[4]Xid
+            let count = above(d,root,s.over,&small[0])
+            for i in 0..count { XMapWindow(d,small[i]) }
+            if !settled(d,root,false) || !mark(&n,"start") { return 61 }
+            for turn in 0..2 {
+                draw(d,&cover,turn+1,s.from,s.to)
+                if !settled(d,root,true) { io_println(s.name) return 62 }
+                if pass==0 { for i in 0..WIDE*HIGH { full[turn*WIDE*HIGH+i] = seen[i] } }
+                else {
+                    let wrong = unlike(&full[turn*WIDE*HIGH],&seen[0])
+                    if wrong!=0 {
+                        io_print(s.name) io_print(": pixels that differ from a full composition: ") io_print_i64(wrong)
+                        for i in 0..WIDE*HIGH { if full[turn*WIDE*HIGH+i]!=seen[i] {
+                            io_print(", first ") io_print_i64(i%WIDE) io_print(" ") io_print_i64(i/WIDE)
+                            io_print(" expected ") io_print_i64(full[turn*WIDE*HIGH+i] as i64) io_print(" got ") io_print_i64(seen[i] as i64)
+                            break
+                        } }
+                        io_println("")
+                        return 63
+                    }
+                }
+                var kind:*const u8 = "whole"
+                if pass==1 && s.split { kind = "split" }
+                if !mark(&n,kind) { return 64 }
+            }
+            for i in 0..count { XDestroyWindow(d,small[i]) }
+            XDestroyWindow(d,cover.window)
+        }
+    }
+    io_println("at the end")
+    return 0
 }

@@ -15,6 +15,7 @@ import scene.damage
 import scene.through
 import render.behind
 import render.xrender
+import render.sized
 
 fn holes(d:Display,t:*Target,o:*Through) {
     var list:[MOST_OPEN]Rectangle
@@ -61,6 +62,7 @@ fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects)
     var a:Attr
     var r:Rect
     if !placeNow(d,l.window,&a,&r) || !sameRect(r,l.bounds) { return false }
+    fitPicture(d,l)
     // The floor has the same picture as the window, then the hole opens, then
     // the window is there. In this order Xorg keeps what is in it.
     XRenderComposite(d,1,l.picture,0,t.back,area.x-l.bounds.x,area.y-l.bounds.y,0,0,area.x,area.y,

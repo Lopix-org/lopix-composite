@@ -2,6 +2,7 @@ import x11.api
 import process
 import delivery
 import motion
+import timed
 import std.io
 import std.os
 
@@ -254,6 +255,16 @@ fn main(argc:i64,argv:**u8) -> i64 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
         if !effects() || !plainWindows() || !styledWindows() || !smoothBlur() || !steadyWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        return 0
+    }
+    if strcmp(argv[1],"split-lopix")==0 || strcmp(argv[1],"split-xvfb")==0 {
+        if !host(strcmp(argv[1],"split-lopix")==0) { return 2 }
+        if !splits() { dump(LOG) dump(CLIENT) return 24 }
+        return 0
+    }
+    if strcmp(argv[1],"timed-lopix")==0 || strcmp(argv[1],"timed-xvfb")==0 {
+        if !host(strcmp(argv[1],"timed-lopix")==0) { return 2 }
+        if !moments() { dump(HERE) return 25 }
         return 0
     }
     if strcmp(argv[1],"motion-lopix")==0 || strcmp(argv[1],"motion-xvfb")==0 || strcmp(argv[1],"motion-glx")==0 {
@@ -1395,4 +1406,61 @@ fn twoOutputs() -> bool {
     if tail(LOG,buf[..])<=0 || strstr(&buf,"X error")!=null || lastCounter(&buf," errors=")!=0 { return false }
     io_println("two outputs passed: each lets its own window through")
     return true
+}
+
+// The observer compares the pixels, and here is counted how they were made: a
+// picture that is split has copies straight from the window, a whole one none.
+fn splits() -> bool {
+    if !replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 blur=4\n"[..]) { return false }
+    let args = [CM,"--profile",PROFILE,"--stats",null as Arg]
+    cmPid = spawn(args[..],-1,LOG)
+    if cmPid<=0 || !awaitText(LOG,"ready") { return false }
+    var pipe:[2]i32
+    if pipe2(&pipe,524288)!=0 { return false }
+    let watch = ["./observer","split",null as Arg]
+    let watcher = spawn(watch[..],pipe[0],CLIENT)
+    if watcher<=0 { return false }
+    var before:i64 = 0
+    var parts:i64 = 0
+    var wholes:i64 = 0
+    for n in 1..200 {
+        var name:[32]u8
+        snprintf(&name,32,"at %d ",n as i32,0,0)
+        var buf:[8192]u8
+        var found:Arg = null
+        for _ in 0..600 {
+            if load(CLIENT,buf[..])>0 {
+                found = strstr(&buf,&name)
+                if (found!=null && strstr(found,"\n")!=null) || strstr(&buf,"at the end")!=null { break }
+            }
+            if finished(watcher) { return false }
+            os_sleep_ms(5)
+        }
+        if found==null { break }
+        let direct = count(" direct=")
+        if direct<0 { return false }
+        let made = direct-before
+        before = direct
+        if strstr(found,"split")!=null {
+            parts += 1
+            if made<=0 { io_println("the place below a small window was not left out") return false }
+        } else if strstr(found,"whole")!=null {
+            wholes += 1
+            if made!=0 { io_println("this was to be put together as a whole") return false }
+        }
+        if os_write(pipe[1] as i64,"n",1)!=1 { return false }
+    }
+    if !finish(watcher,3,0) || parts==0 || wholes==0 || kill(cmPid,15)!=0 || !finish(cmPid,3,0) { return false }
+    io_print("small windows above passed: the same pixels in ") io_print_i64(parts)
+    io_print(" split pictures and ") io_print_i64(wholes) io_println(" whole ones")
+    return true
+}
+// Without taking its answer, which finish does.
+struct Child { signal:i32, error:i32, code:i32, pad:i32, pid:i32, rest:[27]i32 }
+extern "libc.so.6" fn waitid(kind:i32,id:u32,info:*Child,options:i32) -> i32
+fn finished(pid:i32) -> bool {
+    var c:Child
+    // P_PID, WEXITED | WNOHANG | WNOWAIT
+    if waitid(1,pid as u32,&c,0x1000005)!=0 { return true }
+    return c.pid==pid
 }
