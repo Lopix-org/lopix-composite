@@ -1,4 +1,7 @@
 import x11.api
+import render.glx as glx
+import scene.stack as stack
+import control.profile as profile
 import process
 import delivery
 import motion
@@ -274,7 +277,10 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if !host(lopix) { return 2 }
         var kind:Arg = "xrender"
         var where:Arg = "xvfb"
-        if strcmp(argv[1],"motion-glx")==0 { kind = "glx" }
+        if strcmp(argv[1],"motion-glx")==0 {
+            kind = "glx"
+            if !retainedBuffer() { io_println("GLX partial composition mismatch") return 23 }
+        }
         if lopix { where = "lopix" }
         if !movements(kind,where) { return 23 }
         return 0
@@ -1025,6 +1031,50 @@ fn hostMode(kind:Arg) -> bool {
     return false
 }
 
+extern "libGL.so.1" fn glReadPixels(x:i32,y:i32,w:i32,h:i32,format:u32,kind:u32,data:*u32)
+
+// Xvfb need not provide buffer ages. Keep the same software back buffer
+// without swapping, repair an asymmetric patch, and compare every pixel
+// with a full composition of the updated pixmap.
+fn retainedBuffer() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let win = XCreateSimpleWindow(d,XRootWindow(d,0),0,0,128,96,0,0,0)
+    XMapWindow(d,win)
+    var attr:Attr
+    if XGetWindowAttributes(d,win,&attr)==0 { return false }
+    let fmt = XRenderFindVisualFormat(d,attr.visual)
+    if fmt==null { return false }
+    let pix = XCreatePixmap(d,win,128,96,attr.depth as u32)
+    let pic = XRenderCreatePicture(d,pix,fmt,0,null)
+    var t:glx.GlxTarget
+    if !glx.initGlx(d,win,Color { alpha:65535 },&t) { return false }
+    var layers = stack.Stack { len:1 }
+    defer glx.releaseGlx(d,&t,&layers)
+    layers.data[0] = stack.Layer { pixmap:pix,picture:pic,rectangularRGB:true,alpha:65535,animAlpha:65535,glass:65535,bounds:t.bounds }
+    let fx = profile.Effects { version:1 }
+    var color = Color { blue:65535,alpha:65535 }
+    XRenderFillRectangle(d,1,pic,&color,0,0,128,96)
+    XSync(d,0)
+    glx.drawGlxArea(d,&t,&layers,fx,t.bounds)
+    color = Color { red:65535,alpha:65535 }
+    XRenderFillRectangle(d,1,pic,&color,37,21,9,12)
+    XSync(d,0)
+    glx.drawGlxArea(d,&t,&layers,fx,stack.Rect { x:37,y:21,right:46,bottom:33 })
+    var partial:[128*96]u32
+    var whole:[128*96]u32
+    glReadPixels(0,0,128,96,0x1908,0x1401,&partial[0])
+    glx.drawGlxArea(d,&t,&layers,fx,t.bounds)
+    glReadPixels(0,0,128,96,0x1908,0x1401,&whole[0])
+    var red:i64 = 0
+    for i in 0..128*96 {
+        if partial[i]!=whole[i] { return false }
+        if (whole[i]&0xffffff)==255 { red += 1 }
+    }
+    return red==9*12 && glx.glxPartial==1
+}
+
 fn runBackendTrial(backendArg:Arg,label:Arg,expectFallback:bool,expectBackend:Arg) -> bool {
     let _ = unlink(LOG)
     let _ = unlink(CLIENT)
@@ -1038,7 +1088,7 @@ fn runBackendTrial(backendArg:Arg,label:Arg,expectFallback:bool,expectBackend:Ar
     let args = [CM,"--display",":73","--backend",backendArg,"--stats",null as Arg]
     let cm = spawn(args[..],-1,LOG)
     if cm<=0 || !awaitText(LOG,"ready") { return false }
-    if !observe("composite") {
+    if !observe("composite") || !observe("swaps") {
         let _ = kill(cm,15)
         let _ = finish(cm,3,0)
         return false
@@ -1061,6 +1111,14 @@ fn runBackendTrial(backendArg:Arg,label:Arg,expectFallback:bool,expectBackend:Ar
     if expectFallback && strstr(&buf,"glx backend unavailable; falling back to xrender")==null {
         io_println("missing GLX fallback diagnostic")
         return false
+    }
+    if strcmp(expectBackend,"backend=glx")==0 {
+        let created = lastCounter(&buf," wrappers=")
+        let binds = lastCounter(&buf," binds=")
+        let culled = lastCounter(&buf," culled=")
+        io_print("GLX wrappers=") io_print_i64(created) io_print(" binds=") io_print_i64(binds)
+        io_print(" culled=") io_print_i64(culled) io_print(" partial=") io_print_i64(lastCounter(&buf," partial=")) io_println("")
+        if created<=0 || created>=binds || culled<=0 { return false }
     }
     io_print("BACKEND ") io_print(label)
     io_print(" frames=") io_print_i64(lastCounter(&buf,"frames="))

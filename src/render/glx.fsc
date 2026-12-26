@@ -75,7 +75,8 @@ extern "libGL.so.1" fn glXMakeCurrent(d:Display, draw:Xid, ctx:GlxContext) -> i3
 extern "libGL.so.1" fn glXCreateWindow(d:Display, cfg:FBConfig, win:Xid, attribs:*const i32) -> Xid
 extern "libGL.so.1" fn glXDestroyWindow(d:Display, win:Xid)
 extern "libGL.so.1" fn glXCreatePixmap(d:Display, cfg:FBConfig, pix:Xid, attribs:*const i32) -> Xid
-extern "libGL.so.1" fn glXDestroyPixmap(d:Display, pix:Xid)
+extern "libGL.so.1" fn glXQueryDrawable(d:Display,win:Xid,attribute:i32,value:*u32)
+extern "libGL.so.1" fn glScissor(x:i32,y:i32,w:i32,h:i32)
 extern "libGL.so.1" fn glXSwapBuffers(d:Display, draw:Xid)
 extern "libGL.so.1" fn glXWaitX()
 extern "libGL.so.1" fn glXGetProcAddressARB(name:*const u8) -> *u8
@@ -104,7 +105,7 @@ extern "libGL.so.1" fn glFinish()
 extern "libc.so.6" fn strstr(s:*const u8, part:*const u8) -> *const u8
 
 struct GlxTarget {
-    active:bool,
+    active:bool, bufferAge:bool, history:GlxHistory,
     ctx:GlxContext,
     win:Xid,
     rgbCfg:FBConfig,
@@ -118,6 +119,10 @@ struct GlxTarget {
     backdrop:Color,
 }
 
+var glxCreated:i64 = 0
+var glxBinds:i64 = 0
+var glxCulled:i64 = 0
+var glxPartial:i64 = 0
 var glxImportUs:i64 = 0
 var glxCopyUs:i64 = 0
 var glxPresentUs:i64 = 0
@@ -194,10 +199,15 @@ fn findPixmapConfig(d:Display, screen:i32, wantAlpha:bool, wantVid:u64, yInv:*bo
     return chosen
 }
 
-fn releaseGlx(d:Display, t:*GlxTarget) {
+fn releaseGlx(d:Display, t:*GlxTarget,layers:*Stack) {
     if t==null || !t.active { return }
-    glXMakeCurrent(d, 0, null)
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.glx!=0 { glXDestroyPixmap(d,l.glx); l.glx = 0 }
+        if l.shot.glx!=0 { glXDestroyPixmap(d,l.shot.glx); l.shot.glx = 0 }
+    }
     if t.tex!=0 { glDeleteTextures(1, &t.tex); t.tex = 0 }
+    glXMakeCurrent(d, 0, null)
     if t.win!=0 { glXDestroyWindow(d, t.win); t.win = 0 }
     if t.ctx!=null { glXDestroyContext(d, t.ctx); t.ctx = null }
     t.active = false
@@ -243,6 +253,7 @@ fn initGlx(d:Display, overlay:Xid, backdrop:Color, t:*GlxTarget) -> bool {
         return false
     }
     t.active = true
+    t.bufferAge = hasExt(exts,"GLX_EXT_buffer_age")
     t.ctx = ctx
     t.win = gwin
     t.rgbCfg = rgbCfg
@@ -261,6 +272,7 @@ fn resizeGlx(d:Display, overlay:Xid, t:*GlxTarget) -> bool {
     var a:Attr
     if XGetWindowAttributes(d, overlay, &a)==0 { return false }
     t.bounds = Rect { right: a.w, bottom: a.h }
+    t.history = GlxHistory {}
     return true
 }
 
@@ -321,7 +333,7 @@ fn drawTexturedPart(b:Rect, part:Rect, lw:f32, lh:f32, yInv:bool) {
 }
 
 // One picture of a window over its place. Returns what naming it took.
-fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, ea:u16) -> i64 {
+fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapper:*Xid, ea:u16) -> i64 {
     let b = layer.bounds
     let lw = (b.right - b.x) as f32
     let lh = (b.bottom - b.y) as f32
@@ -347,8 +359,15 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, ea:u1
         GLX_TEXTURE_FORMAT_EXT as i32, texFmt as i32,
         0i32,
     ]
-    let glxPix = glXCreatePixmap(d, cfg, pixmap, &pixAttribs[0])
-    if glxPix==0 { return 0 }
+    if wrapper[0]==0 {
+        wrapper[0] = glXCreatePixmap(d, cfg, pixmap, &pixAttribs[0])
+        if wrapper[0]==0 { return 0 }
+        glxCreated += 1
+    }
+    // Bind anew even for a retained wrapper. The underlying pixmap may
+    // have changed since its previous release.
+    let glxPix = wrapper[0]
+    glxBinds += 1
     glXWaitX()
     glEnable(GL_TEXTURE_2D)
     glBindTexture(GL_TEXTURE_2D, t.tex)
@@ -386,19 +405,69 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, ea:u1
     glFlush()
     let relFn = t.releaseTex
     relFn(d, glxPix, GLX_FRONT_LEFT_EXT)
-    glXDestroyPixmap(d, glxPix)
     return importNs
 }
 
-fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
+// Age one means the previous frame. Older buffers need the union of
+// changes since their last swap. Remember only what actually changed,
+// including a full repair on exposure, startup or resize.
+const GLX_HISTORY = 4
+struct GlxHistory { recent:[GLX_HISTORY]Rect, count:i64 }
+fn glxArea(h:*GlxHistory,ready:*const Repairs,age:u32) -> Rect {
+    var changed = ready.items[0]
+    for i in 1..ready.len { changed = around(changed,ready.items[i]) }
+    var area = ready.screen
+    if age>0 && age as i64<=h.count+1 {
+        area = changed
+        for i in 0..(age as i64-1) { area = around(area,h.recent[i]) }
+    }
+    if h.count<GLX_HISTORY { h.count += 1 }
+    for i in 1..h.count rev { h.recent[i] = h.recent[i-1] }
+    h.recent[0] = changed
+    return area
+}
+
+// Only a previously imported, rectangular RGB layer can hide another
+// layer and its shadow here. Bound the search on a deep stack.
+fn glxHidden(layers:*const Stack,start:i64,r:Rect) -> bool {
+    for i in start..layers.len {
+        if i-start==16 { break }
+        let l = &layers.data[i]
+        if l.glx!=0 && l.rectangularRGB && !l.shaped && !l.moving && hides(l,r) { return true }
+    }
+    return false
+}
+
+fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects,ready:*const Repairs) {
     if t==null || !t.active { return }
     let w = t.bounds.right - t.bounds.x
     let h = t.bounds.bottom - t.bounds.y
     if w<=0 || h<=0 { return }
     repairs += 1
-    pixels += (w as i64) * (h as i64)
-
     let tCopy0 = os_clock_ns()
+    var age:u32
+    if t.bufferAge { glXQueryDrawable(d,t.win,0x20f4,&age) } // GLX_BACK_BUFFER_AGE_EXT
+    let area = glxArea(&t.history,ready,age)
+    let importNs = drawGlxArea(d,t,layers,fx,area)
+    let dtCopy = (os_clock_ns() - tCopy0 - importNs) / 1000
+    if dtCopy > 0 { glxCopyUs += dtCopy }
+    let dtImport = importNs / 1000
+    if dtImport > 0 { glxImportUs += dtImport }
+
+    let tPres0 = os_clock_ns()
+    glXSwapBuffers(d, t.win)
+    glFinish()
+    XSync(d, 0)
+    let dtPres = (os_clock_ns() - tPres0) / 1000
+    if dtPres > 0 { glxPresentUs += dtPres }
+}
+
+// Compose into the current back buffer. The caller decides which pixels
+// can be retained, and only swaps after all of this area has been drawn.
+fn drawGlxArea(d:Display,t:*GlxTarget,layers:*Stack,fx:Effects,area:Rect) -> i64 {
+    let w = t.bounds.right - t.bounds.x
+    let h = t.bounds.bottom - t.bounds.y
+    pixels += size(area)
     glViewport(0, 0, w, h)
     glMatrixMode(GL_PROJECTION)
     glLoadIdentity()
@@ -407,7 +476,11 @@ fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
     glLoadIdentity()
     glDisable(GL_DEPTH_TEST)
     glDisable(GL_CULL_FACE)
-    glDisable(GL_SCISSOR_TEST)
+    if size(area)<size(t.bounds) {
+        glxPartial += 1
+        glEnable(GL_SCISSOR_TEST)
+        glScissor(area.x,h-area.bottom,area.right-area.x,area.bottom-area.y)
+    } else { glDisable(GL_SCISSOR_TEST) }
     glClearColor(
         (t.backdrop.red as f32) / 65535.0,
         (t.backdrop.green as f32) / 65535.0,
@@ -427,29 +500,23 @@ fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
         let lh = (b.bottom - b.y) as f32
         if lw<=0.0 || lh<=0.0 { continue }
         if !valid(clip(b, t.bounds)) { continue }
+        let ink = clip(shadowBounds(b,fx),area)
+        if !valid(ink) || glxHidden(layers,i+1,ink) { glxCulled += 1 continue }
         if sh && !layer.plain && !layer.shaped && layer.rectangularRGB {
             var strength = ea
             if layer.moving { strength = times(ea, layer.shade) }
             drawGlShadow(b, fx, strength)
         }
-        importNs += drawGlxPicture(d, t, &layer, layer.pixmap, ea)
+        if !valid(clip(b,area)) { continue }
+        importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea)
         // How it was before, less and less of it.
         let old = times(ea, layer.shotAlpha)
         if layer.moving && layer.shot.pixmap!=0 && old!=0 {
             var before = layer
             before.shaped = false
-            importNs += drawGlxPicture(d, t, &before, layer.shot.pixmap, old)
+            importNs += drawGlxPicture(d, t, &before, layer.shot.pixmap, &layers.data[i].shot.glx, old)
         }
     }
-    let dtCopy = (os_clock_ns() - tCopy0 - importNs) / 1000
-    if dtCopy > 0 { glxCopyUs += dtCopy }
-    let dtImport = importNs / 1000
-    if dtImport > 0 { glxImportUs += dtImport }
-
-    let tPres0 = os_clock_ns()
-    glXSwapBuffers(d, t.win)
-    glFinish()
-    XSync(d, 0)
-    let dtPres = (os_clock_ns() - tPres0) / 1000
-    if dtPres > 0 { glxPresentUs += dtPres }
+    glDisable(GL_SCISSOR_TEST)
+    return importNs
 }

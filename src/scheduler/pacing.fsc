@@ -354,6 +354,10 @@ fn report(o:*const Through,layers:*const Stack,frames:i64,events:i64,damages:i64
         io_print(" backend=glx import_us=") io_print_i64(importUs + glxImportUs)
         io_print(" copy_us=") io_print_i64(glxCopyUs)
         io_print(" present_us=") io_print_i64(glxPresentUs)
+        io_print(" wrappers=") io_print_i64(glxCreated)
+        io_print(" binds=") io_print_i64(glxBinds)
+        io_print(" culled=") io_print_i64(glxCulled)
+        io_print(" partial=") io_print_i64(glxPartial)
     } else {
         io_print(" backend=xrender import_us=") io_print_i64(importUs)
         io_print(" copy_us=") io_print_i64(copyUs)
@@ -442,7 +446,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var target = Target { backdrop:backdrop(p.id) }
     defer release(d,&target)
     var glxTarget:GlxTarget
-    defer releaseGlx(d,&glxTarget)
+    defer releaseGlx(d,&glxTarget,&layers)
     activeBackend = 0
     if backendReq==1 || backendReq==2 {
         if initGlx(d,overlay,backdrop(p.id),&glxTarget) {
@@ -705,7 +709,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
             if activeBackend==1 {
                 let t0 = os_clock_ns()
-                paintGlx(d,&glxTarget,&layers,p.fx)
+                paintGlx(d,&glxTarget,&layers,p.fx,&ready)
                 if steps { noteStep(os_clock_ns()-t0) }
                 frames += 1
             } else {

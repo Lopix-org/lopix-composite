@@ -76,3 +76,6 @@ extern "libX11.so.6" fn XChangeProperty(d:Display,w:Xid,atom:Xid,kind:Xid,format
 
 extern "libX11-xcb.so.1" fn XGetXCBConnection(d:Display) -> *void
 extern "libX11.so.6" fn XFlush(d:Display) -> i32
+
+// An optional GLX wrapper belongs to exactly one named pixmap.
+extern "libGL.so.1" fn glXDestroyPixmap(d:Display,pix:Xid)

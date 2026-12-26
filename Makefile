@@ -13,7 +13,7 @@ build/lopix-composite: $(SOURCES) Makefile | compiler build
 TESTS = observer session run
 TOOLS = $(addprefix build/,$(TESTS))
 build/run: $(SOURCES)
-build/session: tests/delivery.fsc tests/motion.fsc tests/timed.fsc
+build/session: $(SOURCES) tests/delivery.fsc tests/motion.fsc tests/timed.fsc
 build/%: tests/%.fsc tests/process.fsc src/x11/api.fsc Makefile | compiler build
 	$(FICSHC) $(TESTFLAGS) $< -o $@
 check: compiler

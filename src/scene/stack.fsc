@@ -20,7 +20,7 @@ struct Layer {
     style:Style, styled:bool, pendingStyle:bool,
     // Drawn on since its damage was taken the last time.
     damaged:bool,
-    window:Xid, below:Xid, stale:bool, pixmap:Xid, picture:Xid, damage:Xid, bounds:Rect,
+    window:Xid, below:Xid, stale:bool, pixmap:Xid, glx:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
     // Its owner asks for it as it is, at once: no fade, no shadow, no move.
     plain:bool,
@@ -53,7 +53,7 @@ struct Layer {
     // scene/solid.fsc. Minded: its program is heard when it says something else.
     solid:bool, pendingSolid:bool, minded:bool,
 }
-struct Shot { pixmap:Xid, picture:Xid, wide:i32, high:i32 }
+struct Shot { pixmap:Xid, glx:Xid, picture:Xid, wide:i32, high:i32 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
 
@@ -70,6 +70,7 @@ fn releaseShapes(layers:*Stack) {
 fn dropPixels(d:Display,l:*Layer) {
     XDamageDestroy(d,l.damage)
     XRenderFreePicture(d,l.picture)
+    if l.glx!=0 { glXDestroyPixmap(d,l.glx); l.glx = 0 }
     XFreePixmap(d,l.pixmap)
     l.damage = 0
     l.picture = 0
@@ -78,6 +79,7 @@ fn dropPixels(d:Display,l:*Layer) {
 
 fn dropShot(d:Display,s:*Shot) {
     if s.picture!=0 { XRenderFreePicture(d,s.picture) }
+    if s.glx!=0 { glXDestroyPixmap(d,s.glx) }
     if s.pixmap!=0 { XFreePixmap(d,s.pixmap) }
     *s = Shot {}
 }
@@ -98,6 +100,7 @@ fn releaseLayer(d:Display,layer:Layer) {
     if layer.damage!=0 { XDamageDestroy(d,layer.damage) }
     if layer.mask!=0 { XRenderFreePicture(d,layer.mask) }
     if layer.picture!=0 { XRenderFreePicture(d,layer.picture) }
+    if layer.glx!=0 { glXDestroyPixmap(d,layer.glx) }
     if layer.pixmap!=0 { XFreePixmap(d,layer.pixmap) }
     var shot = layer.shot
     dropShot(d,&shot)
@@ -527,7 +530,8 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
         to.sort = from.sort
     }
     if !keep || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
-    to.shot = Shot { pixmap:from.pixmap,picture:from.picture,wide:from.wide,high:from.high }
+    to.shot = Shot { pixmap:from.pixmap,glx:from.glx,picture:from.picture,wide:from.wide,high:from.high }
+    from.glx = 0
     from.pixmap = 0
     from.picture = 0
 }

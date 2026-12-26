@@ -196,6 +196,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     }
     if strcmp(argv[1],"retained")==0 { return retained(d,root) }
     if strcmp(argv[1],"split")==0 { return split(d,root) }
+    if strcmp(argv[1],"swaps")==0 { return swaps(d,root) }
     if strcmp(argv[1],"replace")==0 {
         let atom = XInternAtom(d,"_NET_WM_CM_S1",0)
         if XGetSelectionOwner(d,atom)==0 { return 15 }
@@ -727,6 +728,33 @@ fn again(d:Display,root:Xid) -> bool {
     XMapWindow(d,id)
     defer XDestroyWindow(d,id)
     return settled(d,root,false)
+}
+
+// The same observer on both backends. Alternate distant patches over
+// successive swaps, then replace the pixmap and reveal the hidden one.
+fn swaps(d:Display,root:Xid) -> i64 {
+    let base = popup(d,root,40,30,180,90,0x104060)
+    let cover = popup(d,root,40,30,180,90,0x804010)
+    XMapWindow(d,base)
+    XMapWindow(d,cover)
+    if !expect(d,root,50,35,0x804010) { return 70 }
+    for i in 0..6 {
+        let rgb = 0x10e050+i as u64
+        let x = ((i%2)*150+i) as i32
+        XSetWindowBackground(d,cover,rgb)
+        XClearArea(d,cover,x,20,4,5,0)
+        if !expect(d,root,40+x,50,rgb) { return 71 }
+    }
+    if !settled(d,root,false) { return 72 }
+    for i in 0..WIDE*HIGH { full[i] = seen[i] }
+    if !again(d,root) || unlike(&full[0],&seen[0])!=0 { return 73 }
+    XResizeWindow(d,cover,100,70)
+    if !expect(d,root,160,35,0x104060) || !settled(d,root,true) { return 74 }
+    for i in 0..WIDE*HIGH { full[i] = seen[i] }
+    if !again(d,root) || unlike(&full[0],&seen[0])!=0 { return 75 }
+    XDestroyWindow(d,cover)
+    XDestroyWindow(d,base)
+    return 0
 }
 
 fn compareFull(d:Display,root:Xid,n:*i64) -> bool {

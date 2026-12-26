@@ -9,6 +9,7 @@ import scene.through
 import scene.motion
 import scene.solid
 import render.skin
+import render.glx
 import scheduler.pacing
 import std.io
 
@@ -123,6 +124,29 @@ fn checkChildReads() -> bool {
     let region = [1u64,2,3,4]
     return setBlurRegion(&l,&region[0],4) && l.blurCount==1 && l.blurRects[0].bottom==6 &&
         !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
+}
+
+fn checkSwaps() -> bool {
+    let screen = Rect { right:640,bottom:480 }
+    var ready = Repairs { screen:screen }
+    var h:GlxHistory
+    add(&ready,Rect { right:10,bottom:10 })
+    if !sameRect(glxArea(&h,&ready,0),screen) { return false }
+    ready.items[0] = Rect { x:110,right:120,bottom:10 }
+    if size(glxArea(&h,&ready,2))!=1200 { return false }
+    ready.items[0] = Rect { x:130,right:140,bottom:10 }
+    if size(glxArea(&h,&ready,2))!=300 { return false }
+    if size(glxArea(&h,&ready,1))!=100 || !sameRect(glxArea(&h,&ready,6),screen) { return false }
+    var layers = Stack { len:1 }
+    let l = &layers.data[0]
+    *l = Layer { pixmap:1,picture:2,glx:3,wide:640,high:480,rectangularRGB:true,bounds:screen,glass:65535,animAlpha:65535,alpha:65535 }
+    if !glxHidden(&layers,0,screen) { return false }
+    l.shaped = true
+    if glxHidden(&layers,0,screen) { return false }
+    l.shaped = false
+    var next = Layer { wide:320,high:200 }
+    carry(&next,l,true)
+    return next.shot.glx==3 && next.shot.pixmap==1 && l.glx==0 && l.pixmap==0 && !glxHidden(&layers,0,screen)
 }
 
 fn checkDamageBatch() -> bool {
@@ -775,6 +799,7 @@ fn checkRefresh() -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkSwaps() { io_println("GLX repair history regression") return 1 }
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
