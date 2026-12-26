@@ -1425,7 +1425,7 @@ fn splits() -> bool {
     var before:i64 = 0
     var parts:i64 = 0
     var wholes:i64 = 0
-    for n in 1..200 {
+    for n in 1..400 {
         var name:[32]u8
         snprintf(&name,32,"at %d ",n as i32,0,0)
         var buf:[8192]u8
@@ -1445,10 +1445,10 @@ fn splits() -> bool {
         before = direct
         if strstr(found,"split")!=null {
             parts += 1
-            if made<=0 { io_println("the place below a small window was not left out") return false }
+            if made<=0 { io_print(&name) io_println("the plain part was not copied from its window") return false }
         } else if strstr(found,"whole")!=null {
             wholes += 1
-            if made!=0 { io_println("this was to be put together as a whole") return false }
+            if made!=0 { io_print(&name) io_println("was to be put together as a whole") return false }
         }
         if os_write(pipe[1] as i64,"n",1)!=1 { return false }
     }

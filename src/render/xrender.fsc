@@ -86,21 +86,19 @@ fn showBack(d:Display,t:*Target,q:Rect) {
 fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     if !t.hold {
         let above = smallAbove(layers,shown,fx)
-        if valid(above.place) {
+        if above.cover>=0 {
             // First what takes time and is not seen. The copies then follow each
             // other, and together they are as large as the one they replace.
             t.hold = true
-            paintWhole(d,t,layers,above.place,fx)
+            for i in 0..above.count { paintWhole(d,t,layers,above.places[i],fx) }
             t.hold = false
             let start = os_clock_ns()
-            var parts:[4]Rect
-            let n = without(shown,above.place,&parts[0])
-            for i in 0..n {
-                copyWindow(d,t,&layers.data[above.cover],parts[i])
+            for i in 0..above.partCount {
+                copyWindow(d,t,&layers.data[above.cover],above.parts[i])
                 repairs += 1
-                pixels += size(parts[i])
+                pixels += size(above.parts[i])
             }
-            showBack(d,t,above.place)
+            for i in 0..above.count { showBack(d,t,above.places[i]) }
             let us = (os_clock_ns()-start)/1000
             if us>0 { copyUs += us }
             return

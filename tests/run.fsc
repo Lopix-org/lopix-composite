@@ -184,31 +184,31 @@ fn checkAbove() -> bool {
     layers.data[1] = note
     // With its shadow, and with what a blur reads.
     var a = smallAbove(&layers,screen,fx)
-    if a.cover!=0 || !sameRect(a.place,footprint(&note,note.bounds,fx)) || a.place.x!=369 { return false }
+    if a.cover!=0 || !sameRect(a.places[0],footprint(&note,note.bounds,fx)) || a.places[0].x!=369 { return false }
     layers.data[1].plain = true
     layers.data[1].blurCount = 1
     layers.data[1].blurRects[0] = Rect { right:100,bottom:50 }
-    if !sameRect(smallAbove(&layers,screen,fx).place,expandRect(note.bounds,2*blurReach(fx))) { return false }
+    if !sameRect(smallAbove(&layers,screen,fx).places[0],expandRect(note.bounds,2*blurReach(fx))) { return false }
     // Only what lies in the repair, and nothing when nothing does.
     layers.data[1] = note
     let left = Rect { right:380,bottom:480 }
-    if smallAbove(&layers,left,fx).place.right!=380 || valid(smallAbove(&layers,Rect { right:300,bottom:480 },fx).place) { return false }
+    if smallAbove(&layers,left,fx).places[0].right!=380 || valid(smallAbove(&layers,Rect { right:300,bottom:480 },fx).places[0]) { return false }
     // Around all of them. What cannot be seen is not in the way.
     layers.len = 3
     layers.data[2] = note
     layers.data[2].plain = true
     layers.data[2].bounds = Rect { x:300,y:200,right:320,bottom:220 }
     a = smallAbove(&layers,screen,fx)
-    if a.place.x!=300 || a.place.bottom!=220 || a.place.right<500 { return false }
+    if a.places[0].x!=300 || a.places[0].bottom!=220 || a.places[0].right<500 { return false }
     layers.data[2].animAlpha = 0
-    if smallAbove(&layers,screen,fx).place.x!=369 { return false }
+    if smallAbove(&layers,screen,fx).places[0].x!=369 { return false }
     // Too large, too little left, and covers that are none.
     layers.data[2].animAlpha = 65535
     layers.data[2].bounds = Rect { x:0,y:400,right:20,bottom:420 }
-    if valid(smallAbove(&layers,screen,fx).place) { return false }
+    if valid(smallAbove(&layers,screen,fx).places[0]) { return false }
     layers.len = 2
     layers.data[1].plain = true
-    if valid(smallAbove(&layers,Rect { x:390,y:40,right:510,bottom:140 },fx).place) || !valid(smallAbove(&layers,screen,fx).place) { return false }
+    if valid(smallAbove(&layers,Rect { x:390,y:40,right:510,bottom:140 },fx).places[0]) || !valid(smallAbove(&layers,screen,fx).places[0]) { return false }
     for i in 0..5 {
         layers.data[0] = solid
         let l = &layers.data[0]
@@ -219,9 +219,64 @@ fn checkAbove() -> bool {
             3 => { l.moving = true; l.shot.picture = 2 }
             _ => { l.bounds.right = 639 }
         }
-        if valid(smallAbove(&layers,screen,fx).place) { return false }
+        if valid(smallAbove(&layers,screen,fx).places[0]) { return false }
     }
     return true
+}
+
+// The round corners of a large window, and what of its copy is left.
+fn checkCorners() -> bool {
+    let fx = Effects { version:2,shadow:10,shadow_alpha:77,blur:4 }
+    drawsStyles = true
+    defer { drawsStyles = false }
+    var layers = Stack { len:1 }
+    var l = Layer { picture:1,bounds:Rect { x:100,y:50,right:500,bottom:350 },animAlpha:65535,glass:65535,alpha:65535,maskAlpha:65535,rectangularRGB:true,styled:true }
+    l.style = Style { radius:9,ring:1 }
+    layers.data[0] = l
+    // Four corners of 8x8, three copies, and together all of it once.
+    var a = smallAbove(&layers,l.bounds,fx)
+    if a.cover!=0 || a.count!=4 || a.partCount!=3 { return false }
+    var sum:i64 = 0
+    for i in 0..a.count {
+        if size(a.places[i])!=64 || hides(&l,a.places[i]) { return false }
+        sum += 64
+    }
+    for i in 0..a.partCount {
+        if !hides(&l,a.parts[i]) { return false }
+        for j in 0..a.count { if valid(clip(a.parts[i],a.places[j])) { return false } }
+        for j in 0..i { if valid(clip(a.parts[i],a.parts[j])) { return false } }
+        sum += size(a.parts[i])
+    }
+    if sum!=size(l.bounds) { return false }
+    // Only what the repair touches, and nothing to do between them or outside.
+    if smallAbove(&layers,Rect { x:100,y:100,right:500,bottom:350 },fx).count!=2 { return false }
+    if smallAbove(&layers,Rect { x:100,y:58,right:500,bottom:342 },fx).cover>=0 || smallAbove(&layers,expandRect(l.bounds,1),fx).cover>=0 { return false }
+    // Something above one of them, or so near that its blur reads there, takes it in.
+    layers.len = 2
+    layers.data[1] = Layer { picture:2,plain:true,bounds:Rect { x:440,y:60,right:480,bottom:100 },animAlpha:65535,glass:65535,alpha:65535,maskAlpha:65535 }
+    if smallAbove(&layers,l.bounds,fx).count!=5 { return false }
+    layers.data[1].bounds.x = 450
+    layers.data[1].bounds.right = 485
+    a = smallAbove(&layers,l.bounds,fx)
+    if a.count!=4 || a.places[0].right!=500 || a.places[0].y!=50 { return false }
+    // Not when it is translucent, or in another size, or too small to gain by it.
+    layers.len = 1
+    for i in 0..3 {
+        layers.data[0] = l
+        match i {
+            0 => { layers.data[0].rectangularRGB = false }
+            1 => { layers.data[0].wide = 300; layers.data[0].high = 300 }
+            _ => { layers.data[0].bounds.right = 220; layers.data[0].bounds.bottom = 170 }
+        }
+        if smallAbove(&layers,layers.data[0].bounds,fx).cover>=0 { return false }
+    }
+    // One with an alpha channel that lets nothing through is like any other.
+    layers.data[0] = l
+    layers.data[0].rectangularRGB = false
+    layers.data[0].solid = true
+    if smallAbove(&layers,l.bounds,fx).count!=4 || !hides(&layers.data[0],Rect { x:108,y:50,right:492,bottom:350 }) { return false }
+    layers.data[0].alpha = 65000
+    return smallAbove(&layers,l.bounds,fx).cover<0 && !opaque(layers.data[0])
 }
 
 // What counts as a region that covers a window of 100x80.
@@ -581,6 +636,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkAbove() { io_println("small windows above regression") return 1 }
+    if !checkCorners() { io_println("round corners regression") return 1 }
     if !checkClaims() { io_println("solid region regression") return 1 }
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }

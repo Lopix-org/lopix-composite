@@ -230,21 +230,75 @@ fn oneWindow(layers:*const Stack,r:Rect,fx:Effects) -> bool {
 // The window in its last size is still seen over this one.
 fn fadesOver(l:*const Layer) -> bool { return l.moving && l.shot.picture!=0 }
 
+// The round corners of l in r, when they are all that r shows of what is below.
+// 0 when nothing below is seen, -1 when more is.
+fn cornersIn(l:*const Layer,r:Rect,out:*Rect) -> i64 {
+    if hides(l,r) { return 0 }
+    if !opaque(*l) || scaled(l) || !contains(l.bounds,r) { return -1 }
+    let n = l.style.radius-l.style.ring
+    let b = l.bounds
+    let all = [Rect { x:b.x,y:b.y,right:b.x+n,bottom:b.y+n },Rect { x:b.right-n,y:b.y,right:b.right,bottom:b.y+n },
+        Rect { x:b.x,y:b.bottom-n,right:b.x+n,bottom:b.bottom },Rect { x:b.right-n,y:b.bottom-n,right:b.right,bottom:b.bottom }]
+    var count:i64 = 0
+    for part in all {
+        let q = clip(part,r)
+        if valid(q) { out[count] = q count += 1 }
+    }
+    return count
+}
+// Places that are put together one after the other in the same buffer must not
+// lie in what another one reads around itself. Those that do become one.
+fn unite(places:*Rect,count:i64,far:i32) -> i64 {
+    var n = count
+    var i:i64 = 0
+    while i<n {
+        var j = i+1
+        while j<n {
+            if !valid(clip(expandRect(places[i],far),places[j])) { j += 1 continue }
+            places[i] = around(places[i],places[j])
+            n -= 1
+            places[j] = places[n]
+            // The larger one may now reach those before it.
+            i = 0
+            j = 1
+        }
+        i += 1
+    }
+    return n
+}
+
 // Something small often lies above a window that hides everything else in r, as a
-// notification over a video. Only that place has to be put together then. It
-// holds all that is drawn there, with shadows and rings, and around a blur what
-// it reads. Nothing is said when it is not worth it.
-struct Above { cover:i64, place:Rect }
+// notification over a video, and its own round corners show what is below. Only
+// these places have to be put together then. The first holds all that is drawn
+// above, with shadows and rings, and around a blur what it reads. Parts is the
+// rest of r. Nothing is said when it is not worth it.
+const MOST_PLACES = 5
+struct Above { cover:i64, places:[MOST_PLACES]Rect, count:i64, parts:[MOST_PARTS]Rect, partCount:i64 }
 const WORTH_PIXELS = 16384
 fn smallAbove(layers:*const Stack,r:Rect,fx:Effects) -> Above {
+    var out = Above { cover:-1 }
     var place:Rect
     for i in 0..layers.len rev {
         let l = &layers.data[i]
         if effectiveAlpha(*l)==0 { continue }
-        if hides(l,r) {
-            if !valid(place) || l.picture==0 || fadesOver(l) { break }
-            if size(place)*2>size(r) || size(r)-size(place)<WORTH_PIXELS { break }
-            return Above { cover:i,place:place }
+        var places:[MOST_PLACES]Rect
+        var n:i64 = 0
+        if valid(place) { places[0] = place n = 1 }
+        let corners = cornersIn(l,r,&places[n])
+        if corners>=0 {
+            n += corners
+            if n==0 || l.picture==0 || fadesOver(l) { break }
+            n = unite(&places[0],n,2*blurReach(fx))
+            var taken:i64 = 0
+            for j in 0..n { taken += size(places[j]) }
+            if taken*2>size(r) || size(r)-taken<WORTH_PIXELS { break }
+            let k = leftOver(r,&places[0],n,&out.parts[0])
+            if k<0 { break }
+            out.cover = i
+            out.places = places
+            out.count = n
+            out.partCount = k
+            break
         }
         var area = footprint(l,l.bounds,fx)
         if !valid(clip(area,r)) { continue }
@@ -252,7 +306,7 @@ fn smallAbove(layers:*const Stack,r:Rect,fx:Effects) -> Above {
         area = clip(area,r)
         if valid(place) { place = around(place,area) } else { place = area }
     }
-    return Above { cover:-1 }
+    return out
 }
 // A moved window leaves strips beside its new place. Each repair composes all
 // layers and shows its part on its own, so repairs that fill most of the area

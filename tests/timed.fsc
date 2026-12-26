@@ -369,6 +369,67 @@ fn solidClaims(d:Display) -> bool {
     return stop()
 }
 
+// What moves and fades above a large window with round corners, while that draws.
+// The same moments three times: put together as a whole, because an invisible
+// window lies over all, then with a solid window, then with one that says so.
+const MOMENTS = 14
+var firstTime:[MOMENTS*W*H]u32
+fn sameWhileMoving(d:Display) -> bool {
+    for pass in 0..3 {
+        if !at(nowMs+1000) || !start(d,"v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=140 move_ms=140 blur=4\n"[..],"xrender",true) { return false }
+        let root = XRootWindow(d,0)
+        var cover:Xid = 0
+        if pass==2 { cover = deep(d,root,21,19,601,441,(0xff000000|PLAIN_ROSE) as u64,0) says(d,cover,[0u64,0,601,441][..]) }
+        else { cover = XCreateSimpleWindow(d,root,21,19,601,441,0,0,PLAIN_ROSE) }
+        var ring:[10]u64 = [14,1,0x8090ff,0,12,36,153,2,8,102]
+        put(d,cover,"_LOPIX_WINDOW_STYLE_V1",6,&ring[0],10)
+        for i in 0..6 {
+            let part = XCreateSimpleWindow(d,cover,(i as i32)*103,(i as i32)*71,97,83,0,0,0xff000000|(0x203040*(i as u64+1)))
+            XMapWindow(d,part)
+        }
+        XMapWindow(d,cover)
+        var veil:Xid = 0
+        if pass==0 { veil = deep(d,root,0,0,W as u32,H as u32,0,1) XMapWindow(d,veil) }
+        let other = XCreateSimpleWindow(d,root,380,300,120,80,0,0,0x30a0e0)
+        put(d,other,"_LOPIX_WINDOW_STYLE_V1",6,&ring[0],10)
+        XMapWindow(d,other)
+        if !after(d,1000) || !after(d,1000) { return false }
+        let note = bare(d,421,53,131,71,0x2040a0)
+        var direct = value(" direct=")
+        var split:i64 = 0
+        var hidden:[MOMENTS]Xid
+        for i in 0..MOMENTS {
+            if i==1 { XMapWindow(d,note) }
+            if i==5 { XMoveWindow(d,other,120,90) }
+            if i==9 { XUnmapWindow(d,note) }
+            if i==11 { XDestroyWindow(d,other) }
+            recolor(d,cover,0xff000000|(0x0b1a29*(i as u64+1)))
+            // Then all is painted again, whatever was taken for changed.
+            if pass==0 { hidden[i] = bare(d,-90,-90,9,9,0) XMapWindow(d,hidden[i]) }
+            if !after(d,33) { return false }
+            let now = value(" direct=")
+            if now>direct { split += 1 }
+            direct = now
+            var wrong:i64 = 0
+            for j in 0..W*H {
+                if pass==0 { firstTime[i*W*H+j] = shot[j] }
+                else if firstTime[i*W*H+j]!=shot[j] {
+                    if wrong==0 { io_print("moment ") io_print_i64(i) io_print(", at ") io_print_i64(j%W) io_print(" ") io_print_i64(j/W) io_print(", ") }
+                    wrong += 1
+                }
+            }
+            if wrong!=0 { io_print_i64(wrong) io_print(" pixels. ") return timedFail("not the picture of a full composition") }
+        }
+        if (pass==0 && split!=0) || (pass>0 && split<MOMENTS/2) { io_print_i64(split) io_print(" split pictures. ") return timedFail("the wrong way to put it together") }
+        if veil!=0 { XDestroyWindow(d,veil) for w in hidden { XDestroyWindow(d,w) } }
+        XDestroyWindow(d,note)
+        XDestroyWindow(d,cover)
+        XSync(d,0)
+        if !stop() { return false }
+    }
+    return true
+}
+
 fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
@@ -385,7 +446,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     if lopix { output = "Lopix-0" }
     if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
-       !solidClaims(d) { return false }
-    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto and solid regions")
+       !solidClaims(d) || !sameWhileMoving(d) { return false }
+    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions and round corners below movements")
     return true
 }

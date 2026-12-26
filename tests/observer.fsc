@@ -570,10 +570,12 @@ fn holeDamage(d:Display,view:Display,root:Xid) -> bool {
 
 // ---- Small windows above one that hides the rest ----
 //
-// The same scene twice, and every pixel compared. The large window has an alpha
-// channel the first time. It looks the same, but nothing can be known to be
-// hidden by it then, so everything is put together in the back buffer. The
-// session counts how each picture was made.
+// The same scene three times, and every pixel compared. The large window has an
+// alpha channel the first time. It looks the same, but nothing can be known to be
+// hidden by it then, so everything is put together in the back buffer. One with a
+// ring is drawn otherwise when it is solid, so there an invisible sheet of glass
+// over all does it. The third time the large window has an alpha channel and says
+// that it is solid. The session counts how each picture was made.
 const WIDE = 640
 const HIGH = 480
 const TILE = 47 // Odd, so its edges fall between the small pixels of a blur.
@@ -614,6 +616,15 @@ fn put(d:Display,w:Xid,name:*const u8,v:[]const u64) {
 fn popup(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
     var a = Settings { bypass:1,background:rgb }
     return XCreateWindow(d,root,x,y,w,h,0,0,1,null,514,&a)
+}
+// Over the whole screen, and nothing of it is seen.
+fn clear32(d:Display,root:Xid) -> Xid {
+    var v:VisualInfo
+    if XMatchVisualInfo(d,0,32,4,&v)==0 { return 0 }
+    var a = Settings { bypass:1,colormap:XCreateColormap(d,root,v.visual,0) }
+    let id = XCreateWindow(d,root,0,0,WIDE as u32,HIGH as u32,0,32,1,v.visual,8714,&a)
+    put(d,id,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+    return id
 }
 fn glass(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
     let id = popup(d,root,x,y,w,h,rgb)
@@ -657,10 +668,11 @@ fn draw(d:Display,s:*const Sheet,turn:i64,from:i64,to:i64) {
     XUngrabServer(d)
 }
 
-enum Over { Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar }
+enum Over { None, Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar, Faint }
 fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
     let soft = [14u64,1,0x8090ff,0,12,36,153,2,8,102]
     match what {
+        Over.None => { return 0 }
         Over.Note => { out[0] = popup(d,root,421,33,181,71,0x2040a0) return 1 }
         Over.Styled => { out[0] = popup(d,root,401,303,171,97,0xd0d0e0) put(d,out[0],"_LOPIX_WINDOW_STYLE_V1",soft[..]) return 1 }
         Over.Glass => { out[0] = glass(d,root,403,61,151,103,0x204060) return 1 }
@@ -687,11 +699,17 @@ fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
             XShapeCombineRectangles(d,out[0],0,0,0,&bars[0],2,0,0)
             return 1
         }
+        Over.Faint => {
+            out[0] = popup(d,root,421,33,181,71,0x2040a0)
+            put(d,out[0],"_NET_WM_WINDOW_OPACITY",[0x90000000u64][..])
+            return 1
+        }
         Over.Outside => { out[0] = popup(d,root,561,201,75,91,0x2040a0) return 1 }
         _ => { out[0] = glass(d,root,0,440,640,40,0x101010) out[1] = popup(d,root,421,33,181,71,0x2040a0) return 2 }
     }
 }
-struct Scene { name:*const u8, x:i32, y:i32, w:i32, h:i32, round:bool, over:i64, from:i64, to:i64, split:bool }
+enum Edge { Square, Round, Ring }
+struct Scene { name:*const u8, x:i32, y:i32, w:i32, h:i32, edge:i64, over:i64, from:i64, to:i64, split:bool }
 
 fn mark(n:*i64,kind:*const u8) -> bool {
     n[0] += 1
@@ -712,22 +730,32 @@ fn split(d:Display,root:Xid) -> i64 {
         Scene { name:"two far apart",w:640,h:480,over:Over.Apart,to:99 },
         Scene { name:"over a window",x:21,y:19,w:601,h:441,over:Over.Note,to:99,split:true },
         Scene { name:"over its edge",x:21,y:19,w:601,h:441,over:Over.Outside,to:99,split:true },
-        Scene { name:"round corners",x:21,y:19,w:601,h:441,round:true,over:Over.Note,to:99 },
-        Scene { name:"between round corners",x:21,y:19,w:601,h:441,round:true,over:Over.Outside,from:1,to:8,split:true },
+        Scene { name:"round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,over:Over.Note,to:99,split:true },
+        Scene { name:"between round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,over:Over.Outside,from:1,to:8,split:true },
         Scene { name:"beside a glass bar",w:640,h:440,over:Over.Bar,to:99 },
+        Scene { name:"only round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,to:99,split:true },
+        Scene { name:"a ring and a shadow",x:21,y:19,w:601,h:441,edge:Edge.Ring,to:99,split:true },
+        Scene { name:"the lower corners",x:21,y:19,w:601,h:441,edge:Edge.Ring,from:4,to:99,split:true },
+        Scene { name:"a ring below a style",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Styled,to:99,split:true },
+        Scene { name:"half opacity",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Faint,to:99,split:true },
     ]
     var n:i64 = 0
     for s in scenes {
-        for pass in 0..2 {
+        for pass in 0..3 {
             var cover:Sheet
-            if !sheet(d,root,s.x,s.y,s.w,s.h,pass==0,&cover) { return 60 }
-            if s.round { put(d,cover.window,"_LOPIX_WINDOW_STYLE_V1",[12u64,0,0,0,0,0,0,0,0,0][..]) }
+            if !sheet(d,root,s.x,s.y,s.w,s.h,(pass==0 && s.edge!=Edge.Ring) || pass==2,&cover) { return 60 }
+            if s.edge==Edge.Round { put(d,cover.window,"_LOPIX_WINDOW_STYLE_V1",[12u64,0,0,0,0,0,0,0,0,0][..]) }
+            if s.edge==Edge.Ring { put(d,cover.window,"_LOPIX_WINDOW_STYLE_V1",[14u64,1,0x8090ff,0,12,36,153,2,8,102][..]) }
+            // Only all of these together cover it.
+            if pass==2 { put(d,cover.window,"_NET_WM_OPAQUE_REGION",[0u64,0,300,440,300,0,900,440,0,440,5000,40][..]) }
             draw(d,&cover,0,0,99)
             XMapWindow(d,cover.window)
             XSync(d,0)
             var small:[4]Xid
             let count = above(d,root,s.over,&small[0])
             for i in 0..count { XMapWindow(d,small[i]) }
+            var veil:Xid = 0
+            if pass==0 && s.edge==Edge.Ring { veil = clear32(d,root) XMapWindow(d,veil) }
             if !settled(d,root,false) || !mark(&n,"start") { return 61 }
             for turn in 0..2 {
                 draw(d,&cover,turn+1,s.from,s.to)
@@ -747,10 +775,11 @@ fn split(d:Display,root:Xid) -> i64 {
                     }
                 }
                 var kind:*const u8 = "whole"
-                if pass==1 && s.split { kind = "split" }
+                if pass>0 && s.split { kind = "split" }
                 if !mark(&n,kind) { return 64 }
             }
             for i in 0..count { XDestroyWindow(d,small[i]) }
+            if veil!=0 { XDestroyWindow(d,veil) }
             XDestroyWindow(d,cover.window)
         }
     }
