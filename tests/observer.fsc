@@ -739,6 +739,34 @@ fn compareFull(d:Display,root:Xid,n:*i64) -> bool {
     return settled(d,root,false)
 }
 
+// More than one group of Subtract/Fetch pairs. Give each drawable a
+// different local patch, then draw on it again after the first snapshot.
+fn patchPictures(d:Display,root:Xid,n:*i64) -> bool {
+    var windows:[18]Xid
+    for i in 0..18 {
+        let w = popup(d,root,16+32*i as i32,100,28,48,0x113377)
+        windows[i] = w
+        put(d,w,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+        XMapWindow(d,w)
+    }
+    if !settled(d,root,false) { return false }
+    for turn in 0..2 {
+        if !mark(n,"before local") { return false }
+        XGrabServer(d)
+        for i,w in windows {
+            XSetWindowBackground(d,w,0x40ee60+(turn*32+i) as u64)
+            XClearArea(d,w,i as i32,(10+turn*15) as i32,4,5,0)
+        }
+        XUngrabServer(d)
+        for i in 0..18 {
+            if !expect(d,root,16+33*i as i32,(110+turn*15) as i32,0x40ee60+(turn*32+i) as u64) { return false }
+        }
+        if !settled(d,root,true) || !mark(n,"local repair") || !compareFull(d,root,n) { return false }
+    }
+    for w in windows { XDestroyWindow(d,w) }
+    return true
+}
+
 fn seamPictures(d:Display,root:Xid,n:*i64) -> bool {
     let base = popup(d,root,40,40,400,200,0x304060)
     let left = popup(d,root,40,40,200,200,0x303030)
@@ -827,6 +855,7 @@ fn split(d:Display,root:Xid) -> i64 {
     var n:i64 = 0
     if !structuralPictures(d,root,&n) { return 66 }
     if !seamPictures(d,root,&n) { return 67 }
+    if !patchPictures(d,root,&n) { return 68 }
     for s in scenes {
         for pass in 0..3 {
             var cover:Sheet

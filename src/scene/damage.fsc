@@ -1,4 +1,5 @@
 import x11.api
+import x11.regions
 import x11.manager
 import control.profile
 import scene.stack
@@ -456,27 +457,58 @@ fn damagedPart(layers:*Stack,i:i64,screen:Rect) -> Rect {
     return visible
 }
 
-// Subtract snapshots all writes through this request, including writes
-// after the NonEmpty transition. Later writes trigger a new notification.
-fn takeDamage(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,parts:Xid) {
-    let layer = &layers.data[i]
-    let b = layer.bounds
-    layer.damaged = false
-    XDamageSubtract(d,layer.damage,0,parts)
-    var n:i32
-    let rects = XFixesFetchRegion(d,parts,&n)
-    defer XFree(rects as *u8)
-    if scaled(layer) {
-        touchBackdrops(d,i,b)
-        add(p,b)
-        return
+// NonEmpty remains armed for later writes. Nothing dispatches events
+// between planning these subtractions and draining their checked replies.
+const DAMAGE_BATCH = 16
+struct PendingDamage { index:i64, visible:Rect, cookies:RegionCookies }
+struct DamageBatch { items:[DAMAGE_BATCH]PendingDamage, len:i64 }
+
+// Scaled pictures always invalidate their entire destination. They have
+// no use for a parts region or a reply.
+fn needRegion(batch:*DamageBatch,l:*const Layer,i:i64,visible:Rect) -> bool {
+    if scaled(l) { return false }
+    batch.items[batch.len] = PendingDamage { index:i,visible:visible }
+    batch.len += 1
+    return true
+}
+
+fn takeDamage(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,parts:Xid,batch:*DamageBatch) {
+    let l = &layers.data[i]
+    l.damaged = false
+    if !needRegion(batch,l,i,visible) {
+        XDamageSubtract(d,l.damage,0,0)
+        touchBackdrops(d,i,l.bounds)
+        add(p,l.bounds)
+    } else if batch.len==DAMAGE_BATCH { drainDamage(d,layers,p,parts,batch) }
+}
+
+fn drainDamage(d:Display,layers:*Stack,p:*Repairs,parts:Xid,batch:*DamageBatch) {
+    if batch.len==0 { return }
+    XFlush(d)
+    let c = XGetXCBConnection(d)
+    for j in 0..batch.len {
+        let item = &batch.items[j]
+        item.cookies = askRegion(c,layers.data[item.index].damage,parts)
     }
-    if rects==null || n<0 || n>MAX_REPAIRS {
-        fallbacks += 1
-        touchBackdrops(d,i,b)
-        add(p,b)
-        return
+    for j in 0..batch.len {
+        let item = &batch.items[j]
+        let reply = regionReply(c,item.cookies)
+        defer XFree(reply as *u8)
+        if reply==null || reply.length>2*MAX_REPAIRS as u32 || reply.length%2!=0 {
+            fallbacks += 1
+            let bounds = layers.data[item.index].bounds
+            touchBackdrops(d,item.index,bounds)
+            add(p,bounds)
+            continue
+        }
+        let rects = ((reply as *u8)+32) as *Rectangle
+        repairParts(d,layers,item.index,item.visible,p,rects,reply.length/2)
     }
+    batch.len = 0
+}
+
+fn repairParts(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,rects:*const Rectangle,n:u32) {
+    let b = layers.data[i].bounds
     for j in 0..(n as i64) {
         let a = rects[j]
         let x = b.x+a.x as i32

@@ -665,10 +665,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         // What was drawn is taken when a frame can show it, and everything since the
         // last one together. A fast program then costs one question each refresh.
+        var batchDamage:DamageBatch
         for i in 0..layers.len {
             let part = damagedPart(&layers,i,target.bounds)
-            if valid(part) && (frames==0 || pacerShouldPresent(&pacer,part,nowNs)) { takeDamage(d,&layers,i,part,&dirty,parts) }
+            if valid(part) && (frames==0 || pacerShouldPresent(&pacer,part,nowNs)) { takeDamage(d,&layers,i,part,&dirty,parts,&batchDamage) }
         }
+        drainDamage(d,&layers,&dirty,parts,&batchDamage)
         if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
         // Merge any deferred repairs whose output interval is now due.
         var ready = Repairs { screen:target.bounds }

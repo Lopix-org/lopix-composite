@@ -1,0 +1,52 @@
+// DAMAGE Subtract and XFIXES FetchRegion on Xlib's connection. Use the
+// public xcbext interface for these two fixed, word-aligned requests, so
+// no extra extension libraries are needed. Xlib negotiated both versions.
+import x11.api
+import x11.queries
+import x11.manager
+
+struct Extension { name:*const u8, id:i32 }
+struct Request { count:u64, extension:*Extension, minor:u8, noReply:u8 }
+struct Vector { data:*u8, length:u64 }
+struct Subtract { header:u32, damage:u32, repair:u32, parts:u32 }
+struct Fetch { header:u32, region:u32 }
+struct RegionReply { header:u32, length:u32, rest:[24]u8 }
+struct RegionCookies { subtract:u32, fetch:u32 }
+
+extern "libxcb.so.1" fn xcb_send_request(c:*void,flags:i32,vector:*Vector,request:*const Request) -> u32
+extern "libxcb.so.1" fn xcb_request_check(c:*void,cookie:u32) -> *ReplyError
+var damageExt:Extension
+var fixesExt:Extension
+
+fn sendChecked(c:*void,ext:*Extension,minor:u8,noReply:u8,bytes:*u8,n:u64) -> u32 {
+    let request = Request { count:1,extension:ext,minor:minor,noReply:noReply }
+    // xcb_send_request reserves two entries before the first segment.
+    var v:[3]Vector
+    v[2] = Vector { data:bytes,length:n }
+    return xcb_send_request(c,1,&v[2],&request)
+}
+
+// The server snapshots parts before the next Subtract overwrites it.
+fn askRegion(c:*void,damage:Xid,parts:Xid) -> RegionCookies {
+    if damageExt.name==null { damageExt.name = "DAMAGE"; fixesExt.name = "XFIXES" }
+    var a = Subtract { damage:damage as u32,parts:parts as u32 }
+    var b = Fetch { region:parts as u32 }
+    let first = sendChecked(c,&damageExt,3,1,&a as *u8,16)
+    let second = sendChecked(c,&fixesExt,19,0,&b as *u8,8)
+    return RegionCookies { subtract:first,fetch:second }
+}
+
+fn regionReply(c:*void,cookies:RegionCookies) -> *RegionReply {
+    let reply = answer(c,cookies.fetch,0) as *RegionReply
+    // Check the void request after the following reply, without another
+    // round trip. A failed Subtract must never reuse the preceding region.
+    let error = xcb_request_check(c,cookies.subtract)
+    if error!=null {
+        defer XFree(error as *u8)
+        var e = Error { resource:error.resource as Xid,serial:error.serial as u64,code:error.code,request:error.major,minor:error.minor as u8 }
+        recordError(null,&e)
+        XFree(reply as *u8)
+        return null
+    }
+    return reply
+}

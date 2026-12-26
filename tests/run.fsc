@@ -125,6 +125,28 @@ fn checkChildReads() -> bool {
         !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
 }
 
+fn checkDamageBatch() -> bool {
+    let all = Rect { right:640,bottom:480 }
+    var layers = Stack { len:3 }
+    var batch:DamageBatch
+    for i in 0..3 {
+        let l = &layers.data[i]
+        l.bounds = Rect { x:(i*100) as i32,right:(i*100+80) as i32,bottom:80 }
+        l.wide = 80
+        l.high = 80
+        if i==1 { l.wide = 120 }
+        if needRegion(&batch,l,i,l.bounds)!=(i!=1) { return false }
+    }
+    if batch.len!=2 || batch.items[0].index!=0 || batch.items[1].index!=2 { return false }
+    var p = Repairs { screen:all }
+    for j in 0..batch.len {
+        let item = batch.items[j]
+        let rect = Rectangle { x:j as i16,y:2,width:4,height:5 }
+        repairParts(null,&layers,item.index,item.visible,&p,&rect,1)
+    }
+    return p.len==2 && size(p.items[0])+size(p.items[1])==40 && p.items[1].x==201
+}
+
 fn checkSeam() -> bool {
     let all = Rect { right:640,bottom:480 }
     var layers = Stack { len:3 }
@@ -744,6 +766,7 @@ fn checkRefresh() -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
