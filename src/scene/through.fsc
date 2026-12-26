@@ -142,7 +142,9 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
     endImport()
 }
 
-// Looks again after a change. Returns how many windows have to come back.
+// Looks again after a change. Returns how many windows have to come back, all of
+// them when the screen is another one. After that it has to look once more: they
+// may go again, and wait like any other.
 fn look(d:Display,o:*Through,layers:*Stack,atoms:*const AskAtoms,fx:Effects,all:bool,nowNs:i64) -> i64 {
     var back:i64 = 0
     for k in 0..o.count {
@@ -159,8 +161,13 @@ fn look(d:Display,o:*Through,layers:*Stack,atoms:*const AskAtoms,fx:Effects,all:
     o.waiting = 0
     for i in 0..layers.len {
         let l = &layers.data[i]
-        if l.through || !l.full { continue }
-        if all || !fits(o,layers,i,fx) { l.fitNs = 0 continue }
+        if l.through { continue }
+        // One that moved away waits no longer, or it would go at any later time.
+        if !l.full || all { l.fitNs = 0 }
+        if !l.full { continue }
+        // A program that said never was perhaps asked before anyone listened to it.
+        if l.asks==2 && !l.followed { ask(d,l,atoms,true) }
+        if !fits(o,layers,i,fx) { l.fitNs = 0 continue }
         if !l.asked || !l.followed { ask(d,l,atoms,true); if !fits(o,layers,i,fx) { l.fitNs = 0 continue } }
         if l.fitNs==0 { l.fitNs = nowNs }
         o.waiting += 1
@@ -175,12 +182,14 @@ fn waitNs(o:*const Through,l:*const Layer) -> i64 {
 fn if_larger(a:i64,b:i64) -> i64 { if a>b { return a } return b }
 
 // The next window whose time has come, or -1 and when to look again, 0 for never.
-fn nextDue(o:*const Through,layers:*const Stack,nowNs:i64,wake:*i64) -> i64 {
+// One that no longer fits is not waited for.
+fn nextDue(o:*Through,layers:*Stack,fx:Effects,nowNs:i64,wake:*i64) -> i64 {
     wake[0] = 0
     if o.waiting==0 || o.count==MOST_OPEN { return -1 }
     for i in 0..layers.len {
         let l = &layers.data[i]
         if l.through || l.fitNs==0 { continue }
+        if !fits(o,layers,i,fx) { l.fitNs = 0; o.waiting -= 1; continue }
         let due = l.fitNs+waitNs(o,l)
         if due<=nowNs { return i }
         if wake[0]==0 || due<wake[0] { wake[0] = due }

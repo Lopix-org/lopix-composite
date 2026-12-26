@@ -61,8 +61,9 @@ fn recolor(d:Display,w:Xid,rgb:u64) { XSetWindowBackground(d,w,rgb) XClearWindow
 
 // The only output at 60 and 165 Hz, both in the size of the screen.
 var output:Arg
-fn addMode(name:Arg,clock:Arg) -> bool {
-    let mode = ["xrandr","--newmode",name,clock,"640","656","720","800","480","483","489","500",null as Arg]
+fn addMode(name:Arg,clock:Arg,small:bool) -> bool {
+    var mode = ["xrandr","--newmode",name,clock,"640","656","720","800","480","483","489","500",null as Arg]
+    if small { mode[4] = "600"; mode[8] = "400" }
     let more = ["xrandr","--addmode",output,name,null as Arg]
     return command(mode[..],5) && command(more[..],5)
 }
@@ -87,7 +88,7 @@ fn soon(d:Display,w:Xid,rgb:u64) -> i64 {
 // The root window keeps its size in all of this.
 // Xvfb says so to the root all the same, and then everything is painted again.
 fn newRate(d:Display,quiet:bool) -> bool {
-    if !addMode("slow","24.000") || !addMode("fast","66.000") || !setMode(d,"slow") || !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    if !addMode("slow","24.000",false) || !addMode("fast","66.000",false) || !setMode(d,"slow") || !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
     let w = solid(d,100,100,200,150,0x102030)
     if soon(d,w,PLAIN_ROSE)!=0 || !place32(150,150,(PLAIN_ROSE^0xffffff) as u32,"60 Hz") { return timedFail("no wait at 60 Hz") }
     let pixels = value(" pixels=")
@@ -122,6 +123,115 @@ fn newPlace(d:Display) -> bool {
     return stop()
 }
 
+// The compositor has done all there was to do. As drawn, without a picture.
+fn idle(d:Display) -> bool {
+    XSync(d,0)
+    return asks() && asks() && asks() && value(" errors=")==0
+}
+fn later(d:Display,ms:i64) -> bool { return at(nowMs+ms) && idle(d) }
+// So many windows went past the compositor, and so many came back.
+fn past(open:i64,back:i64,what:Arg) -> bool {
+    if value(" through=")==open && value(" back=")==back { return true }
+    io_print("through=") io_print_i64(value(" through=")) io_print(" back=") io_print_i64(value(" back=")) io_print(". ")
+    return timedFail(what)
+}
+// The server shows what it draws, and no frame is made for that.
+fn alone(d:Display,w:Xid,what:Arg) -> bool {
+    let frames = value("frames=")
+    recolor(d,w,0x405060)
+    if !drawn(d) || value("frames=")!=frames { return timedFail(what) }
+    return place32(320,240,0x405060,what)
+}
+
+// A window that waits moves away. Later another one comes above it.
+fn oldWait(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let old = solid(d,0,0,W as u32,H as u32,PLAIN_ROSE)
+    if !idle(d) || !later(d,100) { return false }
+    XMoveWindow(d,old,0,-1)
+    if !idle(d) || !later(d,1000) || !past(0,0,"past the compositor beside the screen") { return false }
+    let new = solid(d,0,0,W as u32,H as u32,PLAIN_LIME)
+    if !idle(d) || !later(d,100) || !drawn(d) || !past(0,0,"an old wait counts") || !place32(320,240,PLAIN_LIME,"an old window above a new one") { return false }
+    if !later(d,150) || !idle(d) || !past(1,0,"the new one") || !alone(d,new,"the old one went instead of the new one") { return false }
+    XDestroyWindow(d,new)
+    XDestroyWindow(d,old)
+    XSync(d,0)
+    return stop()
+}
+// A new window comes in the very moment in which the old one is to go.
+fn lateNews(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let old = solid(d,0,0,W as u32,H as u32,PLAIN_ROSE)
+    if !idle(d) || !later(d,100) { return false }
+    XGrabServer(d)
+    XSync(d,0)
+    if !at(nowMs+150) || !asks() { return false }
+    os_sleep_ms(50)
+    // The compositor waits for the server now.
+    let new = solid(d,0,0,W as u32,H as u32,PLAIN_LIME)
+    XUngrabServer(d)
+    if !idle(d) || !past(0,0,"an old window went over a new one") { return false }
+    if !later(d,250) || !idle(d) || !past(1,0,"the new one") || !alone(d,new,"the new one") { return false }
+    XDestroyWindow(d,new)
+    XDestroyWindow(d,old)
+    XSync(d,0)
+    return stop()
+}
+// It was there before the compositor, and stays while the screen gets larger.
+fn thereBefore(d:Display) -> bool {
+    if !addMode("small","24.000",true) || !setMode(d,"small") || !at(nowMs+1000) { return false }
+    let w = solid(d,0,0,W as u32,H as u32,PLAIN_ROSE)
+    XSync(d,0)
+    if !start(d,NONE[..],"xrender",true) || !idle(d) || !later(d,150) || !past(0,0,"no wait at the start") { return false }
+    if !later(d,100) || !idle(d) || !past(1,0,"there at the start") { return false }
+    // Long enough that the next wait is as long as the first.
+    if !later(d,2100) || !setMode(d,"slow") || !idle(d) || !past(1,1,"a larger screen") { return false }
+    if !later(d,150) || !past(1,1,"no wait after a new size") || !later(d,100) || !idle(d) || !past(2,1,"there after a new size") { return false }
+    if !alone(d,w,"after a new size") { return false }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+// With movements the program in a frame is asked before anyone listens to it.
+fn takesBack(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,"v2 backdrop=basic fade_ms=140 move_ms=140\n"[..],"xrender",true) { return false }
+    let f = XCreateSimpleWindow(d,XRootWindow(d,0),0,0,W as u32,H as u32,0,0,TITLE)
+    let c = XCreateSimpleWindow(d,f,0,0,W as u32,H as u32,0,0,PLAIN_ROSE)
+    state(d,c,1)
+    one(d,c,"_NET_WM_BYPASS_COMPOSITOR",2)
+    XMapWindow(d,c)
+    XMapWindow(d,f)
+    if !idle(d) || !later(d,1000) || !later(d,1000) || !past(0,0,"never, it said") { return false }
+    XDeleteProperty(d,c,XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0))
+    if !idle(d) || !later(d,150) || !past(0,0,"no wait") || !later(d,100) || !idle(d) || !past(1,0,"it says so no more") { return false }
+    if !alone(d,c,"it says so no more") { return false }
+    one(d,c,"_NET_WM_BYPASS_COMPOSITOR",2)
+    if !idle(d) || !past(1,1,"never again") { return false }
+    XDestroyWindow(d,f)
+    XSync(d,0)
+    return stop()
+}
+// The wait of one does not open the output of the other.
+fn otherHead(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    XGrabServer(d)
+    let left = solid(d,0,0,640,480,PLAIN_ROSE)
+    let right = solid(d,640,0,400,300,PLAIN_LIME)
+    XUngrabServer(d)
+    if !idle(d) || !later(d,40) { return false }
+    XMoveWindow(d,left,-1,0)
+    if !idle(d) || !later(d,400) || !later(d,1000) || !past(1,0,"only the one that fits") { return false }
+    let frames = value("frames=")
+    recolor(d,right,PLAIN_ROSE)
+    if !idle(d) || value("frames=")!=frames { return timedFail("the right one is still copied") }
+    recolor(d,left,PLAIN_LIME)
+    if !idle(d) || value("frames=")!=frames+1 { return timedFail("the left one is not copied") }
+    XDestroyWindow(d,left)
+    XDestroyWindow(d,right)
+    XSync(d,0)
+    return stop()
+}
+
 fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
@@ -130,13 +240,14 @@ fn moments(heads:bool,lopix:bool) -> bool {
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
     if heads {
-        if !newPlace(d) { return false }
-        io_println("timed passed: an output moves")
+        if !newPlace(d) || !otherHead(d) { return false }
+        io_println("timed passed: an output moves, one of two windows fits no more")
         return true
     }
     output = "screen"
     if lopix { output = "Lopix-0" }
-    if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) { return false }
-    io_println("timed passed: a late last step and a new rate")
+    if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
+       !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) { return false }
+    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size and a veto")
     return true
 }

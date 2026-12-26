@@ -639,6 +639,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // All of it at once, whatever else was to be painted.
             if comeBack(d,&target,&past,&layers,p.fx) { structural = true }
             noteClosed(&past,nowNs)
+            if !structural { look(d,&past,&layers,&atoms,p.fx,false,nowNs) }
             dirty = Repairs { screen:target.bounds }
             deferred = Repairs { screen:target.bounds }
             pacerMarkPresented(&pacer,target.bounds,nowNs)
@@ -702,10 +703,11 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         pacerSettle(&pacer,nowNs)
         if pacerHasPending(&pacer) { askRefresh(&refresh,&pacer,nowNs) }
         if past.waiting==0 { wakeNs = 0 continue }
-        let due = nextDue(&past,&layers,nowNs,&wakeNs)
+        let due = nextDue(&past,&layers,p.fx,nowNs,&wakeNs)
         if due>=0 && !structural {
-            if letThrough(d,&target,&past,&layers,due,p.fx) { past.waiting -= 1; noteOpened(&past,nowNs) }
-            else { layers.data[due].fitNs = nowNs }
+            let went = letThrough(d,&target,&past,&layers,due,p.fx)
+            if went==Passage.Open { past.waiting -= 1; noteOpened(&past,nowNs) }
+            else if went==Passage.Changed { layers.data[due].fitNs = nowNs }
             wakeNs = nowNs
         }
     }

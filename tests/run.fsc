@@ -392,7 +392,11 @@ fn checkThrough() -> bool {
     l.fitNs = 1000
     o.waiting = 1
     var wake:i64
-    if nextDue(&o,&layers,1000+STEADY_NS-1,&wake)!=-1 || wake!=1000+STEADY_NS || nextDue(&o,&layers,wake,&wake)!=0 { return false }
+    if nextDue(&o,&layers,fx,1000+STEADY_NS-1,&wake)!=-1 || wake!=1000+STEADY_NS || nextDue(&o,&layers,fx,wake,&wake)!=0 { return false }
+    // It moved away while it waited, and another one is above it now.
+    l.full = false
+    if nextDue(&o,&layers,fx,9*STEADY_NS,&wake)!=-1 || wake!=0 || l.fitNs!=0 || o.waiting!=0 { return false }
+    l.full = true
     l.asks = 1
     if waitNs(&o,l)!=ASKED_NS { return false }
     // To and fro waits longer each time. Once it lasts, all is as at the start.
