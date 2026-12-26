@@ -178,8 +178,11 @@ fn leadNs(s:*const OutputSlot) -> i64 {
 
 // The next good time for a frame that cannot be shown at once: as late as is
 // safe before a refresh, so that it has the newest contents.
+fn freshRefresh(s:*const OutputSlot,after:i64) -> bool {
+    return s.refresh_ns!=0 && after-s.refresh_ns<=TRUST_NS
+}
 fn pacedNs(s:*const OutputSlot,after:i64) -> i64 {
-    if s.refresh_ns==0 || after-s.refresh_ns>TRUST_NS { return s.last_present_ns+s.period_ns }
+    if !freshRefresh(s,after) { return s.last_present_ns+s.period_ns }
     let from = after+leadNs(s)
     var ahead = (from-s.refresh_ns)/s.period_ns
     if from<s.refresh_ns { ahead = -((s.refresh_ns-from)/s.period_ns)-1 }
@@ -288,7 +291,10 @@ fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64) -> i64 {
     for i in 0..p.count {
         let s = &p.slots[i]
         var due = atNs+s.period_ns
-        if s.refresh_ns!=0 { due = pacedNs(s,atNs+s.period_ns/2) }
+        // A clipped step can leave the last presentation far behind.
+        // Only consult the presentation clock for a trusted sample.
+        let after = atNs+s.period_ns/2
+        if freshRefresh(s,after) { due = pacedNs(s,after) }
         if due-nowNs<best { best = due-nowNs }
     }
     if best<0 { return 0 }

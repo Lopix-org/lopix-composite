@@ -762,7 +762,16 @@ fn checkRefresh() -> bool {
     pacerSettle(&p,later)
     if !pacerHasPending(&p) { return false }
     pacerSettle(&p,s.due_ns)
-    return !pacerHasPending(&p)
+    if pacerHasPending(&p) { return false }
+    // Offscreen steps advance, the last presentation stays fixed. The
+    // 144 Hz clock has expired and the slower output has no sample.
+    if !setPacerOutput(&p,1,all,60000) { return false }
+    for i in 1..12 {
+        let at = later+i*period
+        if stepTimeout(&p,at,at)!=period || stepTimeout(&p,at,at+ms)!=period-ms ||
+           stepTimeout(&p,at,at+period)!=0 { return false }
+    }
+    return true
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
