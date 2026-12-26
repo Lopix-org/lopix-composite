@@ -305,6 +305,25 @@ fn without(r:Rect,h:Rect,out:*Rect) -> i64 {
     return n
 }
 
+// r without all of these, or -1 when that takes too many parts.
+const MOST_PARTS = 64
+fn leftOver(r:Rect,holes:*const Rect,count:i64,out:*Rect) -> i64 {
+    var n:i64 = 1
+    out[0] = r
+    for i in 0..count {
+        var next:[MOST_PARTS]Rect
+        var k:i64 = 0
+        for j in 0..n {
+            if k+4>MOST_PARTS { return -1 }
+            let h = clip(out[j],holes[i])
+            if valid(h) { k += without(out[j],h,&next[k]) } else { next[k] = out[j] k += 1 }
+        }
+        n = k
+        for j in 0..n { out[j] = next[j] }
+    }
+    return n
+}
+
 fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     for i in start..layers.len {
         if hides(&layers.data[i],r) { return true }

@@ -47,6 +47,9 @@ struct Layer {
     through:bool, fitNs:i64, asked:bool, asks:i64, barred:bool, override:bool, client:Xid,
     // Its program is heard when it changes its mind.
     followed:bool,
+    // It has an alpha channel and says that it lets nothing through, see
+    // scene/solid.fsc. Minded: its program is heard when it says something else.
+    solid:bool, pendingSolid:bool, minded:bool,
 }
 struct Shot { pixmap:Xid, picture:Xid, wide:i32, high:i32 }
 const LIMIT = 4096
@@ -349,6 +352,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             layer.plain = asksPlain(d,w,plainAtom)
             layer.pendingStyle = true
             layer.pendingGlass = true
+            layer.pendingSolid = layer.hasAlpha
             layer.glass = 65535
             layer.wide = r.right-r.x
             layer.high = r.bottom-r.y
@@ -471,6 +475,7 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
         to.barred = from.barred
         to.client = from.client
         to.followed = from.followed
+        to.minded = from.minded
         to.sort = from.sort
     }
     if !keep || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
@@ -496,4 +501,4 @@ fn readShape(d:Display,l:*Layer) -> bool {
     return false
 }
 
-fn opaque(l:Layer) -> bool { return l.rectangularRGB && effectiveAlpha(l)==65535 }
+fn opaque(l:Layer) -> bool { return (l.rectangularRGB || l.solid) && effectiveAlpha(l)==65535 }

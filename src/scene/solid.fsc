@@ -1,0 +1,162 @@
+// Windows with an alpha channel that say they let nothing through. EWMH has
+// _NET_WM_OPAQUE_REGION for that, rectangles in the coordinates of the program's
+// own window. It counts only when it covers all of the window here. Whatever is
+// not clear leaves the window translucent, which is slower and never wrong.
+import x11.api
+import x11.manager
+import control.profile
+import scene.stack
+import scene.damage
+import scene.through
+
+const MOST_CLAIMS = 32 // Rectangles. A region with more is not looked at.
+
+// Whether these words, x, y, width and height each, cover w times h pixels.
+fn covers(words:[]const u64,w:i32,h:i32) -> bool {
+    if w<=0 || h<=0 || words.len==0 || words.len%4!=0 || words.len>4*MOST_CLAIMS { return false }
+    let all = Rect { right:w,bottom:h }
+    var parts:[MOST_CLAIMS]Rect
+    var count:i64 = 0
+    var i:i64 = 0
+    while i<words.len {
+        // A place may lie left of or above the window, a size is never negative.
+        let x = (words[i]&0xffffffff) as i64
+        let y = (words[i+1]&0xffffffff) as i64
+        let wide = (words[i+2]&0xffffffff) as i64
+        let high = (words[i+3]&0xffffffff) as i64
+        i += 4
+        if wide>0x7fffffff || high>0x7fffffff { return false }
+        let part = Rect { x:within(signed(x),w),y:within(signed(y),h),right:within(signed(x)+wide,w),bottom:within(signed(y)+high,h) }
+        if !valid(part) { continue }
+        parts[count] = part
+        count += 1
+    }
+    var left:[MOST_PARTS]Rect
+    return leftOver(all,&parts[0],count,&left[0])==0
+}
+fn signed(n:i64) -> i64 { if n>0x7fffffff { return n-0x100000000 } return n }
+fn within(n:i64,most:i32) -> i32 {
+    if n<0 { return 0 }
+    if n>most as i64 { return most }
+    return n as i32
+}
+
+fn claims(d:Display,w:Xid,atom:Xid,wide:i32,high:i32) -> bool {
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let status = XGetWindowProperty(d,w,atom,0,4*MOST_CLAIMS,0,6,&actual,&format,&count,&left,&data)
+    if data==null { return false }
+    defer XFree(data)
+    if status!=0 || actual!=6 || format!=32 || left!=0 || count==0 || count>(4*MOST_CLAIMS) as u64 { return false }
+    return covers((data as *u64)[0..count as i64],wide,high)
+}
+
+// Whether w fills all of the window of l that it lies in, with nothing above it
+// on the way there. The server tells of every later change on that way.
+fn fillsFrame(d:Display,l:*const Layer,w:Xid) -> bool {
+    var at = w
+    for depth in 0..4 {
+        var root:Xid
+        var parent:Xid
+        var children:*Xid
+        var count:u32
+        importing = at
+        if XQueryTree(d,at,&root,&parent,&children,&count)==0 { return false }
+        if children!=null { XFree(children as *u8) }
+        if parent==0 || parent==root { return false }
+        // First listen, then look, so nothing is missed in between.
+        importing = parent
+        var mask = 524288i64 // SubstructureNotify
+        if parent==l.window { mask |= 4194304 }
+        XSelectInput(d,parent,mask)
+        if XQueryTree(d,parent,&root,&root,&children,&count)==0 || children==null { return false }
+        defer XFree(children as *u8)
+        var found = false
+        for i in 0..(count as i64) {
+            if children[i]!=at && !found { continue }
+            importing = children[i]
+            var a:Attr
+            if XGetWindowAttributes(d,children[i],&a)==0 || vanished { return false }
+            if children[i]!=at {
+                // Something of the frame that is seen lies above the program.
+                if a.mapped!=0 && a.kind==1 { return false }
+                continue
+            }
+            found = true
+            if a.mapped!=2 || a.kind!=1 || a.border!=0 || a.x!=0 || a.y!=0 || a.w!=l.wide || a.h!=l.high { return false }
+            var bounding:i32
+            var clipped:i32
+            var x:i32
+            var y:i32
+            var width:u32
+            var height:u32
+            XShapeSelectInput(d,at,1)
+            if XShapeQueryExtents(d,at,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)==0 || bounding!=0 { return false }
+        }
+        if !found { return false }
+        if parent==l.window { return true }
+        at = parent
+    }
+    return false
+}
+
+fn readSolid(d:Display,l:*Layer,atom:Xid,atoms:*const AskAtoms) -> bool {
+    if atom==0 || !l.hasAlpha || l.shaped || l.border!=0 || shapeOpcode<=0 { return false }
+    beginImport(d,l.window)
+    defer endImport()
+    if claims(d,l.window,atom,l.wide,l.high) { return !vanished }
+    if vanished { return false }
+    if !l.asked || l.client==0 { ask(d,l,atoms,l.followed) }
+    let client = l.client
+    if client==0 || client==l.window { return false }
+    beginImport(d,client)
+    XSelectInput(d,client,4194304)
+    l.minded = true
+    if !claims(d,client,atom,l.wide,l.high) || vanished { return false }
+    return fillsFrame(d,l,client) && !vanished
+}
+
+// Looks again at every window with news. What it covers is painted again.
+fn settleSolid(d:Display,layers:*Stack,atom:Xid,atoms:*const AskAtoms,p:*Repairs,fx:Effects) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if !l.pendingSolid { continue }
+        l.pendingSolid = false
+        if l.ghost || l.window==0 { continue }
+        let now = readSolid(d,l,atom,atoms)
+        if now==l.solid { continue }
+        l.solid = now
+        // On a whole monitor its style comes or goes with that.
+        var bare = *l
+        bare.full = false
+        add(p,layerBounds(&bare,fx))
+    }
+}
+
+// The region of w is another one. True when a window here belongs to it.
+fn noteClaim(layers:*Stack,w:Xid) -> bool {
+    var any = false
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.hasAlpha && (l.window==w || l.client==w) { l.pendingSolid = true; any = true }
+    }
+    return any
+}
+// Something changed in w, which is a frame or lies in one.
+fn noteInside(layers:*Stack,w:Xid) -> bool {
+    if layerOf(layers,w)>=0 { return noteClaim(layers,w) }
+    var any = false
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.minded && !l.ghost { l.pendingSolid = true; any = true }
+    }
+    return any
+}
+// Whether w is a program inside one of the windows here.
+fn isInside(layers:*const Stack,w:Xid) -> bool {
+    for i in 0..layers.len { if layers.data[i].minded && layers.data[i].client==w && layers.data[i].window!=w { return true } }
+    return false
+}

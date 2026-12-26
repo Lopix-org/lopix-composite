@@ -9,6 +9,18 @@ import std.os
 extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
 extern "libX11.so.6" fn XSetWindowBackground(d:Display,w:Xid,pixel:u64) -> i32
 
+struct Visual32 { visual:*u8, id:Xid, screen:i32, depth:i32, kind:i32, masks:[3]u64, size:i32, bits:i32 }
+struct Wishes {
+    bgPixmap:Xid, background:u64, edgePixmap:Xid, edge:u64,
+    gravity:i32, winGravity:i32, backing:i32, planes:u64, pixel:u64,
+    save:i32, events:i64, propagate:i64, bypass:i32, colormap:Xid, cursor:Xid,
+}
+extern "libX11.so.6" fn XMatchVisualInfo(d:Display,s:i32,depth:i32,kind:i32,v:*Visual32) -> i32
+extern "libX11.so.6" fn XCreateColormap(d:Display,w:Xid,v:*u8,alloc:i32) -> Xid
+extern "libX11.so.6" fn XCreateWindow(d:Display,p:Xid,x:i32,y:i32,w:u32,h:u32,b:u32,depth:i32,kind:u32,v:*u8,mask:u64,a:*Wishes) -> Xid
+extern "libXext.so.6" fn XShapeCombineRectangles(d:Display,w:Xid,kind:i32,x:i32,y:i32,r:*Rectangle,n:i32,op:i32,order:i32)
+extern "libXext.so.6" fn XShapeCombineMask(d:Display,w:Xid,kind:i32,x:i32,y:i32,mask:Xid,op:i32)
+
 const PLAIN_ROSE = 0xe03080
 const PLAIN_LIME = 0x60d020
 fn timedFail(what:Arg) -> bool { io_print("timed: ") io_println(what) return false }
@@ -232,6 +244,131 @@ fn otherHead(d:Display) -> bool {
     return stop()
 }
 
+// A window with an alpha channel in root or in another one.
+fn deep(d:Display,parent:Xid,x:i32,y:i32,w:u32,h:u32,argb:u64,bypass:i32) -> Xid {
+    var v:Visual32
+    if XMatchVisualInfo(d,0,32,4,&v)==0 { return 0 }
+    var a = Wishes { background:argb,bypass:bypass,colormap:XCreateColormap(d,XRootWindow(d,0),v.visual,0) }
+    return XCreateWindow(d,parent,x,y,w,h,0,32,1,v.visual,8714,&a)
+}
+const REGION = "_NET_WM_OPAQUE_REGION"
+fn says(d:Display,w:Xid,v:[]const u64) {
+    var words:[140]u64
+    for i,n in v { words[i] = n }
+    put(d,w,REGION,6,&words[0],v.len as i32)
+}
+// The program lets nothing through, or no longer: it goes past the compositor and
+// comes back. Each time long enough that the next wait is as short as the first.
+fn goesPast(d:Display,n:i64,c:Xid,what:Arg) -> bool {
+    if !idle(d) || !later(d,150) || !later(d,100) || !idle(d) || !past(n,n-1,what) { return false }
+    let frames = value("frames=")
+    recolor(d,c,0xff405060)
+    if !drawn(d) || value("frames=")!=frames || !place32(320,240,0x405060,what) { return timedFail(what) }
+    return later(d,2100)
+}
+fn returns(d:Display,n:i64,what:Arg) -> bool { return idle(d) && past(n,n,what) && later(d,400) && later(d,400) && past(n,n,what) }
+// What a program with an alpha channel says about itself, in a frame like its own.
+fn solidClaims(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let below = solid(d,0,0,W as u32,H as u32,PLAIN_LIME)
+    // It never goes itself.
+    one(d,below,"_NET_WM_BYPASS_COMPOSITOR",2)
+    let f = deep(d,XRootWindow(d,0),0,0,W as u32,H as u32,0xff202020,1)
+    let c = deep(d,f,0,0,W as u32,H as u32,(0xff000000|PLAIN_ROSE) as u64,0)
+    state(d,c,1)
+    XMapWindow(d,c)
+    XMapWindow(d,f)
+    if !returns(d,0,"it says nothing") { return false }
+    let whole = [0u64,0,640,480]
+    let far = [0xfffffff6u64,0xfffffff6,0x7fffffff,0x7fffffff]
+    // Not enough, or not a region.
+    says(d,c,[0u64,0,639,480][..])
+    if !returns(d,0,"a column is missing") { return false }
+    says(d,c,[0u64,0,640,200,0,201,640,279][..])
+    if !returns(d,0,"a row is missing") { return false }
+    says(d,c,[0u64,0,640][..])
+    if !returns(d,0,"three words") { return false }
+    says(d,c,[0u64,0,0xfffffff0,480][..])
+    if !returns(d,0,"a negative width") { return false }
+    says(d,c,[0xffffffffu64,0,640,480][..])
+    if !returns(d,0,"one to the left") { return false }
+    var bytes = whole
+    put(d,c,REGION,4,&bytes[0],4)
+    if !returns(d,0,"another type") { return false }
+    XDeleteProperty(d,c,XInternAtom(d,REGION,0))
+    XChangeProperty(d,c,XInternAtom(d,REGION,0),6,16,0,&bytes[0],4)
+    if !returns(d,0,"another format") { return false }
+    XDeleteProperty(d,c,XInternAtom(d,REGION,0))
+    var many:[132]u64
+    for i in 0..33 { many[4*i+2] = 640; many[4*i+3] = 480 }
+    says(d,c,many[..])
+    if !returns(d,0,"too many parts") { return false }
+    says(d,c,far[..])
+    if !goesPast(d,1,c,"larger than itself") { return false }
+    says(d,c,[0u64,0,640,470][..])
+    if !returns(d,1,"it lets something through again") { return false }
+    // The frame is the one that is seen, so what it says counts as well.
+    says(d,f,whole[..])
+    if !goesPast(d,2,c,"the frame says so") { return false }
+    XDeleteProperty(d,f,XInternAtom(d,REGION,0))
+    if !returns(d,2,"the frame says nothing") { return false }
+    says(d,c,whole[..])
+    if !goesPast(d,3,c,"all of it") { return false }
+    one(d,f,"_NET_WM_WINDOW_OPACITY",0x80000000)
+    if !returns(d,3,"half opacity") { return false }
+    XDeleteProperty(d,f,XInternAtom(d,"_NET_WM_WINDOW_OPACITY",0))
+    if !goesPast(d,4,c,"full opacity") { return false }
+    // Its place in the frame, while the frame stays as it is.
+    XMoveWindow(d,c,0,10)
+    if !returns(d,4,"beside its frame") { return false }
+    XMoveWindow(d,c,0,0)
+    if !goesPast(d,5,c,"in its frame") { return false }
+    let title = deep(d,f,0,0,640,24,0x80202020,0)
+    XMapWindow(d,title)
+    if !returns(d,5,"a title above it") { return false }
+    XDestroyWindow(d,title)
+    if !goesPast(d,6,c,"no title") { return false }
+    var hole = Rectangle { width:640,height:400 }
+    XShapeCombineRectangles(d,c,0,0,0,&hole,1,0,0)
+    if !returns(d,6,"a shape in the frame") { return false }
+    XShapeCombineMask(d,c,0,0,0,0,0)
+    if !goesPast(d,7,c,"no shape") { return false }
+    XShapeCombineRectangles(d,f,0,0,0,&hole,1,0,0)
+    if !returns(d,7,"a frame with a shape") { return false }
+    XShapeCombineMask(d,f,0,0,0,0,0)
+    if !goesPast(d,8,c,"a frame without a shape") { return false }
+    // Smaller, with a region for that. Then larger with the old region.
+    XMoveResizeWindow(d,f,0,0,300,200)
+    XResizeWindow(d,c,300,200)
+    says(d,c,[0u64,0,300,200][..])
+    if !returns(d,8,"small") { return false }
+    recolor(d,c,0xff102030)
+    if !after(d,100) { return false }
+    let direct = value(" direct=")
+    recolor(d,c,0xff302010)
+    if !after(d,100) || !after(d,100) || value(" direct=")<=direct || !place32(150,100,0x302010,"small") { return timedFail("small, but not a plain copy") }
+    XResizeWindow(d,c,W as u32,H as u32)
+    XMoveResizeWindow(d,f,0,0,W as u32,H as u32)
+    if !returns(d,8,"larger than its region") { return false }
+    says(d,c,whole[..])
+    if !goesPast(d,9,c,"the region fits again") { return false }
+    XUnmapWindow(d,c)
+    if !returns(d,9,"gone from its frame") { return false }
+    XMapWindow(d,c)
+    if !goesPast(d,10,c,"back in its frame") { return false }
+    XDestroyWindow(d,f)
+    if !returns(d,10,"ended") || !drawn(d) || !place32(320,240,PLAIN_LIME,"below it") { return false }
+    // One without a frame.
+    let game = deep(d,XRootWindow(d,0),0,0,W as u32,H as u32,(0xff000000|PLAIN_ROSE) as u64,0)
+    says(d,game,whole[..])
+    XMapWindow(d,game)
+    if !goesPast(d,11,game,"without a frame") { return false }
+    XDestroyWindow(d,game)
+    XDestroyWindow(d,below)
+    XSync(d,0)
+    return stop()
+}
+
 fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
@@ -247,7 +384,8 @@ fn moments(heads:bool,lopix:bool) -> bool {
     output = "screen"
     if lopix { output = "Lopix-0" }
     if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
-       !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) { return false }
-    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size and a veto")
+       !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
+       !solidClaims(d) { return false }
+    io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto and solid regions")
     return true
 }

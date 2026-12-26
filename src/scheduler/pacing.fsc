@@ -6,6 +6,7 @@ import scene.stack
 import scene.damage
 import scene.through
 import scene.motion
+import scene.solid
 import scheduler.clock
 import render.xrender
 import render.blur
@@ -369,7 +370,7 @@ fn markFull(layers:*Stack,p:*const OutputPacer) -> bool {
     for i in 0..layers.len {
         let l = &layers.data[i]
         l.full = false
-        if !l.rectangularRGB { continue }
+        if !l.rectangularRGB && !l.solid { continue }
         for j in 0..p.count { if contains(l.home,p.slots[j].bounds) { l.full = true } }
         any = any || l.full
     }
@@ -427,6 +428,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let styleAtom = XInternAtom(d,"_LOPIX_WINDOW_STYLE_V1",0)
     let glassAtom = XInternAtom(d,"_LOPIX_GLASS_V1",0)
     let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
+    let solidAtom = XInternAtom(d,"_NET_WM_OPAQUE_REGION",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
     // clients tearing down their own windows during session shutdown.
@@ -551,6 +553,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
+            } else if e.kind==28 && e.detail==solidAtom {
+                if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==28 && e.window==root {
                 if e.detail==m.current && turn(d,&m) { other = true }
             } else if e.kind==28 && e.detail==m.managed {
@@ -564,6 +568,11 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if e.detail!=past.lid { past.busy = othersIn(d,overlay,past.lid); otherwise = true }
             } else if e.kind>=16 && e.kind<=22 && past.floor!=0 && e.detail==past.floor {
                 // Our own.
+            } else if ((e.kind>=16 && e.kind<=22) || e.kind==26) && e.window!=root {
+                // Inside a frame, see scene/solid.fsc.
+                if noteInside(&layers,e.window) { incremental = true }
+            } else if e.kind==shapeBase && shapeOpcode>0 && isInside(&layers,e.window) {
+                if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
@@ -625,12 +634,13 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // another painter, and must not let through what is below.
             if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx)) { return 1 }
             settleMoves(d,&layers,&atoms,rebuilds==0,&m)
+            settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx)
             rebuilds += 1
             filled = markFull(&layers,&pacer)
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); filled = markFull(&layers,&pacer) }
+        } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
         let steps = hasActiveAnim(&layers)
         if steps { advanceAnims(d,&layers,&dirty,p.fx,nowNs) stepNs = nowNs }

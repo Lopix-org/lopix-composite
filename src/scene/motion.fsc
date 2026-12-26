@@ -412,7 +412,7 @@ fn goes(d:Display,l:*Layer,m:*Moves) -> bool {
     }
     if l.client!=0 {
         beginImport(d,l.client)
-        if !l.heard && !l.followed && l.client!=l.was { XSelectInput(d,l.client,4194304); l.heard = true }
+        if !l.heard && !l.followed && !l.minded && l.client!=l.was { XSelectInput(d,l.client,4194304); l.heard = true }
         let state = readWord(d,l.client,m.managed,0)
         endImport()
         let there = !vanished
