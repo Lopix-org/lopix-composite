@@ -1,0 +1,98 @@
+// Checked requests on Xlib's own connection. Xlib keeps the event queue,
+// including any PropertyNotify or Damage events that arrive with replies.
+import x11.api
+import x11.manager
+
+struct ReplyError { response:u8, code:u8, sequence:u16, resource:u32, minor:u16, major:u8, pad:u8, rest:[5]u32, serial:u32 }
+struct Attributes { header:[8]u8, visual:u32, kind:u16, rest:[12]u8, mapped:u8, override:u8 }
+struct Geometry { header:[12]u8, x:i16, y:i16, width:u16, height:u16, border:u16 }
+struct Property { response:u8, format:u8, sequence:u16, length:u32, kind:u32, left:u32, count:u32, pad:[12]u8 }
+extern "libxcb.so.1" fn xcb_get_window_attributes(c:*void,w:u32) -> u32
+extern "libxcb.so.1" fn xcb_get_geometry(c:*void,w:u32) -> u32
+extern "libxcb.so.1" fn xcb_get_property(c:*void,remove:u8,w:u32,atom:u32,kind:u32,offset:u32,count:u32) -> u32
+extern "libxcb.so.1" fn xcb_wait_for_reply(c:*void,cookie:u32,error:**ReplyError) -> *u8
+
+// A checked reply belongs to just this cookie. Never widen Xlib's import
+// error range to include other children or unrelated requests.
+fn answer(c:*void,cookie:u32,w:Xid) -> *u8 {
+    var error:*ReplyError
+    let reply = xcb_wait_for_reply(c,cookie,&error)
+    if error!=null {
+        defer XFree(error as *u8)
+        if w!=0 && error.resource as Xid==w && error.serial==cookie &&
+           ((error.code==3 && (error.major==3 || error.major==20)) || (error.code==9 && error.major==14)) {
+            staleWindows += 1
+        } else {
+            var e = Error { resource:error.resource as Xid,serial:error.serial as u64,code:error.code,request:error.major,minor:error.minor as u8 }
+            recordError(null,&e)
+        }
+    }
+    return reply
+}
+
+const CHILD_BATCH = 64
+const BLUR_WORDS = 32
+struct ChildQuery {
+    window:Xid, prior:i64, attributes:u32, geometry:u32, properties:bool, opacity:u32, blur:u32,
+    viewable:bool, visual:Xid, override:bool, x:i32, y:i32, width:i32, height:i32, border:i32,
+    alpha:u16, words:[BLUR_WORDS]u64, count:i64,
+}
+fn askChild(c:*void,q:*ChildQuery,opacity:Xid,blur:Xid) {
+    let w = q.window as u32
+    q.attributes = xcb_get_window_attributes(c,w)
+    q.geometry = xcb_get_geometry(c,w)
+    if q.properties {
+        q.opacity = xcb_get_property(c,0,w,opacity as u32,6,0,1)
+        q.blur = xcb_get_property(c,0,w,blur as u32,6,0,BLUR_WORDS as u32)
+    }
+}
+
+// Like XGetWindowProperty, widen CARDINALs to native words. An absent,
+// malformed or incomplete property has no words. A failed request is distinct.
+fn cardinals(c:*void,cookie:u32,w:Xid,out:*u64,limit:u32) -> i64 {
+    let r = answer(c,cookie,w)
+    if r==null { return -1 }
+    defer XFree(r)
+    let p = r as *Property
+    if p.kind!=6 || p.format!=32 || p.left!=0 || p.count>limit || p.length!=p.count { return 0 }
+    let words = (r+32) as *u32
+    for i in 0..(p.count as i64) { out[i] = words[i] as u64 }
+    return p.count as i64
+}
+
+fn finishChild(c:*void,q:*ChildQuery) {
+    let a = answer(c,q.attributes,q.window) as *Attributes
+    let g = answer(c,q.geometry,q.window) as *Geometry
+    defer XFree(a as *u8)
+    defer XFree(g as *u8)
+    // Drain both even when the child disappeared or is no longer viewable.
+    if q.properties {
+        var value:u64
+        let n = cardinals(c,q.opacity,q.window,&value,1)
+        q.count = cardinals(c,q.blur,q.window,&q.words[0],BLUR_WORDS as u32)
+        if n<0 || q.count<0 { return }
+        q.alpha = 65535
+        if n==1 { q.alpha = ((value+32768)/65537) as u16 }
+    }
+    if a==null || g==null || a.mapped!=2 || a.kind!=1 { return }
+    q.viewable = true
+    q.visual = a.visual as Xid
+    q.override = a.override!=0
+    q.x = g.x as i32
+    q.y = g.y as i32
+    q.width = g.width as i32
+    q.height = g.height as i32
+    q.border = g.border as i32
+}
+
+// VisualIDMask. This lookup uses Xlib's local list of visuals.
+struct VisualInfo { visual:*u8, id:Xid, screen:i32, depth:i32, kind:i32, masks:[3]u64, size:i32, bits:i32 }
+extern "libX11.so.6" fn XGetVisualInfo(d:Display,mask:i64,want:*VisualInfo,n:*i32) -> *VisualInfo
+fn formatFor(d:Display,visual:Xid) -> *u8 {
+    var want = VisualInfo { id:visual }
+    var n:i32
+    let list = XGetVisualInfo(d,1,&want,&n)
+    if list==null { return null }
+    defer XFree(list as *u8)
+    return XRenderFindVisualFormat(d,list.visual)
+}

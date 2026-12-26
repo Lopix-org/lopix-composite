@@ -6,7 +6,6 @@ import scene.stack
 import scheduler.pacing
 import std.dynlib
 
-extern "libX11-xcb.so.1" fn XGetXCBConnection(d:Display) -> *void
 extern "libxcb.so.1" fn xcb_generate_id(c:*void) -> u32
 extern "libxcb.so.1" fn xcb_flush(c:*void) -> i32
 extern "libxcb.so.1" fn xcb_register_for_special_xge(c:*void,ext:*void,id:u32,stamp:*u32) -> *void

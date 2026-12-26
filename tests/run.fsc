@@ -1,4 +1,5 @@
 import x11.api
+import x11.queries
 import process
 import control.profile
 import scene.stack
@@ -92,6 +93,35 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     for arg in inner { args[n] = arg n += 1 }
     if delivery { args[n] = rate n += 1 }
     return spawn(args[..n+1],-1,null)
+}
+
+// A single group covers 32 siblings, two helpers and an unknown child.
+// The stale picture gets new properties only after naming, even when the
+// adjacent layers have not received any PropertyNotify yet.
+fn checkChildReads() -> bool {
+    var layers = Stack { len:32 }
+    var prior:[8192]i64
+    var children:[35]Xid
+    for i in 0..32 {
+        let w = (i+1) as Xid
+        layers.data[i].window = w
+        prior[slot(w)] = i+1
+        children[i] = w
+    }
+    layers.data[10].stale = true
+    children[32] = 99
+    children[33] = 100
+    children[34] = 101
+    var queries:[CHILD_BATCH]ChildQuery
+    if planChildren(children[..],99,101,&prior[0],&layers,&queries[0])!=33 { return false }
+    var properties:i64 = 0
+    for i in 0..35 { if queries[i].properties { properties += 2 } }
+    if properties!=62 || queries[10].properties || queries[32].window!=0 ||
+       queries[33].prior>=0 || queries[34].window!=0 { return false }
+    var l:Layer
+    let region = [1u64,2,3,4]
+    return setBlurRegion(&l,&region[0],4) && l.blurCount==1 && l.blurRects[0].bottom==6 &&
+        !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
 }
 
 // Exercise the real incremental path with and without queued pixmap
@@ -642,6 +672,7 @@ fn checkRefresh() -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkAbove() { io_println("small windows above regression") return 1 }
