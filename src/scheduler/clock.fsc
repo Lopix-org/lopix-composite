@@ -1,0 +1,20 @@
+// The time that everything here goes by. A test can give one of its own: with
+// --clock FILE it is the number of nanoseconds in the first eight bytes, read
+// each time the loop goes round.
+import std.os
+
+extern "libc.so.6" fn pread(fd:i32,buf:*i64,n:u64,at:i64) -> i64
+var clockFile:i64 = -1
+
+// O_RDONLY | O_CLOEXEC
+fn useClock(path:*const u8) -> bool {
+    clockFile = os_open(path,0x80000,0)
+    return clockFile>=0
+}
+fn endClock() { if clockFile>=0 { os_close(clockFile) } }
+fn clockNs() -> i64 {
+    if clockFile<0 { return os_clock_ns() }
+    var at:i64 = 0
+    if pread(clockFile as i32,&at,8,0)!=8 { return 1 }
+    return at
+}

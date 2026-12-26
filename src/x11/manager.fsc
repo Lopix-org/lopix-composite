@@ -97,7 +97,7 @@ fn acquire(d:Display,root:Xid,out:*Publisher,p:*Profile) -> bool {
     msg.tail[2] = atom
     msg.tail[3] = owner
     XSendEvent(d,root,0,131072,&msg)
-    XSelectInput(d,root,655360) // StructureNotify | SubstructureNotify
+    XSelectInput(d,root,4849664) // StructureNotify | SubstructureNotify | PropertyChange
     return true
 }
 

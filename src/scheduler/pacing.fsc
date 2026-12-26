@@ -5,6 +5,8 @@ import x11.manager
 import scene.stack
 import scene.damage
 import scene.through
+import scene.motion
+import scheduler.clock
 import render.xrender
 import render.blur
 import render.skin
@@ -24,10 +26,6 @@ extern "libc.so.6" fn sigprocmask(how:i32,mask:*u64,old:*u64) -> i32
 extern "libc.so.6" fn signalfd(fd:i32,mask:*u64,flags:i32) -> i32
 extern "libc.so.6" fn close(fd:i32) -> i32
 
-var fadeFrames:i64 = 0
-var fadeUs:i64 = 0
-var moveFrames:i64 = 0
-var moveUs:i64 = 0
 var pacedSkips:i64 = 0
 var activeOutputs:i64 = 1
 var knownRefreshes:i64 = 0
@@ -273,7 +271,7 @@ fn stopDescriptor() -> i32 {
 extern "libc.so.6" fn read(fd:i32,buf:*u32,n:u64) -> i64
 
 var activeBackend:i32 = 0 // 0=xrender, 1=glx
-fn report(o:*const Through,frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
+fn report(o:*const Through,layers:*const Stack,frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Effects) {
     io_print("frames=") io_print_i64(frames)
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
@@ -295,9 +293,21 @@ fn report(o:*const Through,frames:i64,events:i64,damages:i64,rebuilds:i64,fx:Eff
     io_print(" blur_us=") io_print_i64(blurUs)
     if fx.low_power { io_print(" power=low") } else { io_print(" power=normal") }
     io_print(" fade_steps=") io_print_i64(fadeFrames)
-    io_print(" fade_us=") io_print_i64(fadeUs)
     io_print(" move_steps=") io_print_i64(moveFrames)
-    io_print(" move_us=") io_print_i64(moveUs)
+    let times = stepTimes()
+    io_print(" step_pictures=") io_print_i64(stepCount)
+    io_print(" step_us=") io_print_i64(stepsUs)
+    io_print(" step_median_us=") io_print_i64(times.median)
+    io_print(" step_slowest_us=") io_print_i64(times.slowest)
+    var moving:i64 = 0
+    var ghosts:i64 = 0
+    for i in 0..layers.len {
+        if layers.data[i].moving { moving += 1 }
+        if layers.data[i].ghost { ghosts += 1 }
+    }
+    io_print(" moving=") io_print_i64(moving)
+    io_print(" kept=") io_print_i64(ghosts)
+    io_print(" kept_most_kb=") io_print_i64(keptMost/1024)
     if activeBackend==1 {
         io_print(" backend=glx import_us=") io_print_i64(importUs + glxImportUs)
         io_print(" copy_us=") io_print_i64(glxCopyUs)
@@ -326,8 +336,7 @@ fn markFull(layers:*Stack,p:*const OutputPacer) -> bool {
         let l = &layers.data[i]
         l.full = false
         if !l.rectangularRGB { continue }
-        for j in 0..p.count { if contains(l.bounds,p.slots[j].bounds) { l.full = true } }
-        if l.full && l.fadeActive { l.fadeStartNs = 0 }
+        for j in 0..p.count { if contains(l.home,p.slots[j].bounds) { l.full = true } }
         any = any || l.full
     }
     return any
@@ -345,100 +354,30 @@ fn othersIn(d:Display,overlay:Xid,lid:Xid) -> bool {
     return false
 }
 
-fn hasActiveAnim(layers:*Stack) -> bool {
-    for i in 0..layers.len {
-        if layers.data[i].fadeActive || layers.data[i].moveActive { return true }
-    }
-    return false
+// What the last pictures of movements took, from the first request to the end of
+// the server's work.
+const STEPS_KEPT = 256
+var stepUs:[STEPS_KEPT]i64
+var stepCount:i64 = 0
+var stepsUs:i64 = 0
+fn noteStep(ns:i64) {
+    stepUs[stepCount%STEPS_KEPT] = ns/1000
+    stepsUs += ns/1000
+    stepCount += 1
 }
-
-fn snapAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects) {
-    for i in 0..layers.len {
-        if layers.data[i].fadeActive {
-            layers.data[i].fadeActive = false
-            layers.data[i].animAlpha = 65535
-            syncMask(d,&layers.data[i])
-            add(dirty,footprint(&layers.data[i],layers.data[i].bounds,fx))
-        }
-        if layers.data[i].moveActive {
-            let old = footprint(&layers.data[i],layers.data[i].bounds,fx)
-            let dest = layers.data[i].moveTo
-            layers.data[i].moveActive = false
-            layers.data[i].bounds = dest
-            let destExp = footprint(&layers.data[i],dest,fx)
-            add(dirty,destExp)
-            exposeOld(dirty,old,destExp)
-        }
+struct StepTimes { median:i64, slowest:i64 }
+fn stepTimes() -> StepTimes {
+    var n = stepCount
+    if n>STEPS_KEPT { n = STEPS_KEPT }
+    if n==0 { return StepTimes {} }
+    var v = stepUs
+    for i in 1..n {
+        let x = v[i]
+        var j = i
+        while j>0 && v[j-1]>x { v[j] = v[j-1]; j -= 1 }
+        v[j] = x
     }
-}
-
-fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
-    let fms = effectiveFadeMs(fx)
-    let mms = effectiveMoveMs(fx)
-    let fns = (fms as i64) * 1000000
-    let mns = (mms as i64) * 1000000
-    var didFade = false
-    var didMove = false
-    let tFade0 = nowNs
-    for i in 0..layers.len {
-        if !layers.data[i].fadeActive { continue }
-        didFade = true
-        if fms<=0 {
-            layers.data[i].animAlpha = 65535
-            layers.data[i].fadeActive = false
-        } else {
-            let el = nowNs - layers.data[i].fadeStartNs
-            if el >= fns {
-                layers.data[i].animAlpha = 65535
-                layers.data[i].fadeActive = false
-            } else if el <= 0 {
-                layers.data[i].animAlpha = 0
-            } else {
-                layers.data[i].animAlpha = ((el * 65535) / fns) as u16
-            }
-        }
-        syncMask(d,&layers.data[i])
-        add(dirty,footprint(&layers.data[i],layers.data[i].bounds,fx))
-    }
-    if didFade {
-        fadeFrames += 1
-        let dt = (os_clock_ns()-tFade0)/1000
-        if dt>0 { fadeUs += dt }
-    }
-    let tMove0 = os_clock_ns()
-    for i in 0..layers.len {
-        if !layers.data[i].moveActive { continue }
-        didMove = true
-        let old = footprint(&layers.data[i],layers.data[i].bounds,fx)
-        let from = layers.data[i].moveFrom
-        let to = layers.data[i].moveTo
-        var next = to
-        if mms<=0 {
-            layers.data[i].moveActive = false
-        } else {
-            let el = nowNs - layers.data[i].moveStartNs
-            if el >= mns {
-                layers.data[i].moveActive = false
-            } else if el <= 0 {
-                next = from
-            } else {
-                let x = from.x + (((to.x - from.x) as i64 * el) / mns) as i32
-                let y = from.y + (((to.y - from.y) as i64 * el) / mns) as i32
-                next = Rect { x:x,y:y,right:x+(to.right-to.x),bottom:y+(to.bottom-to.y) }
-            }
-        }
-        layers.data[i].bounds = next
-        let nextExp = footprint(&layers.data[i],next,fx)
-        if !contains(old,nextExp) || !contains(nextExp,old) {
-            add(dirty,nextExp)
-            exposeOld(dirty,old,nextExp)
-        }
-    }
-    if didMove {
-        moveFrames += 1
-        let dt = (os_clock_ns()-tMove0)/1000
-        if dt>0 { moveUs += dt }
-    }
+    return StepTimes { median:v[n/2],slowest:v[n-1] }
 }
 
 fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i32,out:*Publisher,p:*Profile) -> i64 {
@@ -476,8 +415,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     if drawsStyles { publishStyles(d,out) }
     // Only what is copied anyway can be let through.
     var past = Through { able:activeBackend==0 && canLetGo(d,out.owner) }
-    let atoms = AskAtoms { bypass:plainAtom,managed:XInternAtom(d,"WM_STATE",0),
-        kind:XInternAtom(d,"_NET_WM_WINDOW_TYPE",0),desktop:XInternAtom(d,"_NET_WM_WINDOW_TYPE_DESKTOP",0) }
+    let atoms = askAtoms(d,plainAtom)
+    var m:Moves
+    readMoves(d,root,&m)
     if past.able {
         past.floor = helper(d,root)
         // Like every child of the root it is redirected, but this one is to be seen.
@@ -505,7 +445,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var timeout:i64 = -1
         if structural || XPending(d)>0 { timeout = 0 }
         else {
-            let at = os_clock_ns()
+            let at = clockNs()
             if pacerHasPending(&pacer) { timeout = pacerTimeout(&pacer,at) }
             else if hasActiveAnim(&layers) { timeout = stepTimeout(&pacer,stepNs,at) }
             if wakeNs!=0 && timeout!=0 {
@@ -518,14 +458,16 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var limit = &wait
         if timeout<0 { limit = null }
         if ppoll(&fds[0],2,limit,null)<0 { return 1 }
-        let nowNs = os_clock_ns()
+        let nowNs = clockNs()
+        m.nowNs = nowNs
+        m.fx = p.fx
         takeRefresh(&refresh,&pacer)
         var dirty = Repairs { screen:target.bounds }
         var reloaded = false
         if fds[1].ready!=0 {
             var info:[32]u32
             if read(stop,&info[0],128)!=128 { return 1 }
-            if info[0]==10 { report(&past,frames,events,damages,rebuilds,p.fx) }
+            if info[0]==10 { report(&past,&layers,frames,events,damages,rebuilds,p.fx) }
             else if info[0]==1 {
                 if reload(p) {
                     reloaded = true
@@ -533,7 +475,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                     glxTarget.backdrop = backdrop(p.id)
                     publish(d,out,p)
                     for i in 0..layers.len { setGlass(d,&layers.data[i],drawsStyles && blurEnabled(p.fx)) }
-                    if p.fx.reduced_motion { snapAnims(d,&layers,&dirty,p.fx) }
+                    m.fx = p.fx
+                    if !anyMoves(p.fx) { snapAnims(d,&layers) }
                     add(&dirty,target.bounds)
                     io_println("reload applied")
                 }
@@ -544,7 +487,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var otherwise = false
         var batch:i64 = 0
         var lost = false
-        let mms = effectiveMoveMs(p.fx)
+        var other = false
         while batch<256 && XPending(d)>0 {
             var e:Event
             XNextEvent(d,&e)
@@ -571,10 +514,14 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
+            } else if e.kind==28 && e.window==root {
+                if e.detail==m.current && turn(d,&m) { other = true }
+            } else if e.kind==28 && e.detail==m.managed {
+                hearAgain(d,&layers,e.window,&m)
             } else if e.kind==28 && e.detail==plainAtom {
                 for i in 0..layers.len {
                     let l = &layers.data[i]
-                    if l.window==e.window || l.client==e.window { l.asked = false; l.asks = 0; l.fitNs = 0; otherwise = true break }
+                    if l.window==e.window || l.client==e.window { l.asked = false; l.followed = false; l.asks = 0; l.fitNs = 0; otherwise = true break }
                 }
             } else if e.kind>=16 && e.kind<=22 && e.window==overlay {
                 if e.detail!=past.lid { past.busy = othersIn(d,overlay,past.lid); otherwise = true }
@@ -587,13 +534,15 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else if e.kind==12 {
                 add(&dirty,target.bounds)
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
-                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure,mms,nowNs) {
+                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure) {
                     incremental = true
                     continue
                 }
                 if e.kind==17 || e.kind==18 || e.kind==21 || e.kind==22 {
                     invalidate(&layers,&e)
                 }
+                // tail begins with the new parent.
+                if e.kind==21 && e.tail[0]!=root { handOver(d,&layers,e.detail,&m) }
                 structural = true
                 if e.kind==22 && e.window==root && e.detail==root { resized = true }
             }
@@ -613,23 +562,26 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             refreshOutputs(d,root,target.bounds,&pacer)
             watchOutputs(d,&refresh,&pacer)
             past.outputCount = pacer.count
-            for i in 0..pacer.count { past.outputs[i] = pacer.slots[i].bounds }
+            for i in 0..pacer.count { past.outputs[i] = pacer.slots[i].bounds; m.outputs[i] = pacer.slots[i].bounds }
+            m.outputCount = pacer.count
+            m.screen = target.bounds
             deferred = Repairs { screen:target.bounds }
             resized = false
         }
         if structural {
             // What is open already does not appear: at a start it only gets
             // another painter, and must not let through what is below.
-            var fade = effectiveFadeMs(p.fx)
-            if rebuilds==0 { fade = 0 }
-            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),fade,nowNs) { return 1 }
+            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx)) { return 1 }
+            settleMoves(d,&layers,&atoms,rebuilds==0,&m)
             rebuilds += 1
             filled = markFull(&layers,&pacer)
             structural = false
             dirty = Repairs { screen:target.bounds }
             add(&dirty,target.bounds)
-        } else if incremental { applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); filled = markFull(&layers,&pacer) }
-        if hasActiveAnim(&layers) { advanceAnims(d,&layers,&dirty,p.fx,nowNs) stepNs = nowNs }
+        } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); filled = markFull(&layers,&pacer) }
+        if other { hearAgain(d,&layers,0,&m) }
+        let steps = hasActiveAnim(&layers)
+        if steps { advanceAnims(d,&layers,&dirty,p.fx,nowNs) stepNs = nowNs }
         if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
            look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
             // All of it at once, whatever else was to be painted.
@@ -673,7 +625,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // Before they are joined: a part may reach over the edge of another output then.
             for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
             if activeBackend==1 {
+                let t0 = os_clock_ns()
                 paintGlx(d,&glxTarget,&layers,p.fx)
+                if steps { noteStep(os_clock_ns()-t0) }
                 frames += 1
             } else {
                 join(&ready,&layers,p.fx)
@@ -684,6 +638,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 let dtSync = (os_clock_ns() - tSync0) / 1000
                 if dtSync > 0 { presentUs += dtSync }
                 let cost = os_clock_ns()-t0
+                if steps { noteStep(cost) }
                 for i in 0..ready.len { pacerCost(&pacer,ready.items[i],cost) }
                 frames += 1
             }
@@ -702,7 +657,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             wakeNs = nowNs
         }
     }
-    if stats { report(&past,frames,events,damages,rebuilds,p.fx) }
+    if stats { report(&past,&layers,frames,events,damages,rebuilds,p.fx) }
     return 0
 }
 

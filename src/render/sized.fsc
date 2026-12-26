@@ -1,0 +1,29 @@
+// Pictures of windows in another size than they have, while one moves.
+import x11.api
+import scene.stack
+import render.blur
+
+// A transform of the picture does it, so everything that reads it needs no other
+// way. Set only when the size is another one than at the last frame.
+fn fitPicture(d:Display,l:*Layer) {
+    var w:i32 = 0
+    var h:i32 = 0
+    if scaled(l) || (l.moving && l.shot.picture!=0) { w = l.bounds.right-l.bounds.x; h = l.bounds.bottom-l.bounds.y }
+    if w==l.drawnWide && h==l.drawnHigh { return }
+    l.drawnWide = w
+    l.drawnHigh = h
+    stretch(d,l.picture,l.wide,l.high,w,h)
+    if l.shot.picture!=0 { stretch(d,l.shot.picture,l.shot.wide,l.shot.high,w,h) }
+}
+fn stretch(d:Display,p:Xid,wide:i32,high:i32,w:i32,h:i32) {
+    var x:i32 = 65536
+    var y:i32 = 65536
+    if w>0 && h>0 {
+        x = ((wide as i64*65536+w as i64/2)/w as i64) as i32
+        y = ((high as i64*65536+h as i64/2)/h as i64) as i32
+    }
+    let matrix:[9]i32 = [x,0,0,0,y,0,0,0,65536]
+    XRenderSetPictureTransform(d,p,&matrix[0])
+    if x==65536 && y==65536 { XRenderSetPictureFilter(d,p,"nearest",null,0) }
+    else { XRenderSetPictureFilter(d,p,"bilinear",null,0) }
+}

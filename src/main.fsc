@@ -4,6 +4,7 @@ import control.crash_trace
 import x11.api
 import x11.manager
 import scheduler.pacing
+import scheduler.clock
 import std.io
 
 fn main(argc:i64,argv:**u8) -> i64 {
@@ -15,6 +16,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     var backendSet = false
     var profile = Profile { revision:1, fx:Effects { version:1, backdrop:0 } }
     var name:*u8 = null
+    var clock:*u8 = null
     var i:i64 = 1
     while i<argc {
         if strcmp(argv[i],"--stats")==0 && !stats { stats = true }
@@ -28,6 +30,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
             else if strcmp(argv[i],"auto")==0 { backendReq = 2 }
             else { io_println("Invalid backend. Use xrender, glx or auto.") return 2 }
         }
+        else if strcmp(argv[i],"--clock")==0 && clock==null && i+1<argc && argv[i+1][0]==47 { i += 1 clock = argv[i] }
         else if strcmp(argv[i],"--profile")==0 && profile.path==null && i+1<argc && argv[i+1][0]==47 {
             i += 1 profile.path = argv[i]
         } else if strcmp(argv[i],"--display")==0 && name==null && i+1<argc && argv[i+1][0]!=45 && argv[i+1][0]!=0 {
@@ -38,6 +41,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
             io_println("  -n  Basic composition without effects (default)")
             io_println("  --backend  Rendering backend: xrender (default), glx, or auto (GLX with XRender fallback)")
             io_println("  --profile  Read v1 basic|slate or v2 effects profile at startup and on SIGHUP")
+            io_println("  --clock  For tests: the time is a number in this file")
             io_println("lopix-composite --query [--display DISPLAY] | --version | --help")
             return 0
         } else if strcmp(argv[i],"--version")==0 && argc==2 {
@@ -46,13 +50,15 @@ fn main(argc:i64,argv:**u8) -> i64 {
         } else { io_println("Invalid arguments. Try --help.") return 2 }
         i += 1
     }
-    if query && (basic || stats || backendSet || profile.path!=null) { io_println("--query accepts only --display") return 2 }
+    if query && (basic || stats || backendSet || clock!=null || profile.path!=null) { io_println("--query accepts only --display") return 2 }
     if profile.path!=null {
         var fx:Effects
         if !readProfileFx(profile.path,&fx) { return 1 }
         profile.fx = fx
         profile.id = fx.backdrop
     }
+    if clock!=null && !useClock(clock) { io_println("Cannot open the clock") return 1 }
+    defer endClock()
     let stop = stopDescriptor()
     if stop<0 { return 1 }
     defer close(stop)

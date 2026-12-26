@@ -54,6 +54,7 @@ const GL_TEXTURE_MAG_FILTER = 0x2800u32
 const GL_TEXTURE_WRAP_S = 0x2802u32
 const GL_TEXTURE_WRAP_T = 0x2803u32
 const GL_NEAREST = 0x2600i32
+const GL_LINEAR = 0x2601i32
 const GL_CLAMP_TO_EDGE = 0x812Fi32
 const GL_TEXTURE_ENV = 0x2300u32
 const GL_TEXTURE_ENV_MODE = 0x2200u32
@@ -272,10 +273,10 @@ fn drawGlQuad(x:i32, y:i32, r:i32, b:i32) {
     glEnd()
 }
 
-fn drawGlShadow(b:Rect, fx:Effects) {
+fn drawGlShadow(b:Rect, fx:Effects, strength:u16) {
     let rad = fx.shadow
     let off = rad / 3
-    let baseA = (fx.shadow_alpha as f32) / 255.0
+    let baseA = (fx.shadow_alpha as f32) / 255.0 * (strength as f32) / 65535.0
     glDisable(GL_TEXTURE_2D)
     glEnable(GL_BLEND)
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
@@ -319,6 +320,76 @@ fn drawTexturedPart(b:Rect, part:Rect, lw:f32, lh:f32, yInv:bool) {
     glEnd()
 }
 
+// One picture of a window over its place. Returns what naming it took.
+fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, ea:u16) -> i64 {
+    let b = layer.bounds
+    let lw = (b.right - b.x) as f32
+    let lh = (b.bottom - b.y) as f32
+    var filter = GL_NEAREST
+    if layer.moving { filter = GL_LINEAR }
+    var cfg = t.rgbCfg
+    var texFmt = GLX_TEXTURE_FORMAT_RGB_EXT
+    var yInv = t.rgbYInv
+    if layer.hasAlpha && t.rgbaCfg!=null {
+        cfg = t.rgbaCfg
+        texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
+        yInv = t.rgbaYInv
+    } else if cfg==null {
+        cfg = t.rgbaCfg
+        texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
+        yInv = t.rgbaYInv
+    }
+    if cfg==null { return 0 }
+
+    let ti0 = os_clock_ns()
+    var pixAttribs:[5]i32 = [
+        GLX_TEXTURE_TARGET_EXT as i32, GLX_TEXTURE_2D_EXT as i32,
+        GLX_TEXTURE_FORMAT_EXT as i32, texFmt as i32,
+        0i32,
+    ]
+    let glxPix = glXCreatePixmap(d, cfg, pixmap, &pixAttribs[0])
+    if glxPix==0 { return 0 }
+    glXWaitX()
+    glEnable(GL_TEXTURE_2D)
+    glBindTexture(GL_TEXTURE_2D, t.tex)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
+    let bindFn = t.bindTex
+    bindFn(d, glxPix, GLX_FRONT_LEFT_EXT, null)
+    let importNs = os_clock_ns() - ti0
+
+    if ea==65535 && layer.rectangularRGB {
+        glDisable(GL_BLEND)
+        glColor4f(1.0, 1.0, 1.0, 1.0)
+    } else {
+        let a = (ea as f32) / 65535.0
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+        glColor4f(a, a, a, a)
+    }
+
+    if !layer.shaped {
+        let q = clip(b, t.bounds)
+        if valid(q) { drawTexturedPart(b, q, lw, lh, yInv) }
+    } else {
+        for j in 0..(layer.count as i64) {
+            let rc = layer.rectangles[j]
+            let rx = layer.border + rc.x as i32
+            let ry = layer.border + rc.y as i32
+            let part = clip(t.bounds, shownAt(layer, Rect { x:rx, y:ry, right:rx + rc.width as i32, bottom:ry + rc.height as i32 }))
+            if valid(part) { drawTexturedPart(b, part, lw, lh, yInv) }
+        }
+    }
+    glFlush()
+    let relFn = t.releaseTex
+    relFn(d, glxPix, GLX_FRONT_LEFT_EXT)
+    glXDestroyPixmap(d, glxPix)
+    return importNs
+}
+
 fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
     if t==null || !t.active { return }
     let w = t.bounds.right - t.bounds.x
@@ -356,68 +427,19 @@ fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects) {
         let lh = (b.bottom - b.y) as f32
         if lw<=0.0 || lh<=0.0 { continue }
         if !valid(clip(b, t.bounds)) { continue }
-        if sh && !layer.plain && !layer.shaped && opaque(layer) { drawGlShadow(b, fx) }
-
-        var cfg = t.rgbCfg
-        var texFmt = GLX_TEXTURE_FORMAT_RGB_EXT
-        var yInv = t.rgbYInv
-        if layer.hasAlpha && t.rgbaCfg!=null {
-            cfg = t.rgbaCfg
-            texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
-            yInv = t.rgbaYInv
-        } else if cfg==null {
-            cfg = t.rgbaCfg
-            texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
-            yInv = t.rgbaYInv
+        if sh && !layer.plain && !layer.shaped && layer.rectangularRGB {
+            var strength = ea
+            if layer.moving { strength = times(ea, layer.shade) }
+            drawGlShadow(b, fx, strength)
         }
-        if cfg==null { continue }
-
-        let ti0 = os_clock_ns()
-        var pixAttribs:[5]i32 = [
-            GLX_TEXTURE_TARGET_EXT as i32, GLX_TEXTURE_2D_EXT as i32,
-            GLX_TEXTURE_FORMAT_EXT as i32, texFmt as i32,
-            0i32,
-        ]
-        let glxPix = glXCreatePixmap(d, cfg, layer.pixmap, &pixAttribs[0])
-        if glxPix==0 { continue }
-        glXWaitX()
-        glEnable(GL_TEXTURE_2D)
-        glBindTexture(GL_TEXTURE_2D, t.tex)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE)
-        let bindFn = t.bindTex
-        bindFn(d, glxPix, GLX_FRONT_LEFT_EXT, null)
-        importNs += os_clock_ns() - ti0
-
-        if opaque(layer) {
-            glDisable(GL_BLEND)
-            glColor4f(1.0, 1.0, 1.0, 1.0)
-        } else {
-            let a = (ea as f32) / 65535.0
-            glEnable(GL_BLEND)
-            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
-            glColor4f(a, a, a, a)
+        importNs += drawGlxPicture(d, t, &layer, layer.pixmap, ea)
+        // How it was before, less and less of it.
+        let old = times(ea, layer.shotAlpha)
+        if layer.moving && layer.shot.pixmap!=0 && old!=0 {
+            var before = layer
+            before.shaped = false
+            importNs += drawGlxPicture(d, t, &before, layer.shot.pixmap, old)
         }
-
-        if !layer.shaped {
-            let q = clip(b, t.bounds)
-            if valid(q) { drawTexturedPart(b, q, lw, lh, yInv) }
-        } else {
-            for j in 0..(layer.count as i64) {
-                let rc = layer.rectangles[j]
-                let rx = b.x + layer.border + rc.x as i32
-                let ry = b.y + layer.border + rc.y as i32
-                let part = clip(t.bounds, Rect { x:rx, y:ry, right:rx + rc.width as i32, bottom:ry + rc.height as i32 })
-                if valid(part) { drawTexturedPart(b, part, lw, lh, yInv) }
-            }
-        }
-        glFlush()
-        let relFn = t.releaseTex
-        relFn(d, glxPix, GLX_FRONT_LEFT_EXT)
-        glXDestroyPixmap(d, glxPix)
     }
     let dtCopy = (os_clock_ns() - tCopy0 - importNs) / 1000
     if dtCopy > 0 { glxCopyUs += dtCopy }

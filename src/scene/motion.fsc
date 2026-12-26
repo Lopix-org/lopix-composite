@@ -1,0 +1,579 @@
+// How windows come, go and change their place. The server has them at their new
+// place at once. Only the picture follows, for a moment, and never in the way of
+// the pointer.
+//
+// A layer has one movement at a time: from a place and a strength to others. A
+// new one starts where the last one is. What went away stays in the scene as a
+// ghost, its last picture, which the server keeps for as long as we name it.
+import x11.api
+import x11.manager
+import control.profile
+import scene.stack
+import scene.damage
+import scene.through
+
+extern "libX11.so.6" fn XQueryPointer(d:Display,w:Xid,root:*Xid,child:*Xid,rx:*i32,ry:*i32,x:*i32,y:*i32,mask:*u32) -> i32
+
+enum Sort { Unknown, Window, Popup, Still }
+enum Change { None, Appeared, Placed, Left }
+enum Way { None, Open, Close, Rise, Sink, Minimize, Return, Place, Slide }
+
+const FULL = 65535u16
+// Pictures of what is gone or had another size. No more than this many, and no
+// more pixels than so many screens have. The one that ends first goes first.
+const MOST_KEPT = 32
+const KEPT_SCREENS = 4
+const RISE = 8 // Pixels that a menu comes from below.
+const SLIDE_PART = 6 // This part of a monitor is the way to another desktop.
+// Steps by hand come at this distance at most. After the hand let go, the last
+// one of them can still be on its way.
+const HAND_NS = 100000000i64
+// A program that moves its window all the time does it in steps of its own.
+const STREAM_NS = 60000000i64
+// News of another desktop belong to windows that came or went so long ago.
+const TURN_NS = 250000000i64
+
+struct Moves {
+    root:Xid, fx:Effects, nowNs:i64, screen:Rect,
+    outputs:[MOST_OPEN]Rect, outputCount:i64,
+    // The pointer is asked once in a batch.
+    askedNs:i64, held:bool,
+    desk:i64, turnNs:i64, dx:i32, dy:i32,
+    // Windows that were minimized, and ones that a window manager took over.
+    away:[256]Xid, awayAt:i64, handed:[64]Xid, handedAt:i64,
+    current:Xid, deskOf:Xid, layout:Xid, number:Xid, icon:Xid, states:Xid, tall:Xid, wide:Xid, managed:Xid,
+}
+
+fn readMoves(d:Display,root:Xid,m:*Moves) {
+    m.root = root
+    m.current = XInternAtom(d,"_NET_CURRENT_DESKTOP",0)
+    m.deskOf = XInternAtom(d,"_NET_WM_DESKTOP",0)
+    m.layout = XInternAtom(d,"_NET_DESKTOP_LAYOUT",0)
+    m.number = XInternAtom(d,"_NET_NUMBER_OF_DESKTOPS",0)
+    m.icon = XInternAtom(d,"_NET_WM_ICON_GEOMETRY",0)
+    m.states = XInternAtom(d,"_NET_WM_STATE",0)
+    m.tall = XInternAtom(d,"_NET_WM_STATE_MAXIMIZED_VERT",0)
+    m.wide = XInternAtom(d,"_NET_WM_STATE_MAXIMIZED_HORZ",0)
+    m.managed = XInternAtom(d,"WM_STATE",0)
+    m.desk = readWord(d,root,m.current,6)
+}
+fn fadeNs(m:*const Moves) -> i64 { return effectiveFadeMs(m.fx) as i64*1000000 }
+fn glideNs(m:*const Moves) -> i64 { return effectiveMoveMs(m.fx) as i64*1000000 }
+fn anyMoves(fx:Effects) -> bool { return effectiveFadeMs(fx)>0 || effectiveMoveMs(fx)>0 }
+
+fn note(list:*Xid,n:i64,at:*i64,w:Xid) { list[at[0]%n] = w; at[0] += 1 }
+fn takeNote(list:*Xid,n:i64,w:Xid) -> bool {
+    var found = false
+    for i in 0..n { if list[i]==w { list[i] = 0; found = true } }
+    return found
+}
+
+// Up to n words of 32 bits, how many there are.
+fn readWords(d:Display,w:Xid,atom:Xid,kind:Xid,out:*u64,n:i64) -> i64 {
+    var actual:Xid
+    var format:i32
+    var count:u64
+    var left:u64
+    var data:*u8
+    let status = XGetWindowProperty(d,w,atom,0,n,0,kind,&actual,&format,&count,&left,&data)
+    if data==null { return 0 }
+    defer XFree(data)
+    if status!=0 || actual!=kind || format!=32 { return 0 }
+    let words = data as *u64
+    var got = count as i64
+    if got>n { got = n }
+    for i in 0..got { out[i] = words[i] & 0xffffffff }
+    return got
+}
+
+// ---- Places ----
+
+fn mix(a:i32,b:i32,part:f64) -> i32 {
+    let v = a as f64+(b-a) as f64*part
+    if v<0.0 { return -((0.5-v) as i32) }
+    return (v+0.5) as i32
+}
+fn between(a:Rect,b:Rect,part:f64) -> Rect {
+    return Rect { x:mix(a.x,b.x,part),y:mix(a.y,b.y,part),right:mix(a.right,b.right,part),bottom:mix(a.bottom,b.bottom,part) }
+}
+fn shifted(r:Rect,x:i32,y:i32) -> Rect { return Rect { x:r.x+x,y:r.y+y,right:r.right+x,bottom:r.bottom+y } }
+// 96 percent of it, about the same middle.
+fn smallerBy(r:Rect) -> Rect {
+    let x = (r.right-r.x)/50
+    let y = (r.bottom-r.y)/50
+    return Rect { x:r.x+x,y:r.y+y,right:r.right-x,bottom:r.bottom-y }
+}
+fn fills(m:*const Moves,r:Rect) -> bool {
+    for i in 0..m.outputCount { if contains(r,m.outputs[i]) { return true } }
+    return false
+}
+fn outputOf(m:*const Moves,r:Rect) -> Rect {
+    let x = r.x+(r.right-r.x)/2
+    let y = r.y+(r.bottom-r.y)/2
+    for i in 0..m.outputCount {
+        let o = m.outputs[i]
+        if x>=o.x && x<o.right && y>=o.y && y<o.bottom { return o }
+    }
+    return m.screen
+}
+// Where it appears and goes. A small one keeps its size: its shadow would have
+// to be made anew for each step.
+fn nearby(l:*const Layer,m:*const Moves) -> Rect {
+    let r = smallerBy(l.home)
+    if tooSmall(l,r,m.fx) { return l.home }
+    return r
+}
+// Its button on a taskbar. Without one, a little down.
+fn iconPlace(d:Display,l:*const Layer,m:*const Moves) -> Rect {
+    let h = l.home
+    let wide = h.right-h.x
+    let high = h.bottom-h.y
+    var v:[4]u64
+    if l.client!=0 && readWords(d,l.client,m.icon,6,&v[0],4)==4 && v[2]>0 && v[3]>0 && v[2]<=32768 && v[3]<=32768 {
+        let r = Rect { x:v[0] as i32,y:v[1] as i32,right:v[0] as i32+v[2] as i32,bottom:v[1] as i32+v[3] as i32 }
+        if valid(clip(r,m.screen)) && wide>0 && high>0 {
+            // Its shape stays, so nothing looks squeezed.
+            let w = v[2] as i64
+            let k = v[3] as i64
+            var gw = k*wide as i64/high as i64
+            var gh = k
+            if gw>w { gw = w; gh = w*high as i64/wide as i64 }
+            if gw<4 { gw = 4 }
+            if gh<4 { gh = 4 }
+            let x = r.x+((w-gw)/2) as i32
+            let y = r.y+((k-gh)/2) as i32
+            return Rect { x:x,y:y,right:x+gw as i32,bottom:y+gh as i32 }
+        }
+    }
+    let s = Rect { x:h.x+wide/20,y:h.y+high/20,right:h.right-wide/20,bottom:h.bottom-high/20 }
+    return shifted(s,0,high/8)
+}
+
+// ---- What a window is, and what its owner does with it ----
+
+fn isMaximized(d:Display,l:*const Layer,m:*const Moves) -> i32 {
+    var v:[32]u64
+    beginImport(d,l.client)
+    let n = readWords(d,l.client,m.states,4,&v[0],32)
+    endImport()
+    var out:i32 = 0
+    for i in 0..n {
+        if v[i]==m.tall { out += 1 }
+        if v[i]==m.wide { out += 2 }
+    }
+    return out
+}
+fn heldNow(d:Display,m:*Moves) -> bool {
+    if m.askedNs==m.nowNs { return m.held }
+    m.askedNs = m.nowNs
+    var a:Xid
+    var b:Xid
+    var x:i32
+    var y:i32
+    var mask:u32
+    XQueryPointer(d,m.root,&a,&b,&x,&y,&x,&y,&mask)
+    m.held = (mask & 0x700)!=0
+    return m.held
+}
+
+// Whether a new place is shown by a movement. What a hand does with the pointer
+// is not: a button is down then, and the maximized state stays. A window that is
+// drawn off its maximized place starts one, which its next step ends.
+fn glides(d:Display,layers:*Stack,index:i64,from:Rect,to:Rect,m:*Moves) -> bool {
+    let l = &layers.data[index]
+    if glideNs(m)==0 || l.sort!=Sort.Window || l.plain { return false }
+    let sized = to.right-to.x!=from.right-from.x || to.bottom-to.y!=from.bottom-from.y
+    if l.placedNs!=0 && m.nowNs-l.placedNs<STREAM_NS { l.streak += 1 } else { l.streak = 0 }
+    l.placedNs = m.nowNs
+    var told = false
+    if sized && l.client!=0 {
+        let now = isMaximized(d,l,m)
+        told = now!=l.maximized
+        l.maximized = now
+    }
+    if !told {
+        if heldNow(d,m) { l.handNs = m.nowNs; l.handSized = sized; l.placedNs = 0; l.streak = 0; return false }
+        if l.handNs!=0 && m.nowNs-l.handNs<HAND_NS && sized==l.handSized { return false }
+        if l.streak>=2 { return false }
+    }
+    if fills(m,from) || fills(m,to) { return false }
+    return !covered(layers,index+1,clip(around(l.bounds,to),m.screen))
+}
+
+fn deskKnown(d:Display,l:*const Layer,m:*const Moves) -> i64 {
+    beginImport(d,l.client)
+    let n = readWord(d,l.client,m.deskOf,6)
+    endImport()
+    return n
+}
+// It was on the desktop that is no longer shown. 0xffffffff is on all of them.
+fn leftDesk(d:Display,l:*const Layer,m:*const Moves) -> bool {
+    if !turned(m) { return false }
+    let on = deskKnown(d,l,m)
+    return on>=0 && on!=m.desk && on!=0xffffffff
+}
+fn turned(m:*const Moves) -> bool { return m.turnNs!=0 && m.nowNs-m.turnNs<TURN_NS }
+fn slideBy(r:Rect,m:*const Moves,way:i32) -> Rect {
+    let o = outputOf(m,r)
+    return shifted(r,way*m.dx*(o.right-o.x)/SLIDE_PART,way*m.dy*(o.bottom-o.y)/SLIDE_PART)
+}
+
+// ---- Start, step and end ----
+
+fn startWay(l:*Layer,way:i64,from:Rect,to:Rect,strength:u16,end:u16,ns:i64,m:*const Moves) {
+    l.moving = true
+    l.way = way
+    l.fromPlace = from
+    l.toPlace = to
+    l.fromAlpha = strength
+    l.toAlpha = end
+    l.startNs = m.nowNs
+    l.lastNs = ns
+    l.bounds = from
+    l.animAlpha = strength
+}
+fn endWay(d:Display,l:*Layer) {
+    dropShot(d,&l.shot)
+    l.moving = false
+    l.way = Way.None
+    l.shade = FULL
+    l.bounds = l.home
+    l.animAlpha = FULL
+    syncMask(d,l)
+}
+// Its new place at once. One that is just appearing goes on doing so there.
+fn placeNow(d:Display,l:*Layer,m:*const Moves) {
+    if l.moving && (l.way==Way.Open || l.way==Way.Rise) {
+        dropShot(d,&l.shot)
+        let was = l.toPlace
+        l.toPlace = l.home
+        if l.way==Way.Open { l.fromPlace = nearby(l,m) }
+        else { l.fromPlace = shifted(l.home,0,l.fromPlace.y-was.y) }
+        l.bounds = l.toPlace
+        return
+    }
+    endWay(d,l)
+}
+
+// Quick at first and soft at the end. True when it is over.
+fn step(d:Display,l:*Layer,nowNs:i64) -> bool {
+    var t = 1.0
+    if l.lastNs>0 && nowNs-l.startNs<l.lastNs { t = (nowNs-l.startNs) as f64/l.lastNs as f64 }
+    if t<0.0 { t = 0.0 }
+    let rest = 1.0-t
+    let way = 1.0-rest*rest*rest
+    l.bounds = between(l.fromPlace,l.toPlace,way)
+    // What goes away can be followed on its way.
+    var part = way
+    if l.toAlpha<l.fromAlpha { part = t }
+    l.animAlpha = mix(l.fromAlpha as i32,l.toAlpha as i32,part) as u16
+    l.shotAlpha = (rest*rest*65535.0) as u16
+    l.shade = FULL
+    if (l.way==Way.Minimize || l.way==Way.Return) && l.wide>0 {
+        // The shadow has gone before the window is too small for it.
+        var s = ((l.bounds.right-l.bounds.x) as f64/l.wide as f64-0.3)/0.7
+        if s<0.0 { s = 0.0 }
+        if s>1.0 { s = 1.0 }
+        l.shade = (s*65535.0) as u16
+    }
+    return t>=1.0
+}
+
+fn hasActiveAnim(layers:*const Stack) -> bool {
+    for i in 0..layers.len { if layers.data[i].moving { return true } }
+    return false
+}
+var fadeFrames:i64 = 0
+var moveFrames:i64 = 0
+
+fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
+    var fades = false
+    var glide = false
+    var i:i64 = 0
+    while i<layers.len {
+        let l = &layers.data[i]
+        if !l.moving { i += 1 continue }
+        let old = layerBounds(l,fx)
+        let over = step(d,l,nowNs)
+        if l.fromAlpha!=l.toAlpha { fades = true }
+        if !sameRect(l.fromPlace,l.toPlace) { glide = true }
+        if over {
+            if l.ghost {
+                add(dirty,old)
+                removeGhost(d,layers,i)
+                continue
+            }
+            endWay(d,l)
+        } else { syncMask(d,l) }
+        let next = layerBounds(l,fx)
+        add(dirty,next)
+        exposeOld(dirty,old,next)
+        i += 1
+    }
+    if fades { fadeFrames += 1 }
+    if glide { moveFrames += 1 }
+}
+
+// Effects were switched off.
+fn snapAnims(d:Display,layers:*Stack) {
+    var i:i64 = 0
+    while i<layers.len {
+        if layers.data[i].ghost { removeGhost(d,layers,i) continue }
+        if layers.data[i].moving { endWay(d,&layers.data[i]) }
+        i += 1
+    }
+}
+
+fn removeGhost(d:Display,layers:*Stack,index:i64) {
+    let l = &layers.data[index]
+    unhear(d,l)
+    removeLayer(d,layers,index)
+}
+// Nothing is to wake us for a window that is out of sight.
+fn unhear(d:Display,l:*Layer) {
+    if !l.heard { return }
+    l.heard = false
+    beginImport(d,l.client)
+    XSelectInput(d,l.client,0)
+    readWord(d,l.client,1,0)
+    endImport()
+}
+// A window manager took this window into a frame.
+fn handOver(d:Display,layers:*Stack,w:Xid,m:*Moves) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.window!=w && !(l.ghost && l.was==w) { continue }
+        l.reparented = true
+        note(&m.handed[0],64,&m.handedAt,w)
+        if l.ghost { l.startNs = 0; l.lastNs = 0; l.moving = true }
+        return
+    }
+}
+
+// ---- After the scene was read again ----
+
+fn comes(d:Display,layers:*Stack,index:i64,m:*Moves) {
+    let l = &layers.data[index]
+    let resumed = l.resumed
+    let from = l.bounds
+    let strength = l.animAlpha
+    l.resumed = false
+    unhear(d,l)
+    let minimized = takeNote(&m.away[0],256,l.window)
+    let taken = l.client!=0 && takeNote(&m.handed[0],64,l.client)
+    endWay(d,l)
+    if !anyMoves(m.fx) || taken || l.plain || l.sort==Sort.Still { return }
+    // The window manager has ended, and its frame around this one with it.
+    for i in 0..layers.len {
+        let g = &layers.data[i]
+        if g.client!=l.window || i==index { continue }
+        if g.ghost { g.dropped = true }
+        return
+    }
+    if fills(m,l.home) {
+        if l.sort==Sort.Popup && !l.rectangularRGB && fadeNs(m)>0 { startWay(l,Way.Rise,l.home,l.home,0,FULL,fadeNs(m),m) }
+        return
+    }
+    if covered(layers,index+1,clip(l.home,m.screen)) { return }
+    if l.sort==Sort.Popup {
+        if fadeNs(m)==0 { return }
+        if resumed { startWay(l,Way.Rise,l.home,l.home,strength,FULL,fadeNs(m)*2/3,m) return }
+        startWay(l,Way.Rise,shifted(l.home,0,RISE),l.home,0,FULL,fadeNs(m)*2/3,m)
+        return
+    }
+    var ns = glideNs(m)
+    if resumed {
+        if ns==0 { ns = fadeNs(m) }
+        startWay(l,Way.Return,from,l.home,strength,FULL,ns,m)
+        return
+    }
+    if ns>0 && l.client!=0 && turned(m) && deskKnown(d,l,m)==m.desk {
+        startWay(l,Way.Slide,slideBy(l.home,m,1),l.home,0,FULL,ns,m)
+        return
+    }
+    if minimized {
+        if ns>0 { startWay(l,Way.Return,iconPlace(d,l,m),l.home,0,FULL,ns,m) }
+        return
+    }
+    if fadeNs(m)>0 { startWay(l,Way.Open,nearby(l,m),l.home,0,FULL,fadeNs(m),m) }
+}
+
+fn standsAlone(layers:*const Stack,client:Xid) -> bool {
+    if client==0 { return false }
+    for i in 0..layers.len { if layers.data[i].window==client { return true } }
+    return false
+}
+// What is known now of a window that went. False when nothing shall be seen.
+fn goes(d:Display,l:*Layer,m:*Moves) -> bool {
+    if l.sort==Sort.Popup {
+        if fadeNs(m)==0 { return false }
+        startWay(l,Way.Sink,l.bounds,l.bounds,l.animAlpha,0,fadeNs(m)*2/3,m)
+        return true
+    }
+    if l.client!=0 {
+        beginImport(d,l.client)
+        if !l.heard && !l.followed && l.client!=l.was { XSelectInput(d,l.client,4194304); l.heard = true }
+        let state = readWord(d,l.client,m.managed,0)
+        endImport()
+        let there = !vanished
+        if !there { l.heard = false }
+        if there && leftDesk(d,l,m) {
+            if glideNs(m)==0 { return false }
+            startWay(l,Way.Slide,l.bounds,slideBy(l.bounds,m,-1),l.animAlpha,0,glideNs(m),m)
+            return true
+        }
+        if there && state==3 {
+            note(&m.away[0],256,&m.awayAt,l.was)
+            if glideNs(m)==0 { return false }
+            startWay(l,Way.Minimize,l.bounds,iconPlace(d,l,m),l.animAlpha,0,glideNs(m),m)
+            return true
+        }
+    }
+    if fadeNs(m)==0 { return false }
+    var to = l.bounds
+    if !tooSmall(l,smallerBy(to),m.fx) { to = smallerBy(to) }
+    startWay(l,Way.Close,l.bounds,to,l.animAlpha,0,fadeNs(m),m)
+    return true
+}
+
+// Decides about everything that rebuild found.
+fn settleMoves(d:Display,layers:*Stack,atoms:*const AskAtoms,first:bool,m:*Moves) {
+    let on = anyMoves(m.fx)
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if on && !l.asked && !l.ghost {
+            ask(d,l,atoms,false)
+            if l.client!=0 { l.maximized = isMaximized(d,l,m) }
+        }
+    }
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.change==Change.Appeared {
+            if first { endWay(d,l) } else { comes(d,layers,i,m) }
+        } else if l.change==Change.Placed {
+            let from = l.bounds
+            if glides(d,layers,i,l.before,l.home,m) { startWay(l,Way.Place,from,l.home,l.animAlpha,FULL,glideNs(m),m) }
+            else { placeNow(d,l,m) }
+        } else if l.change==Change.Left {
+            l.dropped = l.dropped || l.sort==Sort.Still || l.sort==Sort.Unknown || fills(m,l.home) || standsAlone(layers,l.client) ||
+                covered(layers,i+1,clip(l.bounds,m.screen)) || !goes(d,l,m)
+        }
+        if !l.ghost { l.change = Change.None }
+    }
+    var i:i64 = 0
+    while i<layers.len {
+        let l = &layers.data[i]
+        l.change = Change.None
+        if l.dropped { removeGhost(d,layers,i) } else { i += 1 }
+    }
+    keepFew(d,layers,m)
+}
+
+// Moves that did not need another look at the scene.
+fn settlePlaces(d:Display,layers:*Stack,m:*Moves) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if !valid(l.destination) { continue }
+        let from = l.home
+        l.home = l.destination
+        if glides(d,layers,i,from,l.home,m) {
+            l.destination = Rect {}
+            startWay(l,Way.Place,l.bounds,l.home,l.animAlpha,FULL,glideNs(m),m)
+        } else if l.moving {
+            let shown = l.bounds
+            placeNow(d,l,m)
+            // The old place is still what is on the screen.
+            l.bounds = shown
+        }
+    }
+}
+
+// The owner of a ghost says more about it, or the desktop is another one now.
+fn hearAgain(d:Display,layers:*Stack,client:Xid,m:*Moves) {
+    var i:i64 = 0
+    while i<layers.len {
+        let l = &layers.data[i]
+        if l.ghost && (l.way==Way.Close || (client==0 && l.way==Way.Minimize)) && l.client!=0 && (client==0 || l.client==client) {
+            beginImport(d,l.client)
+            let state = readWord(d,l.client,m.managed,0)
+            endImport()
+            let left = !vanished && leftDesk(d,l,m)
+            if (left || (state==3 && l.way==Way.Close)) && !goes(d,l,m) {
+                l.startNs = 0 // Over with the next step.
+                l.lastNs = 0
+            }
+        } else if client==0 && !l.ghost && l.moving && (l.way==Way.Open || l.way==Way.Return) && l.client!=0 &&
+                  l.animAlpha<20000 && glideNs(m)>0 && deskKnown(d,l,m)==m.desk {
+            startWay(l,Way.Slide,slideBy(l.home,m,1),l.home,l.animAlpha,FULL,glideNs(m),m)
+        }
+        i += 1
+    }
+}
+
+struct Spot { column:i64, row:i64 }
+fn spotOf(at:i64,v:*const u64,n:i64,count:i64) -> Spot {
+    // _NET_DESKTOP_LAYOUT: orientation, columns, rows and the first corner.
+    if n<3 { return Spot { column:at } }
+    var columns = v[1] as i64
+    var rows = v[2] as i64
+    if columns==0 && rows==0 { return Spot { column:at } }
+    if columns==0 { columns = (count+rows-1)/rows }
+    if rows==0 { rows = (count+columns-1)/columns }
+    if columns<1 { columns = 1 }
+    if rows<1 { rows = 1 }
+    var s = Spot { column:at%columns,row:at/columns }
+    if v[0]==1 { s = Spot { column:at/rows,row:at%rows } }
+    if n>3 && (v[3]==1 || v[3]==2) { s.column = -s.column }
+    if n>3 && v[3]>=2 { s.row = -s.row }
+    return s
+}
+fn sign(n:i64) -> i32 { if n<0 { return -1 } if n>0 { return 1 } return 0 }
+
+// Another virtual desktop. True when it really is another one.
+fn turn(d:Display,m:*Moves) -> bool {
+    let now = readWord(d,m.root,m.current,6)
+    let before = m.desk
+    if now==before { return false }
+    m.desk = now
+    if now<0 || before<0 { return false }
+    var v:[4]u64
+    let n = readWords(d,m.root,m.layout,6,&v[0],4)
+    let count = readWord(d,m.root,m.number,6)
+    let a = spotOf(before,&v[0],n,count)
+    let b = spotOf(now,&v[0],n,count)
+    m.dx = sign(b.column-a.column)
+    m.dy = sign(b.row-a.row)
+    m.turnNs = m.nowNs
+    return true
+}
+
+// ---- How much is kept ----
+
+var keptMost:i64 = 0 // Bytes, the most at one time.
+fn keptPixels(l:*const Layer) -> i64 {
+    var n = l.shot.wide as i64*l.shot.high as i64
+    if l.ghost { n += l.wide as i64*l.high as i64 }
+    return n
+}
+fn keepFew(d:Display,layers:*Stack,m:*const Moves) {
+    let most = KEPT_SCREENS*size(m.screen)
+    loop {
+        var total:i64 = 0
+        var count:i64 = 0
+        var next:i64 = -1
+        for i in 0..layers.len {
+            let l = &layers.data[i]
+            let n = keptPixels(l)
+            if n==0 { continue }
+            total += n
+            count += 1
+            if next<0 || l.startNs+l.lastNs<layers.data[next].startNs+layers.data[next].lastNs { next = i }
+        }
+        if count<=MOST_KEPT && total<=most {
+            if total*4>keptMost { keptMost = total*4 }
+            return
+        }
+        let l = &layers.data[next]
+        if l.ghost { removeGhost(d,layers,next) } else { dropShot(d,&l.shot) }
+    }
+}

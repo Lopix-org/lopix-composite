@@ -276,9 +276,11 @@ fn drawAround(d:Display,overlay:Xid,back:Xid,layer:*const Layer,fx:Effects,r:Rec
     let alpha = effectiveAlpha(*layer)
     if casts(&style) {
         var source = s.shadowInk
-        if alpha!=65535 { source = ink(d,style.shadow,alpha) }
+        var strength = alpha
+        if layer.moving { strength = times(alpha,layer.shade) }
+        if strength!=65535 { source = ink(d,style.shadow,strength) }
         drawShade(d,back,s,outer,r,source)
-        if alpha!=65535 { XRenderFreePicture(d,source) }
+        if strength!=65535 { XRenderFreePicture(d,source) }
     }
     if style.ring>0 {
         var source = s.ringInk
@@ -286,7 +288,7 @@ fn drawAround(d:Display,overlay:Xid,back:Xid,layer:*const Layer,fx:Effects,r:Rec
         let side = cornerSide(&style)
         // A full corner below an opaque window leaves no seam between them.
         var mask = s.disc.picture
-        if !opaque(*layer) { mask = s.ring.picture }
+        if !opaque(*layer) || scaled(layer) { mask = s.ring.picture }
         var at:[4]Rect
         corners(outer,side,&at[0])
         for i in 0..4 { stamp(d,back,source,mask,at[i],r,(i as i32%2)*side,(i as i32/2)*side) }

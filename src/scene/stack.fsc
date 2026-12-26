@@ -1,5 +1,8 @@
 import x11.api
 import x11.manager
+import scene.damage
+import scene.through
+import scene.motion
 import std.io
 import std.os
 
@@ -26,13 +29,26 @@ struct Layer {
     // as it is now. Without blur it is solid.
     glassAsked:u16, glass:u16, pendingGlass:bool,
     shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
-    animAlpha:u16, fadeStartNs:i64, fadeActive:bool,
-    moveFrom:Rect, moveTo:Rect, moveStartNs:i64, moveActive:bool,
+    // Bounds is where it is shown, home where the server has it, wide and high
+    // the size of its picture. The rest is its movement, see scene/motion.fsc.
+    home:Rect, before:Rect, wide:i32, high:i32,
+    animAlpha:u16, shade:u16, moving:bool, way:i64, change:i64,
+    fromPlace:Rect, toPlace:Rect, fromAlpha:u16, toAlpha:u16, startNs:i64, lastNs:i64,
+    // How it looked in its last size, over the new picture while that grows.
+    shot:Shot, shotAlpha:u16,
+    // Only its last picture. Window is 0 then, and was what it was.
+    ghost:bool, was:Xid, heard:bool, dropped:bool, resumed:bool, reparented:bool,
+    sort:i64, maximized:i32, placedNs:i64, streak:i32, handNs:i64, handSized:bool,
+    // The size that the pictures are drawn in now, for the RENDER backend.
+    drawnWide:i32, drawnHigh:i32,
     blurRects:[MAX_BLUR_RECTS]Rect, blurCount:i64, pendingBlur:bool,
     // The server shows it by itself, so it has no pixmap here. See scene/through.fsc,
     // also for the rest: since when it could go, and what its program says.
     through:bool, fitNs:i64, asked:bool, asks:i64, barred:bool, override:bool, client:Xid,
+    // Its program is heard when it changes its mind.
+    followed:bool,
 }
+struct Shot { pixmap:Xid, picture:Xid, wide:i32, high:i32 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64 }
 
@@ -55,6 +71,16 @@ fn dropPixels(d:Display,l:*Layer) {
     l.pixmap = 0
 }
 
+fn dropShot(d:Display,s:*Shot) {
+    if s.picture!=0 { XRenderFreePicture(d,s.picture) }
+    if s.pixmap!=0 { XFreePixmap(d,s.pixmap) }
+    *s = Shot {}
+}
+// Drawn in another size than its picture has.
+fn scaled(l:*const Layer) -> bool {
+    return l.wide!=0 && (l.bounds.right-l.bounds.x!=l.wide || l.bounds.bottom-l.bounds.y!=l.high)
+}
+
 fn removeLayer(d:Display,layers:*Stack,index:i64) {
     releaseLayer(d,layers.data[index])
     layers.len -= 1
@@ -68,6 +94,8 @@ fn releaseLayer(d:Display,layer:Layer) {
     if layer.mask!=0 { XRenderFreePicture(d,layer.mask) }
     if layer.picture!=0 { XRenderFreePicture(d,layer.picture) }
     if layer.pixmap!=0 { XFreePixmap(d,layer.pixmap) }
+    var shot = layer.shot
+    dropShot(d,&shot)
 }
 
 fn clear(d:Display,layers:*Stack) {
@@ -249,7 +277,7 @@ fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     return changed
 }
 
-fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,fadeMs:i32,nowNs:i64) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool) -> bool {
     XGrabServer(d)
     defer XUngrabServer(d)
     var parent:Xid
@@ -262,7 +290,9 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     defer releaseShapes(&next)
     // Open addressing, at most half full. Zero denotes an empty slot.
     var prior:[8192]i64
+    var place:[LIMIT]i64 // Where the old layers are now, from 1.
     for i in 0..layers.len {
+        if layers.data[i].window==0 { continue }
         var k = slot(layers.data[i].window)
         while prior[k]!=0 { k = (k+1)%8192 }
         prior[k] = i+1
@@ -284,7 +314,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         if prior[k]!=0 {
             let index = prior[k]-1
             known = index
-            let b = layers.data[index].bounds
+            let b = layers.data[index].home
             if !layers.data[index].stale && b.right-b.x==r.right-r.x && b.bottom-b.y==r.bottom-r.y {
                 layer = layers.data[index]
                 layers.data[index] = Layer {}
@@ -320,27 +350,35 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             layer.pendingStyle = true
             layer.pendingGlass = true
             layer.glass = 65535
-            if known>=0 && !layer.plain {
+            layer.wide = r.right-r.x
+            layer.high = r.bottom-r.y
+            layer.animAlpha = 65535
+            layer.shade = 65535
+            if known>=0 {
                 // Another size or another place in the stack. It was here
                 // before, so it does not appear again.
-                layer.animAlpha = layers.data[known].animAlpha
-                layer.fadeStartNs = layers.data[known].fadeStartNs
-                layer.fadeActive = layers.data[known].fadeActive
-            } else if fadeMs>0 && !layer.plain {
-                layer.animAlpha = 0
-                layer.fadeStartNs = nowNs
-                layer.fadeActive = true
+                carry(&layer,&layers.data[known],keep)
             } else {
-                layer.animAlpha = 65535
-                layer.fadeActive = false
+                layer.change = Change.Appeared
+                for j in 0..layers.len {
+                    let g = &layers.data[j]
+                    if !g.ghost || g.was!=w { continue }
+                    layer.resumed = true
+                    layer.bounds = g.bounds
+                    layer.animAlpha = g.animAlpha
+                    layer.heard = g.heard
+                    layer.client = g.client
+                    g.ghost = false
+                }
             }
         }
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
         layer.below = 0
         if i>0 { layer.below = children[i-1] }
-        layer.bounds = r
-        if isNew { layer.moveActive = false }
+        if known>=0 && !sameRect(layer.home,r) { layer.change = Change.Placed; layer.before = layer.home }
+        layer.home = r
+        if layer.change==Change.None && !layer.moving { layer.bounds = r }
         // GetProperty is a round trip, so errors from naming have arrived
         // before we reference the pixmap in any dependent requests.
         let alpha = readAlpha(d,w,opacity)
@@ -370,12 +408,75 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         layer.destination = Rect {}
         next.data[next.len] = layer
         next.len += 1
+        if known>=0 { place[known] = next.len }
+    }
+    var ghosts:[MOST_KEPT]Layer
+    var above:[MOST_KEPT]i64
+    var count2:i64 = 0
+    var highest:i64 = 0
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if place[i]>highest { highest = place[i] }
+        if !l.ghost && (!keep || l.window==0 || place[i]!=0 || l.reparented || l.picture==0 || l.plain || l.full) { continue }
+        if count2==MOST_KEPT || next.len+count2==LIMIT { break }
+        if !l.ghost {
+            l.ghost = true
+            l.was = l.window
+            l.window = 0
+            l.change = Change.Left
+            l.damaged = false
+            XDamageDestroy(d,l.damage)
+            l.damage = 0
+            l.destination = Rect {}
+        }
+        // Above everything that was below it.
+        ghosts[count2] = *l
+        above[count2] = highest
+        count2 += 1
+        layers.data[i] = Layer {}
     }
     clear(d,layers)
-    for i in 0..next.len { layers.data[i] = next.data[i] }
-    layers.len = next.len
+    var g:i64 = 0
+    for i in 0..next.len+1 {
+        while g<count2 && above[g]==i { layers.data[layers.len] = ghosts[g]; layers.len += 1; g += 1 }
+        if i<next.len { layers.data[layers.len] = next.data[i]; layers.len += 1 }
+    }
     next.len = 0
     return true
+}
+
+// The same window with a new picture.
+fn carry(to:*Layer,from:*Layer,keep:bool) {
+    to.home = from.home
+    to.bounds = from.bounds
+    to.animAlpha = from.animAlpha
+    to.shade = from.shade
+    to.moving = from.moving
+    to.way = from.way
+    to.fromPlace = from.fromPlace
+    to.toPlace = from.toPlace
+    to.fromAlpha = from.fromAlpha
+    to.toAlpha = from.toAlpha
+    to.startNs = from.startNs
+    to.lastNs = from.lastNs
+    to.shotAlpha = from.shotAlpha
+    to.placedNs = from.placedNs
+    to.streak = from.streak
+    to.handNs = from.handNs
+    to.handSized = from.handSized
+    to.maximized = from.maximized
+    if from.client!=0 {
+        to.asked = from.asked
+        to.asks = from.asks
+        to.barred = from.barred
+        to.client = from.client
+        to.followed = from.followed
+        to.sort = from.sort
+    }
+    if !keep || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
+    to.shot = Shot { pixmap:from.pixmap,picture:from.picture,wide:from.wide,high:from.high }
+    from.pixmap = 0
+    from.picture = 0
 }
 
 fn readShape(d:Display,l:*Layer) -> bool {

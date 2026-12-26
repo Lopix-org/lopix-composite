@@ -99,7 +99,7 @@ fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects) -> bool {
         if i<0 { continue }
         let l = &layers.data[i]
         if !there { removeLayer(d,layers,i) changed = true continue }
-        if a.border!=0 || (!l.moveActive && !sameRect(r,l.bounds)) { changed = true }
+        if a.border!=0 || !sameRect(r,l.home) { changed = true }
         // Redirected this way it has a pixmap again and is still on the screen.
         XCompositeRedirectWindow(d,l.window,0)
         l.pixmap = XCompositeNameWindowPixmap(d,l.window)

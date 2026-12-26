@@ -5,6 +5,7 @@ import scene.damage
 import render.skin
 import render.behind
 import render.blur
+import render.sized
 import std.os
 
 struct Target { overlay:Xid, front:Xid, back:Xid, buffer:Xid, blur:Blur, blurFmt:*u8, depth:u32, bounds:Rect, backdrop:Color,
@@ -53,8 +54,8 @@ fn drawBlurRegions(d:Display,t:*Target,layers:*Stack,index:i64,r:Rect,shown:Rect
     var count:i64 = 0
     for j in 0..l.blurCount { count += blurParts(l,j,fx,&parts[count]) }
     var kept = findBackdrop(l.window)
-    if kept!=null && (kept.picture==0 || l.animAlpha!=65535) { kept = null }
-    var whole = l.animAlpha==65535
+    if kept!=null && (kept.picture==0 || l.animAlpha!=65535 || l.moving) { kept = null }
+    var whole = l.animAlpha==65535 && !l.moving
     for j in 0..count {
         let q = clip(parts[j],needed)
         if !valid(q) { continue }
@@ -111,39 +112,32 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     }
     let bl = blurEnabled(fx)
     for i in first..layers.len {
-        let layer = layers.data[i]
-        if layer.picture==0 { continue }
-        let b = layer.bounds
+        let l = &layers.data[i]
+        if l.picture==0 { continue }
+        fitPicture(d,l)
+        let layer = *l
         let ea = effectiveAlpha(layer)
+        if ea==0 { continue }
         var skin:*Skin = null
-        if ea!=0 && dressed(&layer,fx) && valid(clip(footprint(&layer,b,fx),r)) {
+        if dressed(&layer,fx) && valid(clip(footprint(&layer,layer.bounds,fx),r)) {
             skin = drawAround(d,t.overlay,t.back,&layer,fx,r)
         }
-        if ea!=0 && bl && layer.blurCount>0 {
-            drawBlurRegions(d,t,layers,i,r,shown,fx)
-        }
-        let q = clip(b,r)
-        if ea!=0 && valid(q) {
-            if skin!=null {
-                var rest:[3]Rect
-                let n = drawRound(d,t.back,skin,&layer,r,&rest[0])
-                for j in 0..n {
-                    let part = clip(q,rest[j])
-                    if valid(part) { blend(d,t,layers,i,part,fx) }
-                }
-                continue
-            }
-            if !layer.shaped { blend(d,t,layers,i,q,fx) continue }
-            // SHAPE coordinates start inside the border. The named pixmap
-            // starts at the outside edge. Server region bands are disjoint.
-            for j in 0..(layer.count as i64) {
-                let a = layer.rectangles[j]
-                let x = b.x+layer.border+a.x as i32
-                let y = b.y+layer.border+a.y as i32
-                let part = clip(q,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 })
-                if valid(part) { blend(d,t,layers,i,part,fx) }
-            }
-        }
+        if bl && layer.blurCount>0 { drawBlurRegions(d,t,layers,i,r,shown,fx) }
+        if !valid(clip(layer.bounds,r)) { continue }
+        drawOwn(d,t,layers,i,&layer,skin,r,fx)
+        if layer.shot.picture==0 || !layer.moving { continue }
+        // How it was before, less and less of it.
+        var old = layer
+        old.picture = layer.shot.picture
+        old.wide = layer.shot.wide
+        old.high = layer.shot.high
+        old.shaped = false
+        old.animAlpha = times(layer.animAlpha,layer.shotAlpha)
+        old.mask = 0
+        old.maskAlpha = 65535
+        syncMask(d,&old)
+        if old.maskAlpha!=0 { drawOwn(d,t,layers,i,&old,skin,r,fx) }
+        if old.mask!=0 { XRenderFreePicture(d,old.mask) }
     }
     if t.hold { return }
     XRenderComposite(d,1,t.back,0,t.front,shown.x,shown.y,0,0,shown.x,shown.y,(shown.right-shown.x) as u32,(shown.bottom-shown.y) as u32)
@@ -151,10 +145,34 @@ fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     if dtP > 0 { copyUs += dtP }
 }
 
-fn blend(d:Display,t:*Target,layers:*const Stack,index:i64,area:Rect,fx:Effects) {
-    let layer = &layers.data[index]
+// The window itself, without what is around it.
+fn drawOwn(d:Display,t:*Target,layers:*const Stack,index:i64,layer:*const Layer,skin:*const Skin,r:Rect,fx:Effects) {
+    let q = clip(layer.bounds,r)
+    if skin!=null {
+        var rest:[3]Rect
+        let n = drawRound(d,t.back,skin,layer,r,&rest[0])
+        for j in 0..n {
+            let part = clip(q,rest[j])
+            if valid(part) { blend(d,t,layers,index,layer,part,fx) }
+        }
+        return
+    }
+    if !layer.shaped { blend(d,t,layers,index,layer,q,fx) return }
+    // SHAPE coordinates start inside the border. The named pixmap
+    // starts at the outside edge. Server region bands are disjoint.
+    for j in 0..(layer.count as i64) {
+        let a = layer.rectangles[j]
+        let x = layer.border+a.x as i32
+        let y = layer.border+a.y as i32
+        let part = clip(q,shownAt(layer,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 }))
+        if valid(part) { blend(d,t,layers,index,layer,part,fx) }
+    }
+}
+
+fn blend(d:Display,t:*Target,layers:*const Stack,index:i64,layer:*const Layer,area:Rect,fx:Effects) {
     var op:i32 = 3
-    if opaque(*layer) { op = 1 }
+    // The edge of a picture in another size covers its pixels only in part.
+    if opaque(*layer) && !scaled(layer) { op = 1 }
     var parts:[4]Rect
     let n = without(area,hiddenPart(layers,index+1,area,fx),&parts[0])
     for k in 0..n {
