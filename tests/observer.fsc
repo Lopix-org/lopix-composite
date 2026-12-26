@@ -719,13 +719,61 @@ fn mark(n:*i64,kind:*const u8) -> bool {
     var byte:u8
     return read(0,&byte,1)==1
 }
-// A window that nobody sees comes and goes, and with that all is painted again.
-// So the first picture does not depend on what was taken for changed.
+// A transparent full-screen layer forces a full composition even when
+// offscreen structure changes can be skipped. No opaque shortcuts above it.
 fn again(d:Display,root:Xid) -> bool {
-    let id = popup(d,root,-90,-90,9,9,0)
+    let id = clear32(d,root)
+    if id==0 { return false }
     XMapWindow(d,id)
     defer XDestroyWindow(d,id)
     return settled(d,root,false)
+}
+
+fn compareFull(d:Display,root:Xid,n:*i64) -> bool {
+    if !mark(n,"before full") { return false }
+    for i in 0..WIDE*HIGH { full[i] = seen[i] }
+    if !again(d,root) || !mark(n,"repaint") { return false }
+    let wrong = unlike(&full[0],&seen[0])
+    if wrong!=0 { io_print("pixels differing from full composition=") io_print_i64(wrong) io_println("") return false }
+    // Wait for the veil to leave before counting the next repair.
+    return settled(d,root,false)
+}
+
+fn structuralPictures(d:Display,root:Xid,n:*i64) -> bool {
+    let w = popup(d,root,100,100,180,112,0x1040f0)
+    let a = glass(d,root,245,125,144,104,0x339970)
+    let b = glass(d,root,290,160,90,85,0x805030)
+    put(d,w,"_LOPIX_WINDOW_STYLE_V1",[12u64,1,0x80a0ff,0,6,14,153,2,8,102][..])
+    XMapWindow(d,w)
+    XMapWindow(d,a)
+    XMapWindow(d,b)
+    if !settled(d,root,false) { return false }
+    for width in [221,141] {
+        if !mark(n,"before local") { return false }
+        XResizeWindow(d,w,width as u32,112)
+        if !settled(d,root,true) || !mark(n,"local repair") || !compareFull(d,root,n) { return false }
+    }
+    // Opacity and blur on a reused sibling may still be queued at the
+    // 256-event boundary. Remapping and restacking must agree too.
+    XGrabServer(d)
+    XResizeWindow(d,w,200,132)
+    for i in 0..260 { put(d,a,"_TEST_FILL",[i as u64][..]) }
+    put(d,a,"_NET_WM_WINDOW_OPACITY",[0x80808080u64][..])
+    put(d,a,"_LOPIX_BLUR_REGION_V1",[12u64,7,86,55][..])
+    XUngrabServer(d)
+    if !settled(d,root,true) || !compareFull(d,root,n) { return false }
+    XRaiseWindow(d,w)
+    if !settled(d,root,true) || !compareFull(d,root,n) { return false }
+    XGrabServer(d)
+    XUnmapWindow(d,w)
+    XResizeWindow(d,w,118,80)
+    XMapWindow(d,w)
+    XDestroyWindow(d,a)
+    XUngrabServer(d)
+    if !settled(d,root,true) || !compareFull(d,root,n) { return false }
+    XDestroyWindow(d,b)
+    XDestroyWindow(d,w)
+    return true
 }
 fn split(d:Display,root:Xid) -> i64 {
     let scenes = [
@@ -755,6 +803,7 @@ fn split(d:Display,root:Xid) -> i64 {
         Scene { name:"half opacity",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Faint,to:99,split:true },
     ]
     var n:i64 = 0
+    if !structuralPictures(d,root,&n) { return 66 }
     for s in scenes {
         for pass in 0..3 {
             var cover:Sheet

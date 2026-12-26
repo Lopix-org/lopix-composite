@@ -1425,6 +1425,7 @@ fn splits() -> bool {
     var before:i64 = 0
     var parts:i64 = 0
     var wholes:i64 = 0
+    var startPixels:i64 = 0
     for n in 1..400 {
         var name:[32]u8
         snprintf(&name,32,"at %d ",n as i32,0,0)
@@ -1443,6 +1444,15 @@ fn splits() -> bool {
         if direct<0 { return false }
         let made = direct-before
         before = direct
+        if strstr(found,"before ")!=null { startPixels = count(" pixels=") }
+        if strstr(found,"local repair")!=null {
+            let cost = count(" pixels=")-startPixels
+            if startPixels<0 || cost<=0 || cost>=640*480 { io_print("local pixels=") io_print_i64(cost) io_println("") return false }
+        }
+        if strstr(found,"repaint")!=null && (startPixels<0 || count(" pixels=")-startPixels<640*480) {
+            io_println("full comparison did not repaint the whole screen")
+            return false
+        }
         if strstr(found,"split")!=null {
             parts += 1
             if made<=0 { io_print(&name) io_println("the plain part was not copied from its window") return false }

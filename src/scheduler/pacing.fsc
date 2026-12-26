@@ -4,6 +4,7 @@ import x11.api
 import x11.manager
 import scene.stack
 import scene.damage
+import scene.revision
 import scene.through
 import scene.motion
 import scene.solid
@@ -527,6 +528,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var lost = false
         var other = false
         var outputs = false
+        var uncertainTree = structural
         while batch<256 && XPending(d)>0 {
             var e:Event
             XNextEvent(d,&e)
@@ -575,6 +577,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
+                uncertainTree = true
                 invalidate(&layers,&e)
                 structural = true
             } else if outputBase>0 && (e.kind==outputBase || e.kind==outputBase+1) {
@@ -589,6 +592,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if e.kind==17 || e.kind==18 || e.kind==21 || e.kind==22 {
                     invalidate(&layers,&e)
                 }
+                if e.kind==21 { uncertainTree = true }
                 // tail begins with the new parent.
                 if e.kind==21 && e.tail[0]!=root { handOver(d,&layers,e.detail,&m) }
                 structural = true
@@ -632,14 +636,18 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if structural {
             // What is open already does not appear: at a start it only gets
             // another painter, and must not let through what is below.
-            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx)) { return 1 }
+            dirty.screen = target.bounds
+            var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded || incremental ||
+                otherwise || other || past.count!=0 || past.busy || frames==0 }
+            let failed = errors+staleWindows
+            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx),&revision) { return 1 }
             settleMoves(d,&layers,&atoms,rebuilds==0,&m)
             settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx)
             rebuilds += 1
             filled = markFull(&layers,&pacer)
             structural = false
-            dirty = Repairs { screen:target.bounds }
-            add(&dirty,target.bounds)
+            if errors+staleWindows!=failed { revision.whole = true }
+            repairRevision(&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
         let steps = hasActiveAnim(&layers)

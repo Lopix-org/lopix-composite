@@ -2,6 +2,7 @@ import x11.api
 import x11.manager
 import x11.queries
 import scene.damage
+import scene.revision
 import scene.through
 import scene.motion
 import std.io
@@ -303,7 +304,7 @@ fn planChildren(children:[]const Xid,overlay:Xid,floor:Xid,prior:*const i64,laye
 // The scene that is being read. It is too large to be made anew each time, so its
 // places are written before they are read, and only the first len of them count.
 var reading:Stack
-fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool) -> bool {
+fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool,v:*Revision) -> bool {
     // All that needs no answer comes first: nobody else is served after the grab.
     reading.len = 0
     defer { releaseShapes(&reading) reading.len = 0 }
@@ -313,6 +314,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     var prior:[8192]i64
     var place:[LIMIT]i64 // Where the old layers are now, from 1.
     for i in 0..layers.len {
+        if uncertain(&layers.data[i]) { v.whole = true }
         if layers.data[i].window==0 { continue }
         var k = slot(layers.data[i].window)
         while prior[k]!=0 { k = (k+1)%8192 }
@@ -346,17 +348,19 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         let r = Rect { x:a.x,y:a.y,right:a.x+a.width+2*a.border,bottom:a.y+a.height+2*a.border }
         var layer:Layer
         let known = a.prior
-        if a.properties {
-            let old = &layers.data[known]
-            if old.wide==r.right-r.x && old.high==r.bottom-r.y && old.border==a.border && old.visualId==a.visual {
-                layer = *old
-                *old = Layer {}
-            }
+        var old:*Layer
+        if known>=0 { old = &layers.data[known] }
+        let reuse = a.properties && old.wide==r.right-r.x && old.high==r.bottom-r.y &&
+            old.border==a.border && old.visualId==a.visual
+        matchWindow(v,w,known,old,r,reuse)
+        if reuse {
+            layer = *old
+            *old = Layer {}
         }
         var fmt:*u8
         if layer.window==0 {
             fmt = formatFor(d,a.visual)
-            if fmt==null { continue }
+            if fmt==null { v.whole = true continue }
             XSelectInput(d,w,4194304)
             layer.window = w
             layer.border = a.border
@@ -391,25 +395,33 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             // reference the new pixmap. Keep the old layer intact until
             // its replacement (including Damage and picture) has succeeded.
             layer.alpha = readAlpha(d,w,opacity)
-            if vanished {
-                if nameFailed { layer.pixmap = 0 }
-                releaseLayer(d,layer)
-                continue
-            }
-            let beforeErrors = errors
-            if !layer.through {
+            if nameFailed { layer.pixmap = 0 }
+            if !vanished && layer.pixmap!=0 {
                 let ti1 = os_clock_ns()
                 layer.damage = XDamageCreate(d,layer.pixmap,3)
                 layer.picture = XRenderCreatePicture(d,layer.pixmap,fmt,0,null)
                 let dtImp1 = (os_clock_ns() - ti1) / 1000
                 if dtImp1 > 0 { importUs += dtImp1 }
             }
-            readBlurRegion(d,w,blurAtom,&layer)
-            if errors!=beforeErrors || (!layer.through && (layer.damage==0 || layer.picture==0)) {
+            if !vanished { readBlurRegion(d,w,blurAtom,&layer) }
+            if damageFailed { layer.damage = 0 }
+            if pictureFailed { layer.picture = 0 }
+            if vanished || (!layer.through && (layer.damage==0 || layer.picture==0)) {
                 releaseLayer(d,layer)
-                return false
+                v.whole = true
+                // A vanished child is gone. On an allocation failure keep
+                // the last valid picture until the next structural retry.
+                if !vanished && old!=null && old.picture!=0 && !old.reparented {
+                    old.stale = true
+                    old.below = 0
+                    if i>0 { old.below = children[i-1] }
+                    reading.data[reading.len] = *old
+                    *old = Layer {}
+                    reading.len += 1
+                    place[known] = reading.len
+                }
+                continue
             }
-            if vanished { releaseLayer(d,layer) continue }
             if known>=0 {
                 // Another size or another place in the stack. It was here
                 // before, so it does not appear again.
@@ -428,8 +440,8 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
                 }
             }
         } else {
+            if setBlurRegion(&layer,&a.words[0],a.count) || layer.alpha!=a.alpha { v.whole = true }
             layer.alpha = a.alpha
-            setBlurRegion(&layer,&a.words[0],a.count)
         }
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
@@ -456,6 +468,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     for i in 0..layers.len {
         let l = &layers.data[i]
         if place[i]>highest { highest = place[i] }
+        if place[i]==0 && l.window!=0 { changedWindow(v,l.window,l) }
         if !l.ghost && (!keep || l.window==0 || place[i]!=0 || l.reparented || l.picture==0 || l.plain || l.full) { continue }
         if count2==MOST_KEPT || reading.len+count2==LIMIT { break }
         if !l.ghost {

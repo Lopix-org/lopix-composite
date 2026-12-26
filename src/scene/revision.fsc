@@ -1,0 +1,53 @@
+// Only a single insertion, removal or replacement in an otherwise identical
+// visible stack may use a local repair. Raw predecessors still come from the
+// entire root tree. Compare actual property replies as well as pending events.
+import x11.api
+import scene.stack
+import scene.damage
+import scene.through
+import control.profile
+
+struct Revision { whole:bool, previous:i64, changed:Xid, old:Rect, fx:Effects }
+
+fn changedWindow(v:*Revision,w:Xid,old:*const Layer) {
+    if v.whole { return }
+    if v.changed!=0 { v.whole = true return }
+    v.changed = w
+    if old!=null { v.old = layerBounds(old,v.fx) }
+}
+
+// index is the old position, -1 for a window just mapped. A restack
+// reverses at least one pair of surviving windows.
+fn matchWindow(v:*Revision,w:Xid,index:i64,old:*const Layer,r:Rect,reused:bool) {
+    if v.whole { return }
+    if index>=0 {
+        if index+1<=v.previous { v.whole = true return }
+        v.previous = index+1
+        if reused && sameRect(old.home,r) { return }
+    }
+    changedWindow(v,w,old)
+}
+
+fn uncertain(l:*const Layer) -> bool {
+    return l.ghost || l.moving || l.through || l.reparented || l.shaped || l.picture==0 ||
+        l.pendingStyle || l.pendingGlass || l.pendingBlur || l.pendingAlpha || l.pendingSolid
+}
+
+// After motion, opacity claims and full-output status have settled. Keep
+// exposures and other pending repairs. Blur expansion runs on the union.
+fn repairRevision(v:*const Revision,layers:*const Stack,p:*Repairs) {
+    if v.whole { add(p,p.screen) return }
+    var area = v.old
+    var blurs:i64 = 0
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if uncertain(l) { add(p,p.screen) return }
+        // The local renderer supplies context for two overlapping blurs.
+        if blurEnabled(v.fx) { blurs += l.blurCount }
+        if blurs>2 { add(p,p.screen) return }
+        if l.window!=v.changed { continue }
+        let now = layerBounds(l,v.fx)
+        if valid(area) { area = around(area,now) } else { area = now }
+    }
+    if valid(area) { add(p,area) }
+}

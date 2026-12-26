@@ -3,6 +3,7 @@ import x11.queries
 import process
 import control.profile
 import scene.stack
+import scene.revision
 import scene.damage
 import scene.through
 import scene.motion
@@ -122,6 +123,36 @@ fn checkChildReads() -> bool {
     let region = [1u64,2,3,4]
     return setBlurRegion(&l,&region[0],4) && l.blurCount==1 && l.blurRects[0].bottom==6 &&
         !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
+}
+
+fn checkRevision() -> bool {
+    let screen = Rect { right:1920,bottom:1080 }
+    let old = Rect { x:20,y:20,right:60,bottom:52 }
+    let next = Rect { x:20,y:20,right:61,bottom:52 }
+    var layers = Stack { len:1 }
+    let l = &layers.data[0]
+    *l = Layer { window:7,picture:8,home:old,bounds:old }
+    var p = Repairs { screen:screen }
+    var same:Revision
+    matchWindow(&same,7,0,l,old,true)
+    repairRevision(&same,&layers,&p)
+    if p.len!=0 { return false }
+    let patch = Rect { x:400,y:400,right:401,bottom:401 }
+    add(&p,patch)
+    var resized:Revision
+    matchWindow(&resized,7,0,l,next,false)
+    l.bounds = next
+    l.home = next
+    repairRevision(&resized,&layers,&p)
+    if p.len!=2 || !sameRect(p.items[0],patch) || size(p.items[1])!=1312 || !sameRect(p.items[1],next) { return false }
+    var reversed:Revision
+    matchWindow(&reversed,7,1,l,next,true)
+    matchWindow(&reversed,8,0,l,next,true)
+    if !reversed.whole { return false }
+    var q = Repairs { screen:screen }
+    l.moving = true
+    repairRevision(&resized,&layers,&q)
+    return q.len==1 && sameRect(q.items[0],screen)
 }
 
 // Exercise the real incremental path with and without queued pixmap
@@ -672,6 +703,7 @@ fn checkRefresh() -> bool {
 }
 
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }

@@ -11,13 +11,19 @@ var probing:bool = false
 var refused:bool = false
 fn recordError(d:Display,e:*Error) -> i32 {
     if probing { refused = true return 0 }
+    if importing!=0 && e.serial>=firstRequest {
+        // Failed allocations do not own an ID that can be freed. Keep
+        // reporting unexpected errors, including BadAlloc and BadMatch.
+        if e.request as i32==compositeOpcode && e.minor==6 { nameFailed = true }
+        if e.request as i32==damageOpcode && e.minor==1 { damageFailed = true }
+        if e.request as i32==renderOpcode && e.minor==4 { pictureFailed = true }
+    }
     if importing!=0 && e.resource==importing && e.serial>=firstRequest {
         // Only requests against this root child during its synchronous import.
         let shape = e.request as i32==shapeOpcode && (e.minor==5 || e.minor==6 || e.minor==8)
         let core = e.request==2 || e.request==3 || e.request==15 || e.request==20
         let name = e.request as i32==compositeOpcode && e.minor==6
         if (e.code==3 && (core || name || shape)) || (e.code==9 && e.request==14) {
-            if name { nameFailed = true }
             vanished = true
             staleWindows += 1
             return 0
@@ -40,6 +46,7 @@ fn extensions(d:Display,base:*i32) -> bool {
     var major:i32 = 0
     var minor:i32 = 0
     var unused:i32
+    XQueryExtension(d,"RENDER",&renderOpcode,base,&unused)
     XQueryExtension(d,"SHAPE",&shapeOpcode,&shapeBase,&unused)
     if XQueryExtension(d,"Composite",&compositeOpcode,base,&damageError)==0 { return false }
     if XQueryExtension(d,"DAMAGE",&damageOpcode,base,&damageError)==0 { return false }
@@ -122,11 +129,16 @@ var firstRequest:u64 = 0
 var vanished:bool = false
 var nameFailed:bool = false
 var damageOpcode:i32 = -1
+var renderOpcode:i32 = -1
+var damageFailed:bool = false
+var pictureFailed:bool = false
 
 fn beginImport(d:Display,w:Xid) {
     importing = w
     firstRequest = XNextRequest(d)
     vanished = false
     nameFailed = false
+    damageFailed = false
+    pictureFailed = false
 }
 fn endImport() { importing = 0 }
