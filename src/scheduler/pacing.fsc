@@ -53,6 +53,9 @@ extern "libXrandr.so.2" fn XRRGetScreenResourcesCurrent(d:Display,w:Xid) -> *XRR
 extern "libXrandr.so.2" fn XRRFreeScreenResources(res:*XRRScreenResources)
 extern "libXrandr.so.2" fn XRRGetCrtcInfo(d:Display,res:*XRRScreenResources,crtc:u64) -> *XRRCrtcInfo
 extern "libXrandr.so.2" fn XRRFreeCrtcInfo(info:*XRRCrtcInfo)
+extern "libXrandr.so.2" fn XRRQueryExtension(d:Display,event:*i32,error:*i32) -> i32
+extern "libXrandr.so.2" fn XRRQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+extern "libXrandr.so.2" fn XRRSelectInput(d:Display,w:Xid,mask:i32)
 
 struct OutputSlot {
     bounds:Rect, refresh_millihz:i64, period_ns:i64, last_present_ns:i64,
@@ -128,6 +131,37 @@ fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
     }
     if n==0 { initPacer(p,fallback) }
     activeOutputs = p.count
+}
+
+// A monitor can get another rate or place while the root window keeps its size,
+// and only RandR tells that. Returns its first event, -1 without it: then the
+// size of the root is all that is heard.
+fn hearOutputs(d:Display,root:Xid) -> i32 {
+    var event:i32
+    var error:i32
+    var major:i32
+    var minor:i32
+    if XRRQueryExtension(d,&event,&error)==0 || XRRQueryVersion(d,&major,&minor)==0 { return -1 }
+    // RRScreenChangeNotify, and since 1.2 RRCrtcChangeNotify and RROutputChangeNotify.
+    var mask:i32 = 1
+    if major>1 || minor>=2 { mask = 7 }
+    XRRSelectInput(d,root,mask)
+    return event
+}
+fn samePlaces(a:*const OutputPacer,b:*const OutputPacer) -> bool {
+    if a.count!=b.count { return false }
+    for i in 0..a.count { if !sameRect(a.slots[i].bounds,b.slots[i].bounds) { return false } }
+    return true
+}
+fn sameRates(a:*const OutputPacer,b:*const OutputPacer) -> bool {
+    if a.count!=b.count { return false }
+    for i in 0..a.count { if a.slots[i].period_ns!=b.slots[i].period_ns { return false } }
+    return true
+}
+fn tellOutputs(p:*const OutputPacer,o:*Through,m:*Moves) {
+    o.outputCount = p.count
+    m.outputCount = p.count
+    for i in 0..p.count { o.outputs[i] = p.slots[i].bounds; m.outputs[i] = p.slots[i].bounds }
 }
 
 // A frame is ready this long before the refresh that shows it: twice what frames
@@ -433,6 +467,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var pacer:OutputPacer
     var refresh:Refresh
     openRefresh(d,out.owner,&refresh)
+    // Before the outputs are read the first time, so nothing is missed.
+    let outputBase = hearOutputs(d,root)
     // PR_SET_TIMERSLACK: the default wakes up to 50 us late.
     prctl(29,1000,0,0,0)
     var stepNs:i64 = 0
@@ -488,6 +524,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var batch:i64 = 0
         var lost = false
         var other = false
+        var outputs = false
         while batch<256 && XPending(d)>0 {
             var e:Event
             XNextEvent(d,&e)
@@ -531,6 +568,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 e.detail = e.window
                 invalidate(&layers,&e)
                 structural = true
+            } else if outputBase>0 && (e.kind==outputBase || e.kind==outputBase+1) {
+                outputs = true
             } else if e.kind==12 {
                 add(&dirty,target.bounds)
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
@@ -561,12 +600,25 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
             refreshOutputs(d,root,target.bounds,&pacer)
             watchOutputs(d,&refresh,&pacer)
-            past.outputCount = pacer.count
-            for i in 0..pacer.count { past.outputs[i] = pacer.slots[i].bounds; m.outputs[i] = pacer.slots[i].bounds }
-            m.outputCount = pacer.count
+            tellOutputs(&pacer,&past,&m)
             m.screen = target.bounds
             deferred = Repairs { screen:target.bounds }
             resized = false
+        } else if outputs {
+            // One change is told by several events, also in more than one batch.
+            // What waits to be painted waits on, for the new times.
+            let before = pacer
+            refreshOutputs(d,root,target.bounds,&pacer)
+            let moved = !samePlaces(&before,&pacer)
+            if !moved && sameRates(&before,&pacer) { pacer = before }
+            else {
+                watchOutputs(d,&refresh,&pacer)
+                tellOutputs(&pacer,&past,&m)
+                filled = markFull(&layers,&pacer)
+                otherwise = true
+            }
+            // A window that fills a monitor has nothing around it, another has.
+            if moved { dropBackdrops(d) add(&dirty,target.bounds) }
         }
         if structural {
             // What is open already does not appear: at a start it only gets

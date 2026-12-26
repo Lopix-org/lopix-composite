@@ -64,7 +64,7 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     }
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"timed-heads")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -663,9 +663,9 @@ fn main(argc:i64,argv:**u8) -> i64 {
             // The server is there, or main has ended already.
             // The long sessions of both servers go together.
             let xvfb = access("/usr/bin/Xvfb",1)==0
-            let quick = ["pacing-lopix" as Arg,"through-heads","timed-lopix","pacing-xvfb","timed-xvfb"]
-            var n:i64 = 3
-            if xvfb { n = 5 }
+            let quick = ["pacing-lopix" as Arg,"through-heads","timed-lopix","timed-heads","pacing-xvfb","timed-xvfb"]
+            var n:i64 = 4
+            if xvfb { n = 6 }
             if !together(quick[..n],server) { return 1 }
             let slow = ["through-lopix" as Arg,"through-xvfb"]
             if !together(slow[..(n-1)/2],server) { return 1 }

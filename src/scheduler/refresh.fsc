@@ -49,6 +49,7 @@ fn watchOutputs(d:Display,r:*Refresh,p:*OutputPacer) {
     if r.c==null { return }
     for i in 0..r.count { XDestroyWindow(d,r.windows[i]) }
     r.count = p.count
+    knownRefreshes = 0
     r.round += 1
     for i in 0..p.count {
         let b = p.slots[i].bounds

@@ -262,9 +262,11 @@ fn main(argc:i64,argv:**u8) -> i64 {
         if !splits() { dump(LOG) dump(CLIENT) return 24 }
         return 0
     }
-    if strcmp(argv[1],"timed-lopix")==0 || strcmp(argv[1],"timed-xvfb")==0 {
-        if !host(strcmp(argv[1],"timed-lopix")==0) { return 2 }
-        if !moments() { dump(HERE) return 25 }
+    if strcmp(argv[1],"timed-lopix")==0 || strcmp(argv[1],"timed-xvfb")==0 || strcmp(argv[1],"timed-heads")==0 {
+        let lopix = strcmp(argv[1],"timed-xvfb")!=0
+        heads = strcmp(argv[1],"timed-heads")==0
+        if !host(lopix) { return 2 }
+        if !moments(heads,lopix) { dump(HERE) return 25 }
         return 0
     }
     if strcmp(argv[1],"motion-lopix")==0 || strcmp(argv[1],"motion-xvfb")==0 || strcmp(argv[1],"motion-glx")==0 {

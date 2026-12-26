@@ -7,6 +7,7 @@ import std.io
 import std.os
 
 extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XSetWindowBackground(d:Display,w:Xid,pixel:u64) -> i32
 
 const PLAIN_ROSE = 0xe03080
 const PLAIN_LIME = 0x60d020
@@ -50,14 +51,92 @@ fn wholeSize(d:Display,small:bool) -> bool {
     return stop()
 }
 
-fn moments() -> bool {
+const NONE = "v2 backdrop=basic\n"
+fn solid(d:Display,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    let id = XCreateSimpleWindow(d,XRootWindow(d,0),x,y,w,h,0,0,rgb)
+    XMapWindow(d,id)
+    return id
+}
+fn recolor(d:Display,w:Xid,rgb:u64) { XSetWindowBackground(d,w,rgb) XClearWindow(d,w) }
+
+// The only output at 60 and 165 Hz, both in the size of the screen.
+var output:Arg
+fn addMode(name:Arg,clock:Arg) -> bool {
+    let mode = ["xrandr","--newmode",name,clock,"640","656","720","800","480","483","489","500",null as Arg]
+    let more = ["xrandr","--addmode",output,name,null as Arg]
+    return command(mode[..],5) && command(more[..],5)
+}
+fn setMode(d:Display,name:Arg) -> bool {
+    let set = ["xrandr","--output",output,"--mode",name,null as Arg]
+    if !command(set[..],5) { return false }
+    XSync(d,0)
+    return true
+}
+// Frames for a change 8 ms after another: at 60 Hz it waits, at 165 Hz not.
+fn soon(d:Display,w:Xid,rgb:u64) -> i64 {
+    // The first shows what is left, the second is a quiet time.
+    if !after(d,1000) || !after(d,1000) { return -1 }
+    recolor(d,w,rgb^0xffffff)
+    if !drawn(d) { return -1 }
+    let frames = value("frames=")
+    if !at(nowMs+8) { return -1 }
+    recolor(d,w,rgb)
+    if !drawn(d) { return -1 }
+    return value("frames=")-frames
+}
+// The root window keeps its size in all of this.
+// Xvfb says so to the root all the same, and then everything is painted again.
+fn newRate(d:Display,quiet:bool) -> bool {
+    if !addMode("slow","24.000") || !addMode("fast","66.000") || !setMode(d,"slow") || !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let w = solid(d,100,100,200,150,0x102030)
+    if soon(d,w,PLAIN_ROSE)!=0 || !place32(150,150,(PLAIN_ROSE^0xffffff) as u32,"60 Hz") { return timedFail("no wait at 60 Hz") }
+    let pixels = value(" pixels=")
+    // What waits is still painted, and nothing else.
+    if !setMode(d,"fast") || !drawn(d) || !drawn(d) || !place32(150,150,PLAIN_ROSE,"what waited for the old rate") { return false }
+    if quiet && value(" pixels=")-pixels!=200*150 { return timedFail("a new rate painted more than what had changed") }
+    if soon(d,w,PLAIN_LIME)!=1 || !place32(150,150,PLAIN_LIME,"165 Hz") { return timedFail("the old rate goes on") }
+    // It stays past the compositor, whatever the rate.
+    let game = solid(d,0,0,W as u32,H as u32,PLAIN_ROSE)
+    if !drawn(d) || !after(d,250) || !drawn(d) || value(" through=")!=1 { return timedFail("not let past") }
+    if !setMode(d,"slow") || !drawn(d) || (quiet && value(" back=")!=0) { return timedFail("back for a new rate") }
+    XDestroyWindow(d,game)
+    if soon(d,w,PLAIN_ROSE)!=0 { return timedFail("165 Hz goes on") }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+// One of two outputs moves, and the root window stays as large.
+fn newPlace(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let left = solid(d,0,0,640,480,PLAIN_ROSE)
+    let right = solid(d,640,0,400,300,PLAIN_LIME)
+    if !drawn(d) || !after(d,250) || !drawn(d) || !drawn(d) || value(" through=")!=2 { return timedFail("not both let past") }
+    let down = ["xrandr","--output","RIGHT","--pos","640x100",null as Arg]
+    let up = ["xrandr","--output","RIGHT","--pos","640x0",null as Arg]
+    if !command(down[..],5) || !drawn(d) || !drawn(d) || value(" back=")!=1 { return timedFail("a window stays where its output was") }
+    if !after(d,1000) || value(" through=")!=2 { return timedFail("past the compositor on a part of an output") }
+    if !command(up[..],5) || !drawn(d) || !after(d,1000) || !drawn(d) || value(" through=")!=3 { return timedFail("its output is back and it is not let past") }
+    XDestroyWindow(d,left)
+    XDestroyWindow(d,right)
+    XSync(d,0)
+    return stop()
+}
+
+fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
     defer XCloseDisplay(d)
     if !at(1000) { return false }
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
-    if !wholeSize(d,false) || !wholeSize(d,true) { return false }
-    io_println("timed passed: a late last step")
+    if heads {
+        if !newPlace(d) { return false }
+        io_println("timed passed: an output moves")
+        return true
+    }
+    output = "screen"
+    if lopix { output = "Lopix-0" }
+    if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) { return false }
+    io_println("timed passed: a late last step and a new rate")
     return true
 }
