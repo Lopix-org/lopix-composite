@@ -1,6 +1,7 @@
 import x11.api
 import process
 import delivery
+import motion
 import std.io
 import std.os
 
@@ -253,6 +254,16 @@ fn main(argc:i64,argv:**u8) -> i64 {
         let dual = strcmp(argv[1],"effects-xvfb")==0
         if !host(!dual) { return 2 }
         if !effects() || !plainWindows() || !styledWindows() || !smoothBlur() || !steadyWindows() { dump(LOG) dump("/tmp/query") return 18 }
+        return 0
+    }
+    if strcmp(argv[1],"motion-lopix")==0 || strcmp(argv[1],"motion-xvfb")==0 || strcmp(argv[1],"motion-glx")==0 {
+        let lopix = strcmp(argv[1],"motion-lopix")==0
+        if !host(lopix) { return 2 }
+        var kind:Arg = "xrender"
+        var where:Arg = "xvfb"
+        if strcmp(argv[1],"motion-glx")==0 { kind = "glx" }
+        if lopix { where = "lopix" }
+        if !movements(kind,where) { return 23 }
         return 0
     }
     if strcmp(argv[1],"effects-gles")==0 {
@@ -687,9 +698,8 @@ fn effects() -> bool {
     io_print("effects passed: shadow_ops=") io_print_i64(shOps)
     io_print(" shadow_us=") io_print_i64(lastCounter(&buf," shadow_us="))
     io_print(" fade_steps=") io_print_i64(fSteps)
-    io_print(" fade_us=") io_print_i64(lastCounter(&buf," fade_us="))
     io_print(" move_steps=") io_print_i64(mSteps)
-    io_print(" move_us=") io_print_i64(lastCounter(&buf," move_us="))
+    io_print(" step_median_us=") io_print_i64(lastCounter(&buf," step_median_us="))
     io_println("")
     return true
 }

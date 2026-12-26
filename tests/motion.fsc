@@ -1,0 +1,423 @@
+// The movements of windows, step by step: the compositor goes by a clock that is
+// a number in a file here, so every picture is taken at a known moment. The test
+// is the window manager as well, with nothing but standard properties.
+//
+// With MOTION_PICTURES=/folder the pictures are also written there.
+import x11.api
+import process
+import delivery
+import std.os
+import std.io
+
+extern "libX11.so.6" fn XMapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XUnmapWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XMoveWindow(d:Display,w:Xid,x:i32,y:i32) -> i32
+extern "libX11.so.6" fn XMoveResizeWindow(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XResizeWindow(d:Display,w:Xid,width:u32,height:u32) -> i32
+extern "libX11.so.6" fn XDestroyWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XDeleteProperty(d:Display,w:Xid,atom:Xid) -> i32
+extern "libX11.so.6" fn XChangeWindowAttributes(d:Display,w:Xid,mask:u64,a:*u64) -> i32
+extern "libXtst.so.6" fn XTestFakeButtonEvent(d:Display,button:u32,press:i32,delay:u64) -> i32
+extern "libc.so.6" fn lseek(fd:i32,at:i64,from:i32) -> i64
+extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
+extern "libc.so.6" fn strlen(s:Arg) -> i64
+extern "libc.so.6" fn strtol(s:Arg,end:**u8,base:i32) -> i64
+extern "libc.so.6" fn snprintf(buf:*u8,n:u64,form:Arg,a:Arg,b:Arg,c:Arg) -> i32
+
+const CLOCK = "/tmp/clock"
+const HERE = "/tmp/moves"
+const RULES = "/tmp/moves-profile"
+const LONG = 160i64 // ms, of every movement here but those of menus
+const W = 640
+const H = 480
+const BACK = 0x223344
+const TITLE = 0x5060a0
+const TITLE_HIGH = 24
+
+var cm:i32
+var nowMs:i64 = 1000
+var place:Arg
+var backend:Arg
+var shot:[W*H]u32
+
+fn write(path:Arg,data:*const u8,n:i64) -> bool {
+    let fd = os_open(path,OS_O_WRONLY_CREAT_TRUNC,420)
+    if fd<0 { return false }
+    defer os_close(fd)
+    return os_write(fd,data,n)==n
+}
+var clockFd:i64 = -1
+fn at(ms:i64) -> bool {
+    nowMs = ms
+    let ns = ms*1000000
+    if clockFd<0 { clockFd = os_open(CLOCK,65,420) }
+    return clockFd>=0 && lseek(clockFd as i32,0,0)==0 && os_write(clockFd,&ns as *const u8,8)==8
+}
+
+var said:[4096]u8
+fn log() -> i64 {
+    let fd = os_open(HERE,OS_O_RDONLY,0)
+    if fd<0 { return -1 }
+    defer os_close(fd)
+    let size = lseek(fd as i32,0,2)
+    if size>=4096 { lseek(fd as i32,-4095,2) } else { lseek(fd as i32,0,0) }
+    let n = os_read(fd,&said[0],4095)
+    if n<0 { return -1 }
+    said[n] = 0
+    return size
+}
+// The compositor answers at the start of a round, before it draws.
+fn asks() -> bool {
+    let before = log()
+    if before<0 || kill(cm,10)!=0 { return false }
+    for _ in 0..1000 {
+        os_sleep_ms(1)
+        if log()>before && said[strlen(&said)-1]==10 { return true }
+    }
+    return false
+}
+fn value(key:Arg) -> i64 {
+    var found = strstr(&said,key)
+    var out:i64 = -1
+    while found!=null { out = strtol(found+strlen(key),null,10); found = strstr(found+1,key) }
+    return out
+}
+fn fail(what:Arg) -> bool { io_print("motion ") io_print(backend) io_print(": ") io_println(what) return false }
+
+// Three answers: news can be on its way to the compositor at the first, and what
+// the round with the second draws is on the screen at the third.
+fn drawn(d:Display) -> bool {
+    XSync(d,0)
+    if !asks() || !asks() || !asks() { return fail("no answer") }
+    if value(" errors=")!=0 { return fail("an X error") }
+    let image = XGetImage(d,XRootWindow(d,0),0,0,W as u32,H as u32,4294967295,2)
+    if image==null { return fail("no picture") }
+    defer XDestroyImage(image)
+    for y in 0..H { for x in 0..W { shot[y*W+x] = (XGetPixel(image,x as i32,y as i32) & 0xffffff) as u32 } }
+    return true
+}
+fn after(d:Display,ms:i64) -> bool { return at(nowMs+ms) && drawn(d) }
+var ppm:[W*H*3+15]u8
+fn keep(name:Arg) -> bool {
+    if getenv("MOTION_PICTURES")==null { return true }
+    let head = "P6 640 480 255\n"[..]
+    for i,c in head { ppm[i] = c }
+    for i in 0..W*H {
+        ppm[15+3*i] = (shot[i]>>16) as u8
+        ppm[16+3*i] = (shot[i]>>8) as u8
+        ppm[17+3*i] = shot[i] as u8
+    }
+    var path:[256]u8
+    snprintf(&path,256,"/pictures/%s-%s-%s.ppm",place,backend,name)
+    return write(&path,&ppm[0],W*H*3+15) || fail("cannot write a picture")
+}
+
+struct Seen { x:i64, y:i64, right:i64, bottom:i64 }
+fn light(rgb:u32) -> i64 { return ((rgb>>16)&255) as i64+((rgb>>8)&255) as i64+(rgb&255) as i64 }
+// Around everything that is lighter than the background. A shadow is darker.
+fn seen() -> Seen {
+    var s = Seen { x:W,y:H }
+    for y in 0..H { for x in 0..W {
+        if light(shot[y*W+x])<light(BACK)+25 { continue }
+        if x<s.x { s.x = x }
+        if y<s.y { s.y = y }
+        if x>=s.right { s.right = x+1 }
+        if y>=s.bottom { s.bottom = y+1 }
+    } }
+    return s
+}
+fn show(what:Arg,s:Seen) {
+    io_print("  ") io_print(what)
+    for n in [s.x,s.y,s.right,s.bottom] { io_print(" ") io_print_i64(n) }
+    io_println("")
+}
+fn near(s:Seen,x:i64,y:i64,right:i64,bottom:i64,most:i64,what:Arg) -> bool {
+    let off = [s.x-x,s.y-y,s.right-right,s.bottom-bottom]
+    for n in off { if n>most || n < -most { show("seen",s); show("expected",Seen { x:x,y:y,right:right,bottom:bottom }); return fail(what) } }
+    return true
+}
+fn empty(what:Arg) -> bool {
+    let s = seen()
+    if s.right==0 { return true }
+    show("seen",s)
+    return fail(what)
+}
+fn px(x:i64,y:i64) -> u32 { return shot[y*W+x] }
+
+fn put(d:Display,w:Xid,name:Arg,kind:Xid,v:*u64,n:i32) { XChangeProperty(d,w,XInternAtom(d,name,0),kind,32,0,v,n) }
+fn one(d:Display,w:Xid,name:Arg,v:u64) { var x:[1]u64 = [v]; put(d,w,name,6,&x[0],1) }
+fn state(d:Display,w:Xid,v:u64) { var x:[2]u64 = [v,0]; put(d,w,"WM_STATE",XInternAtom(d,"WM_STATE",0),&x[0],2) }
+fn bare(d:Display,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    let id = XCreateSimpleWindow(d,XRootWindow(d,0),x,y,w,h,0,0,rgb)
+    var a:[14]u64
+    a[11] = 1
+    XChangeWindowAttributes(d,id,512,&a[0])
+    return id
+}
+// A frame with a title, and in it the window of a program with some lines.
+struct Framed { frame:Xid, client:Xid }
+fn framed(d:Display,x:i32,y:i32,w:u32,h:u32,rgb:u64,desk:u64) -> Framed {
+    let f = bare(d,x,y,w,h,TITLE)
+    let c = XCreateSimpleWindow(d,f,0,TITLE_HIGH as i32,w,h-TITLE_HIGH as u32,0,0,rgb)
+    for i in 0..5 {
+        let line = XCreateSimpleWindow(d,c,16,14+(i as i32)*16,w/2+(i as u32%3)*20,6,0,0,0x303848)
+        XMapWindow(d,line)
+    }
+    state(d,c,1)
+    one(d,c,"_NET_WM_DESKTOP",desk)
+    XMapWindow(d,c)
+    return Framed { frame:f,client:c }
+}
+fn placed(d:Display,f:Framed,x:i32,y:i32,w:u32,h:u32) {
+    XMoveResizeWindow(d,f.frame,x,y,w,h)
+    XResizeWindow(d,f.client,w,h-TITLE_HIGH as u32)
+}
+
+fn start(d:Display,rules:[]const u8,kind:Arg,clocked:bool) -> bool {
+    if !write(RULES,rules.ptr,rules.len) { return false }
+    var args = ["/fixtures/xcompmgr" as Arg,"--backend",kind,"--profile",RULES,"--clock",CLOCK,null]
+    if !clocked { args[5] = null }
+    if clocked { cm = spawn(args[..],-1,HERE) } else { cm = spawn(args[..6],-1,HERE) }
+    for _ in 0..300 {
+        os_sleep_ms(10)
+        if log()>0 && strstr(&said,"ready\n")!=null { return true }
+    }
+    return fail(&said)
+}
+fn stop() -> bool { return kill(cm,15)==0 && finish(cm,3,0) }
+// A frame that waits for its monitor is there within five quarters of a refresh.
+fn reload(d:Display,rules:[]const u8) -> bool {
+    if !write(RULES,rules.ptr,rules.len) || kill(cm,1)!=0 { return false }
+    return drawn(d) && strstr(&said,"reload applied")!=null && after(d,25)
+}
+
+const MOVING = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=160 move_ms=160 reduced_motion=0"
+const OFF = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 reduced_motion=0"
+const LESS = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=160 move_ms=160 reduced_motion=1"
+
+fn movements(kind:Arg,where:Arg) -> bool {
+    backend = kind
+    place = where
+    let d = XOpenDisplay(":73")
+    if d==null || !at(1000) { return false }
+    defer os_close(clockFd)
+    defer XCloseDisplay(d)
+    let root = XRootWindow(d,0)
+    one(d,root,"_NET_NUMBER_OF_DESKTOPS",3)
+    one(d,root,"_NET_CURRENT_DESKTOP",0)
+    // It is open before the compositor, so it does not appear.
+    let early = framed(d,300,300,200,150,0xd0d4dc,0)
+    XMapWindow(d,early.frame)
+    XSync(d,0)
+    if !start(d,MOVING[..],kind,true) || !after(d,100) { return false }
+    if value(" moving=")!=0 || !near(seen(),300,300,500,450,0,"a window that was open already moved") { return false }
+    XUnmapWindow(d,early.frame)
+    XDestroyWindow(d,early.frame)
+    if !after(d,300) || !after(d,300) || !empty("the closed window is still there") { return false }
+
+    // Open: at half the time seven eighths of the way from 96 percent.
+    let a = framed(d,100,80,300,220,0xe4e8f0,0)
+    XMapWindow(d,a.frame)
+    if !after(d,100) || value(" moving=")!=1 { return fail("no movement at the start") }
+    if !after(d,LONG/4) || !keep("1-open-early") { return false }
+    if !after(d,LONG/4) || !keep("1-open-middle") || !near(seen(),101,81,399,299,1,"open, middle") { return false }
+    let half = light(px(350,270))
+    if half<=light(BACK)+200 || half>=light(0xe4e8f0) { return fail("open, not half visible") }
+    if !after(d,LONG/2) || !keep("1-open-end") || !near(seen(),100,80,400,300,0,"open, end") || px(350,270)!=0xe4e8f0 { return false }
+    if value(" moving=")!=0 && (!drawn(d) || value(" moving=")!=0) { return fail("open does not end") }
+    // Nothing more, however late it gets.
+    let still = value("frames=")
+    for _ in 0..5 { if !after(d,50) { return false } }
+    if value("frames=")!=still { return fail("draws at rest") }
+
+    // To another size and place: the old picture turns into the new one.
+    let big = Seen { x:0,y:0,right:640,bottom:440 }
+    placed(d,a,0,0,640,440)
+    if !after(d,100) || !near(seen(),100,80,400,300,0,"maximize, start") { return false }
+    if !after(d,LONG/4) || !keep("2-maximize-early") { return false }
+    if !after(d,LONG/4) || !keep("2-maximize-middle") || !near(seen(),12,10,610,422,2,"maximize, middle") { return false }
+    if !after(d,LONG/2) || !keep("2-maximize-end") || !near(seen(),big.x,big.y,big.right,big.bottom,0,"maximize, end") { return false }
+    // Turned back in the middle it goes on from there.
+    placed(d,a,100,80,300,220)
+    if !after(d,100) || !after(d,LONG/2) || !keep("3-restore-middle") || !near(seen(),88,70,430,318,2,"restore, middle") { return false }
+    placed(d,a,0,0,640,440)
+    if !drawn(d) || !after(d,20) || !after(d,1) { return false }
+    let on = seen()
+    if on.x>88 || on.x<20 { show("seen",on); return fail("a new action does not take over") }
+    placed(d,a,100,80,300,220)
+    if !after(d,100) || !after(d,LONG) || !near(seen(),100,80,400,300,0,"restore, end") { return false }
+
+    // To its button and back.
+    var icon:[4]u64 = [40,450,120,28]
+    put(d,a.client,"_NET_WM_ICON_GEOMETRY",6,&icon[0],4)
+    XUnmapWindow(d,a.frame)
+    state(d,a.client,3)
+    if !after(d,100) || value(" kept=")!=1 { return fail("nothing kept of a minimized window") }
+    if !after(d,LONG/4) || !keep("4-minimize-early") { return false }
+    if !after(d,LONG/4) || !keep("4-minimize-middle") || !near(seen(),83,404,154,456,2,"minimize, middle") { return false }
+    if !after(d,LONG/2) || !keep("4-minimize-end") || !empty("minimize, end") { return false }
+    if !drawn(d) || value(" kept=")!=0 { return fail("the picture stays") }
+    state(d,a.client,1)
+    XMapWindow(d,a.frame)
+    if !after(d,100) || !after(d,LONG/4) || !keep("5-back-early") { return false }
+    if !after(d,LONG/4) || !keep("5-back-middle") || !near(seen(),98,126,365,322,2,"bring back, middle") { return false }
+    if !after(d,LONG/2) || !keep("5-back-end") || !near(seen(),100,80,400,300,0,"bring back, end") { return false }
+    // Down and up again before it is there.
+    XUnmapWindow(d,a.frame)
+    state(d,a.client,3)
+    if !after(d,100) || !after(d,LONG/4) { return false }
+    let down = seen()
+    state(d,a.client,1)
+    XMapWindow(d,a.frame)
+    if !drawn(d) || !after(d,1) || !near(seen(),down.x,down.y,down.right,down.bottom,8,"back in the middle") { return false }
+    if !after(d,LONG) || !near(seen(),100,80,400,300,0,"back from the middle, end") { return false }
+    // Without a button on a taskbar: down.
+    XDeleteProperty(d,a.client,XInternAtom(d,"_NET_WM_ICON_GEOMETRY",0))
+    XUnmapWindow(d,a.frame)
+    state(d,a.client,3)
+    if !after(d,100) || !after(d,LONG/2) || !keep("4-minimize-no-button-middle") || !near(seen(),113,113,387,313,3,"minimize without a button") { return false }
+    if !after(d,LONG) || !empty("minimize without a button, end") { return false }
+    state(d,a.client,1)
+    XMapWindow(d,a.frame)
+    if !after(d,100) || !after(d,LONG) || !near(seen(),100,80,400,300,0,"back without a button") { return false }
+
+    // To the next desktop. The news of it comes last, as with many window managers.
+    let b = framed(d,200,140,260,200,0xf0d8b0,1)
+    XUnmapWindow(d,a.frame)
+    XMapWindow(d,b.frame)
+    if !after(d,100) { return false }
+    one(d,root,"_NET_CURRENT_DESKTOP",1)
+    if !drawn(d) || !after(d,LONG/4) || !keep("6-desktop-early") || !after(d,LONG/4) || !keep("6-desktop-middle") { return false }
+    let turning = seen()
+    if turning.x>=20 || turning.right<=460 || turning.right>490 { show("seen",turning); return fail("next desktop, middle") }
+    if !after(d,LONG/2) || !keep("6-desktop-end") || !near(seen(),200,140,460,340,0,"next desktop, end") { return false }
+    // And back, the news first.
+    one(d,root,"_NET_CURRENT_DESKTOP",0)
+    XUnmapWindow(d,b.frame)
+    XMapWindow(d,a.frame)
+    if !after(d,100) || !after(d,LONG/2) || !keep("6-desktop-back-middle") { return false }
+    let back = seen()
+    if back.x<=70 || back.x>=100 || back.right<=520 { show("seen",back); return fail("last desktop, middle") }
+    if !after(d,LONG/2) || !near(seen(),100,80,400,300,0,"last desktop, end") { return false }
+
+    // A hand holds it: no movement, and also none for its last step.
+    XTestFakeButtonEvent(d,1,1,0)
+    for i in 1..6 {
+        XMoveWindow(d,a.frame,100+(i as i32)*30,80+(i as i32)*20)
+        if !after(d,30) || value(" moving=")!=0 || !near(seen(),100+i*30,80+i*20,400+i*30,300+i*20,0,"drags behind the pointer") { return false }
+    }
+    XTestFakeButtonEvent(d,1,0,0)
+    XMoveWindow(d,a.frame,255,182)
+    if !after(d,20) || value(" moving=")!=0 { return fail("the last step of the hand moves") }
+    // Let go at an edge, it gets another size.
+    placed(d,a,0,0,320,440)
+    if !after(d,20) || value(" moving=")!=1 || !after(d,LONG/2) || !keep("7-snap-middle") || !after(d,LONG/2) { return fail("no movement to the edge") }
+    if !near(seen(),0,0,320,440,0,"snap, end") { return false }
+    XTestFakeButtonEvent(d,1,1,0)
+    for i in 1..5 {
+        placed(d,a,0,0,320+(i as u32)*20,440)
+        if !after(d,30) || value(" moving=")!=0 || !near(seen(),0,0,320+i*20,440,0,"an edge drags behind the pointer") { return false }
+    }
+    // A second click on a title maximizes while the button is down.
+    var full:[2]u64 = [XInternAtom(d,"_NET_WM_STATE_MAXIMIZED_VERT",0),XInternAtom(d,"_NET_WM_STATE_MAXIMIZED_HORZ",0)]
+    put(d,a.client,"_NET_WM_STATE",4,&full[0],2)
+    placed(d,a,0,0,640,440)
+    if !after(d,200) || value(" moving=")!=1 { return fail("no movement after two clicks") }
+    XTestFakeButtonEvent(d,1,0,0)
+    if !after(d,LONG) { return false }
+    // Over the whole screen: at once, and back at once.
+    placed(d,a,0,0,640,480)
+    if !after(d,200) || value(" moving=")!=0 { return fail("full screen moves") }
+    placed(d,a,100,80,300,220)
+    if !after(d,200) || value(" moving=")!=0 || !near(seen(),100,80,400,300,0,"from full screen") { return false }
+
+    // A menu rises a little, and fades.
+    let menu = bare(d,180,320,140,110,0xf4f4f8)
+    var popup:[1]u64 = [XInternAtom(d,"_NET_WM_WINDOW_TYPE_POPUP_MENU",0)]
+    put(d,menu,"_NET_WM_WINDOW_TYPE",4,&popup[0],1)
+    XMapWindow(d,menu)
+    if !after(d,200) || !after(d,LONG/6) || !keep("8-menu-early") || !after(d,LONG/6) || !keep("8-menu-middle") { return false }
+    if !near(seen(),100,80,400,431,1,"menu, middle") || !after(d,LONG/3) || !keep("8-menu-end") || !near(seen(),100,80,400,430,0,"menu, end") { return false }
+    XUnmapWindow(d,menu)
+    if !after(d,200) || !after(d,LONG/3) || !keep("8-menu-closes") || !near(seen(),100,80,400,430,0,"menu closes") { return false }
+    if !after(d,LONG/2) || !near(seen(),100,80,400,300,0,"menu, gone") { return false }
+    // A panel, the wallpaper and what is dragged never move.
+    for name in ["_NET_WM_WINDOW_TYPE_DOCK" as Arg,"_NET_WM_WINDOW_TYPE_DESKTOP","_NET_WM_WINDOW_TYPE_DND"] {
+        let still2 = bare(d,0,440,640,40,0xa0a0a0)
+        var kind2:[1]u64 = [XInternAtom(d,name,0)]
+        put(d,still2,"_NET_WM_WINDOW_TYPE",4,&kind2[0],1)
+        XMapWindow(d,still2)
+        if !after(d,200) || value(" moving=")!=0 || px(10,460)!=0xa0a0a0 { return fail(name) }
+        XDestroyWindow(d,still2)
+        if !after(d,200) || value(" moving=")!=0 || px(10,460)!=BACK as u32 { return fail(name) }
+    }
+
+    // Close: smaller and away. It also ends well when its program dies meanwhile.
+    XUnmapWindow(d,a.frame)
+    if !after(d,200) || !after(d,LONG/4) || !keep("9-close-early") { return false }
+    XDestroyWindow(d,a.frame)
+    if !after(d,LONG/4) || !keep("9-close-middle") || !near(seen(),105,84,395,296,1,"close, middle") { return false }
+    if !after(d,LONG/2) || !keep("9-close-end") || !empty("close, end") { return false }
+    let other = XOpenDisplay(":73")
+    if other==null { return false }
+    let dying = framed(other,220,120,240,200,0xc0e8c8,0)
+    XMapWindow(other,dying.frame)
+    if !after(other,200) || !after(d,LONG/4) { return false }
+    XCloseDisplay(other)
+    if !after(d,1) || value(" kept=")!=1 { return fail("nothing kept of a program that died") }
+    if !after(d,20) || !keep("9-dies-middle") || !after(d,LONG) || !empty("a program that died") { return false }
+
+    // Many at once, and more than are kept.
+    var many:[40]Xid
+    for i in 0..40 { many[i] = bare(d,(i as i32%8)*80,(i as i32/8)*90,70,80,0xb0c0d0); XMapWindow(d,many[i]) }
+    if !after(d,200) || value(" moving=")!=40 || !after(d,LONG) { return fail("40 windows") }
+    for w in many { XDestroyWindow(d,w) }
+    if !after(d,200) || value(" kept=")!=32 { return fail("how many are kept") }
+    if !after(d,LONG) || !drawn(d) || value(" kept=")!=0 || !empty("40 windows, end") { return false }
+    for i in 0..12 { many[i] = bare(d,i as i32*2,i as i32*2,600,440,0xb0c0d0); XMapWindow(d,many[i]) }
+    if !after(d,LONG) || !after(d,LONG) { return false }
+    // From the top, or the lower ones would go unseen.
+    for i in 0..12 rev { XDestroyWindow(d,many[i]) ; if !after(d,20) { return false } }
+    if value(" kept_most_kb=")>4*W*H*4/1024 { return fail("more memory than allowed") }
+    if !after(d,LONG) { return false }
+
+    // Switched off in the middle, and off from the start.
+    for rules in [LESS[..],OFF[..]] {
+        let c = framed(d,100,80,300,220,0xe4e8f0,0)
+        XMapWindow(d,c.frame)
+        if !after(d,200) || !after(d,LONG/4) || value(" moving=")!=1 { return fail("the last one does not open") }
+        if !reload(d,rules) || value(" moving=")!=0 || !near(seen(),100,80,400,300,0,"switched off") { return false }
+        placed(d,c,200,160,320,240)
+        if !after(d,200) || value(" moving=")!=0 || !near(seen(),200,160,520,400,0,"off, another place") { return false }
+        XUnmapWindow(d,c.frame)
+        state(d,c.client,3)
+        if !after(d,200) || value(" kept=")!=0 || !empty("off, minimize") { return false }
+        XMapWindow(d,c.frame)
+        if !after(d,200) || value(" moving=")!=0 || !near(seen(),200,160,520,400,0,"off, back") { return false }
+        XDestroyWindow(d,c.frame)
+        if !after(d,200) || value(" kept=")!=0 || !empty("off, close") || !reload(d,MOVING[..]) { return false }
+    }
+    if !stop() { return fail("does not end") }
+    XDestroyWindow(d,b.frame)
+
+    // The time of real pictures, with 20 windows that move all together.
+    if !start(d,MOVING[..],kind,false) { return false }
+    var twenty:[20]Framed
+    for i in 0..20 {
+        twenty[i] = framed(d,(i as i32%5)*120+10,(i as i32/5)*110+10,200,150,0xe4e8f0,0)
+        XMapWindow(d,twenty[i].frame)
+    }
+    XSync(d,0)
+    os_sleep_ms(400)
+    for f in twenty { XUnmapWindow(d,f.frame); state(d,f.client,3) }
+    XSync(d,0)
+    os_sleep_ms(400)
+    if !drawn(d) || value(" kept=")!=0 || value(" moving=")!=0 { return fail("20 windows do not end") }
+    let rest = value("frames=")
+    os_sleep_ms(300)
+    if !asks() || value("frames=")!=rest { return fail("draws at rest") }
+    io_print("motion passed: ") io_print(place) io_print(" ") io_print(backend)
+    for key in [" step_pictures=" as Arg," step_median_us="," step_slowest_us="," kept_most_kb="] { io_print(key) io_print_i64(value(key)) }
+    io_println("")
+    return stop()
+}

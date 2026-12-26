@@ -4,6 +4,7 @@ import control.profile
 import scene.stack
 import scene.damage
 import scene.through
+import scene.motion
 import render.skin
 import scheduler.pacing
 import std.io
@@ -56,9 +57,14 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
         let extra = ["--setenv","DELIVERY_SCREEN",screen]
         for arg in extra { args[n] = arg n += 1 }
     }
+    let pictures = getenv("MOTION_PICTURES")
+    if pictures!=null {
+        let extra = ["--bind",pictures,"/pictures","--setenv","MOTION_PICTURES","1"]
+        for arg in extra { args[n] = arg n += 1 }
+    }
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -302,7 +308,7 @@ fn checkThrough() -> bool {
     // Invisible is not in the way, unless it is about to appear.
     layers.data[1].animAlpha = 0
     if !fits(&o,&layers,0,fx) { return false }
-    layers.data[1].fadeActive = true
+    layers.data[1].moving = true
     if fits(&o,&layers,0,fx) { return false }
     layers.len = 1
     let good = layers.data[0]
@@ -316,7 +322,7 @@ fn checkThrough() -> bool {
             2 => { l.rectangularRGB = false }
             3 => { l.asks = 2 }
             4 => { l.barred = true }
-            5 => { l.moveActive = true }
+            5 => { l.moving = true }
             6 => { l.border = 1 }
             7 => { l.bounds.right = 700 }
             _ => { l.glass = 40000 }
@@ -346,6 +352,47 @@ fn checkThrough() -> bool {
     noteOpened(&o,0)
     noteClosed(&o,LIVED_NS)
     return waitNs(&o,l)==ASKED_NS && o.opened==7 && o.closed==7
+}
+
+// The way of a movement, one that takes over, and the direction of a desktop.
+fn checkMotion() -> bool {
+    var m = Moves { nowNs:1000,screen:Rect { right:640,bottom:480 },outputCount:1 }
+    m.outputs[0] = m.screen
+    let a = Rect { x:0,y:0,right:100,bottom:100 }
+    let b = Rect { x:200,y:-80,right:400,bottom:20 }
+    var l = Layer { home:b,bounds:a,wide:200,high:100,alpha:65535,glass:65535,rectangularRGB:true }
+    startWay(&l,Way.Place,a,b,65535,65535,1000,&m)
+    if step(null,&l,1000) || !sameRect(l.bounds,a) || !scaled(&l) { return false }
+    // Never back, never too far, and slower and slower.
+    var last = l.bounds
+    var pace:i32 = 1000
+    for i in 1..10 {
+        if step(null,&l,1000+i*100) { return false }
+        let way = l.bounds.x-last.x
+        if way<=0 || way>pace+1 || l.bounds.x>b.x || l.bounds.y<b.y { return false }
+        pace = way
+        last = l.bounds
+    }
+    if !step(null,&l,2000) || !sameRect(l.bounds,b) || scaled(&l) || !step(null,&l,99999) { return false }
+    step(null,&l,1500)
+    if l.bounds.x!=175 || l.bounds.y != -70 || l.bounds.right!=363 { return false }
+    // Another one goes on from there, as strong as it was.
+    m.nowNs = 1500
+    let now = l.bounds
+    startWay(&l,Way.Close,l.bounds,a,40000,0,1000,&m)
+    step(null,&l,1500)
+    if !sameRect(l.bounds,now) || l.animAlpha!=40000 || !step(null,&l,2500) || l.animAlpha!=0 { return false }
+    // No length is over at once.
+    startWay(&l,Way.Close,a,b,40000,0,0,&m)
+    if !step(null,&l,1500) || !sameRect(l.bounds,b) { return false }
+    // Two rows of three. Without a layout they are one row.
+    let rows:[4]u64 = [0,3,2,0]
+    let columns:[4]u64 = [1,0,2,0]
+    let s = spotOf(4,&rows[0],4,6)
+    let t = spotOf(4,&columns[0],4,6)
+    let u = spotOf(4,&rows[0],0,6)
+    if s.column!=1 || s.row!=1 || t.column!=2 || t.row!=0 || u.column!=4 || u.row!=0 { return false }
+    return fills(&m,Rect { x:-5,right:700,bottom:480 }) && !fills(&m,Rect { x:1,right:700,bottom:480 })
 }
 
 fn checkPacing() -> bool {
@@ -454,6 +501,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }
     if !checkThrough() { io_println("full screen regression") return 1 }
+    if !checkMotion() { io_println("movement regression") return 1 }
     if !checkRefresh() { io_println("refresh regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }
     var server = getenv("LOPIX_SERVER")
@@ -567,6 +615,14 @@ fn main(argc:i64,argv:**u8) -> i64 {
             if !together(slow[..n-1],server) { return 1 }
             return 0
         }
+        if strcmp(argv[1],"motion")==0 {
+            let xvfb = access("/usr/bin/Xvfb",1)==0
+            let all = ["motion-lopix" as Arg,"motion-xvfb","motion-glx"]
+            var n:i64 = 1
+            if xvfb { n = 3 }
+            if !together(all[..n],server) { return 1 }
+            return 0
+        }
         if strcmp(argv[1],"backend")==0 {
             var tested = false
             if access("/usr/bin/Xvfb",1)==0 {
@@ -578,7 +634,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
             return 1
         }
         // One session by its name.
-        if strstr(argv[1],"through-")==argv[1] && isolate(argv[1],server,null,null) { return 0 }
+        if (strstr(argv[1],"through-")==argv[1] || strstr(argv[1],"motion-")==argv[1]) && isolate(argv[1],server,null,null) { return 0 }
         // Opens the real graphics card, so nothing else may run this by itself.
         if strcmp(argv[1],"backend-card")==0 {
             if access(server,1)==0 && access("/dev/dri/renderD128",0)==0 {
