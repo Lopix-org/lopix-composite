@@ -42,7 +42,7 @@ fn repairRevision(v:*const Revision,layers:*const Stack,p:*Repairs) {
     for i in 0..layers.len {
         let l = &layers.data[i]
         if uncertain(l) { add(p,p.screen) return }
-        // The local renderer supplies context for two overlapping blurs.
+        // Keep complex structural changes on the whole-screen path.
         if blurEnabled(v.fx) { blurs += l.blurCount }
         if blurs>2 { add(p,p.screen) return }
         if l.window!=v.changed { continue }

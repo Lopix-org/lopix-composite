@@ -321,6 +321,7 @@ fn report(o:*const Through,layers:*const Stack,frames:i64,events:i64,damages:i64
     io_print(" pixels=") io_print_i64(pixels)
     io_print(" repairs=") io_print_i64(repairs)
     io_print(" direct=") io_print_i64(directCopies)
+    io_print(" direct_pixels=") io_print_i64(directPixels)
     io_print(" hidden=") io_print_i64(hidden)
     io_print(" moves=") io_print_i64(moves)
     io_print(" opacity=") io_print_i64(changes)
@@ -678,31 +679,24 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var batchDamage:DamageBatch
         for i in 0..layers.len {
             let part = damagedPart(&layers,i,target.bounds)
-            if valid(part) && (frames==0 || pacerShouldPresent(&pacer,part,nowNs)) { takeDamage(d,&layers,i,part,&dirty,parts,&batchDamage) }
+            if !valid(part) { continue }
+            if frames==0 || pacerShouldPresent(&pacer,part,nowNs) { takeDamage(d,&layers,i,part,&dirty,parts,&batchDamage) }
+            else if pacer.count>1 {
+                // A neighbouring output may sample this window before
+                // its own refresh is due and the exact parts are known.
+                touchBackdrops(d,i,part)
+            }
         }
         drainDamage(d,&layers,&dirty,parts,&batchDamage)
-        if dirty.len>0 { expandBlurDamage(&layers,&dirty,p.fx) }
-        // Merge any deferred repairs whose output interval is now due.
+        // Keep raw damage until its turn. A change of outputs, profile or
+        // stacking while deferred can change which glass panels it reaches.
         var ready = Repairs { screen:target.bounds }
-        if deferred.len>0 {
-            var stillDeferred = Repairs { screen:target.bounds }
-            for i in 0..deferred.len {
-                if pacerShouldPresent(&pacer,deferred.items[i],nowNs) {
-                    add(&ready,deferred.items[i])
-                } else {
-                    add(&stillDeferred,deferred.items[i])
-                }
-            }
-            deferred = stillDeferred
-        }
-        if dirty.len>0 {
-            for i in 0..dirty.len {
-                if frames==0 || pacerShouldPresent(&pacer,dirty.items[i],nowNs) {
-                    add(&ready,dirty.items[i])
-                } else {
-                    add(&deferred,dirty.items[i])
-                }
-            }
+        for i in 0..deferred.len { add(&dirty,deferred.items[i]) }
+        deferred = Repairs { screen:target.bounds }
+        for i in 0..dirty.len {
+            let shown = blurDamage(&layers,dirty.items[i],target.bounds,p.fx)
+            if frames==0 || pacerShouldPresent(&pacer,shown,nowNs) { add(&ready,shown) }
+            else { add(&deferred,dirty.items[i]) }
         }
         if ready.len>0 {
             // Before they are joined: a part may reach over the edge of another output then.

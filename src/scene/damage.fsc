@@ -111,6 +111,12 @@ fn blurParts(l:*const Layer,idx:i64,fx:Effects,out:*Rect) -> i64 {
     out[2] = clip(r,Rect { x:b.x+n,y:b.bottom-n,right:b.right-n,bottom:b.bottom })
     return 3
 }
+const MAX_BLUR_PARTS = 3*MAX_BLUR_RECTS
+fn blurAreas(l:*const Layer,fx:Effects,out:*Rect) -> i64 {
+    var n:i64 = 0
+    for j in 0..l.blurCount { n += blurParts(l,j,fx,&out[n]) }
+    return n
+}
 fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
     var out = footprint(l,l.bounds,fx)
     let m = blurReach(fx)
@@ -124,70 +130,54 @@ fn layerBounds(l:*const Layer,fx:Effects) -> Rect {
     }
     return out
 }
-// A change shows in a blurred region as far as the blur reaches. Grow the
-// dirty rects near a region by that much: one larger rect costs less than several.
-// All of the blur that changes may lie in the rect already, as with a small glass
-// window above one that is drawn anew. Then it stays as it is. A blur above
-// another one changes as well where only the lower one did.
-fn expandBlurDamage(layers:*const Stack,p:*Repairs,fx:Effects) {
+// A blur spreads changes only into its own output. All parts of a
+// layer read one background. Only a higher layer can blur it again.
+fn blurDamage(layers:*const Stack,dirty:Rect,screen:Rect,fx:Effects) -> Rect {
     let m = blurReach(fx)
-    if m<=0 || p.len==0 { return }
-    for k in 0..p.len {
-        var news = p.items[k]
-        var grown = false
-        for i in 0..layers.len {
-            let l = &layers.data[i]
-            if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
-            var next = news
-            for j in 0..l.blurCount {
-                let region = clip(blurRectRoot(l,j),p.screen)
-                let reached = clip(expandRect(news,m),region)
-                if !valid(reached) { continue }
-                next = around(next,reached)
-                if contains(p.items[k],reached) { continue }
-                if !grown { p.items[k] = clip(expandRect(p.items[k],m),p.screen) grown = true }
-                p.items[k] = around(p.items[k],reached)
-            }
-            news = next
-        }
-    }
-}
-
-// What has to be composed so that r is right: the blur reads around it. Twice as
-// far where two windows blur, because a menu can lie over a blurred taskbar.
-fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
-    let m = blurReach(fx)
-    if m<=0 { return r }
-    let around = expandRect(r,m)
-    var inside = false
-    var near:i32 = 0
+    if m<=0 { return dirty }
+    var shown = dirty
     for i in 0..layers.len {
         let l = &layers.data[i]
         if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
-        var reads = false
-        for j in 0..l.blurCount {
-            let region = blurRectRoot(l,j)
-            if valid(clip(region,r)) { inside = true }
-            if valid(clip(region,around)) { reads = true }
-        }
-        if reads { near += 1 }
-    }
-    if !inside { return r }
-    if near>1 { return clip(expandRect(r,2*m),screen) }
-    return clip(around,screen)
-}
-
-// What of the blur of this layer is needed so that shown is right. What lies
-// around it is only read, unless a window above blurs it once more.
-fn blurNeeded(layers:*const Stack,index:i64,shown:Rect,fx:Effects) -> Rect {
-    for i in index+1..layers.len {
-        let l = &layers.data[i]
-        if effectiveAlpha(*l)==0 { continue }
-        for j in 0..l.blurCount {
-            if valid(clip(blurRectRoot(l,j),shown)) { return expandRect(shown,blurReach(fx)) }
+        var parts:[MAX_BLUR_PARTS]Rect
+        let count = blurAreas(l,fx,&parts[0])
+        let reached = clip(expandRect(shown,m),screen)
+        for j in 0..count {
+            let q = clip(parts[j],reached)
+            if valid(q) { shown = around(shown,q) }
         }
     }
     return shown
+}
+
+// The source read by blurPart, in screen coordinates. Round out to the
+// downsampling grid, then allow the bilinear neighbour and all the taps.
+fn blurSamples(q:Rect,fx:Effects) -> Rect {
+    let p = effectiveBlurPasses(fx)
+    let n = 1+blurSpread(fx)
+    return Rect { x:((q.x>>p)-n)<<p,y:((q.y>>p)-n)<<p,
+        right:(((q.right-1)>>p)+1+n)<<p,bottom:(((q.bottom-1)>>p)+1+n)<<p }
+}
+
+// Follow reads down the stack. The pixels outside shown stay in scratch.
+fn blurInputs(layers:*const Stack,start:i64,end:i64,shown:Rect,fx:Effects) -> Rect {
+    if !blurEnabled(fx) { return shown }
+    var needed = shown
+    for i in start..end rev {
+        let l = &layers.data[i]
+        if l.blurCount==0 || effectiveAlpha(*l)==0 { continue }
+        var parts:[MAX_BLUR_PARTS]Rect
+        let count = blurAreas(l,fx,&parts[0])
+        let output = needed
+        for j in 0..count {
+            let q = clip(parts[j],output)
+            if valid(q) { needed = around(needed,blurSamples(q,fx)) }
+        }
+    }
+    return needed
+}
+fn context(layers:*const Stack,r:Rect,screen:Rect,fx:Effects) -> Rect {
+    return clip(blurInputs(layers,0,layers.len,r,fx),screen)
 }
 
 const MAX_REPAIRS = 64
@@ -235,8 +225,6 @@ fn oneWindow(layers:*const Stack,r:Rect,fx:Effects) -> bool {
     }
     return false
 }
-// The window in its last size is still seen over this one.
-fn fadesOver(l:*const Layer) -> bool { return l.moving && l.shot.picture!=0 }
 
 // The round corners of l in r, when they are all that r shows of what is below.
 // 0 when nothing below is seen, -1 when more is.
@@ -256,16 +244,22 @@ fn cornersIn(l:*const Layer,r:Rect,out:*Rect) -> i64 {
 }
 // Places that are put together one after the other in the same buffer must not
 // lie in what another one reads around itself. Those that do become one.
-fn unite(places:*Rect,count:i64,far:i32) -> i64 {
+fn unite(places:*Rect,count:i64,layers:*const Stack,shown:Rect,fx:Effects) -> i64 {
+    if count<2 { return count }
+    let far = 2*blurReach(fx)
+    var reads:[MOST_PLACES]Rect
+    for k in 0..count { reads[k] = around(expandRect(places[k],far),context(layers,places[k],shown,fx)) }
     var n = count
     var i:i64 = 0
     while i<n {
         var j = i+1
         while j<n {
-            if !valid(clip(expandRect(places[i],far),places[j])) { j += 1 continue }
+            if !valid(clip(reads[i],places[j])) && !valid(clip(reads[j],places[i])) { j += 1 continue }
             places[i] = around(places[i],places[j])
+            reads[i] = around(expandRect(places[i],far),context(layers,places[i],shown,fx))
             n -= 1
             places[j] = places[n]
+            reads[j] = reads[n]
             // The larger one may now reach those before it.
             i = 0
             j = 1
@@ -275,44 +269,54 @@ fn unite(places:*Rect,count:i64,far:i32) -> i64 {
     return n
 }
 
-// Something small often lies above a window that hides everything else in r, as a
-// notification over a video, and its own round corners show what is below. Only
-// these places have to be put together then. The first holds all that is drawn
-// above, with shadows and rings, and around a blur what it reads. Parts is the
-// rest of r. Nothing is said when it is not worth it.
-const MOST_PLACES = 5
+// Only a usable, stationary picture can prove that a layer below is hidden.
+fn canCover(l:*const Layer) -> bool {
+    return l.picture!=0 && !l.shaped && !l.stale && !l.through && !l.moving && !l.ghost &&
+        !valid(l.destination) && !scaled(l) && opaque(*l)
+}
+
+// Put together what lies above the opaque interior, its rounded corners,
+// and up to four strips outside it. A panel can extend the visible damage
+// sideways as well as down, or contribute damage of its own in this batch.
+const MOST_PLACES = 1+4+4
 struct Above { cover:i64, places:[MOST_PLACES]Rect, count:i64, parts:[MOST_PARTS]Rect, partCount:i64 }
 const WORTH_PIXELS = 16384
-fn smallAbove(layers:*const Stack,r:Rect,fx:Effects) -> Above {
+fn smallAbove(layers:*const Stack,shown:Rect,fx:Effects) -> Above {
     var out = Above { cover:-1 }
-    var place:Rect
+    if size(shown)<WORTH_PIXELS { return out }
     for i in 0..layers.len rev {
         let l = &layers.data[i]
-        if effectiveAlpha(*l)==0 { continue }
+        let inner = clip(shown,l.bounds)
+        if !valid(inner) || size(inner)*2<size(shown) || !canCover(l) { continue }
+        var place:Rect
+        for j in i+1..layers.len {
+            let higher = &layers.data[j]
+            if effectiveAlpha(*higher)==0 { continue }
+            var area = footprint(higher,higher.bounds,fx)
+            if !valid(clip(area,inner)) { continue }
+            if higher.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
+            area = clip(area,inner)
+            if valid(place) { place = around(place,area) } else { place = area }
+        }
         var places:[MOST_PLACES]Rect
         var n:i64 = 0
         if valid(place) { places[0] = place n = 1 }
-        let corners = cornersIn(l,r,&places[n])
-        if corners>=0 {
-            n += corners
-            if n==0 || l.picture==0 || fadesOver(l) { break }
-            n = unite(&places[0],n,2*blurReach(fx))
-            var taken:i64 = 0
-            for j in 0..n { taken += size(places[j]) }
-            if taken*2>size(r) || size(r)-taken<WORTH_PIXELS { break }
-            let k = leftOver(r,&places[0],n,&out.parts[0])
-            if k<0 { break }
-            out.cover = i
-            out.places = places
-            out.count = n
-            out.partCount = k
-            break
-        }
-        var area = footprint(l,l.bounds,fx)
-        if !valid(clip(area,r)) { continue }
-        if l.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
-        area = clip(area,r)
-        if valid(place) { place = around(place,area) } else { place = area }
+        let corners = cornersIn(l,inner,&places[n])
+        if corners<0 { break }
+        n += corners
+        n += without(shown,inner,&places[n])
+        if n==0 { break }
+        n = unite(&places[0],n,layers,shown,fx)
+        var taken:i64 = 0
+        for j in 0..n { taken += size(places[j]) }
+        if taken*2>size(shown) || size(shown)-taken<WORTH_PIXELS { break }
+        let k = leftOver(shown,&places[0],n,&out.parts[0])
+        if k<0 { break }
+        out.cover = i
+        out.places = places
+        out.count = n
+        out.partCount = k
+        break
     }
     return out
 }
@@ -328,7 +332,8 @@ fn join(p:*Repairs,layers:*const Stack,fx:Effects) {
             let all = around(p.items[i],p.items[j])
             var most = p.items[i]
             if size(p.items[j])>size(most) { most = p.items[j] }
-            if size(all)*8>(size(p.items[i])+size(p.items[j]))*9 || oneWindow(layers,most,fx) { j += 1 continue }
+            if size(all)*8>(size(p.items[i])+size(p.items[j]))*9 ||
+                oneWindow(layers,most,fx) || (blurEnabled(fx) && smallAbove(layers,most,fx).cover>=0) { j += 1 continue }
             p.items[i] = all
             p.len -= 1
             p.items[j] = p.items[p.len]
@@ -340,20 +345,30 @@ fn join(p:*Repairs,layers:*const Stack,fx:Effects) {
     }
 }
 
-// The largest part of r that an opaque window above hides, whatever is drawn
-// there before. A blur reads around itself, so it keeps that distance.
-fn hiddenPart(layers:*const Stack,start:i64,r:Rect,fx:Effects) -> Rect {
+// The largest part of this layer's footprint hidden by one opaque interior.
+// Only blurs below the cover can read these pixels. Include this layer's
+// own blur since its shadow and ring are already in the buffer when it runs.
+fn hiddenPart(layers:*const Stack,index:i64,r:Rect,fx:Effects) -> Rect {
     var best:Rect
-    for j in start..layers.len {
+    var margin:i32 = 0
+    let reach = blurReach(fx)
+    for j in index..layers.len {
         let l = &layers.data[j]
-        var h = l.bounds
-        if l.styled && l.style.radius>l.style.ring {
-            let n = l.style.radius-l.style.ring
-            h = Rect { x:h.x,y:h.y+n,right:h.right,bottom:h.bottom-n }
+        if j>index && canCover(l) {
+            let b = l.bounds
+            var n:i32 = 0
+            if drawsStyles && l.styled && !l.full && !l.plain { n = larger(0,l.style.radius-l.style.ring) }
+            for inner in [Rect { x:b.x+n,y:b.y,right:b.right-n,bottom:b.bottom },
+                    Rect { x:b.x,y:b.y+n,right:b.right,bottom:b.bottom-n }] {
+                let h = clip(expandRect(inner,-margin),r)
+                if valid(h) && (!valid(best) || size(h)>size(best)) {
+                    if contains(h,r) { return r }
+                    best = h
+                }
+                if n==0 { break }
+            }
         }
-        if !hides(l,h) { continue }
-        h = clip(expandRect(h,-2*blurReach(fx)),r)
-        if valid(h) && (!valid(best) || size(h)>size(best)) { best = h }
+        if reach>0 && l.blurCount>0 && effectiveAlpha(*l)!=0 { margin += reach }
     }
     return best
 }
@@ -397,16 +412,20 @@ fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
 // the backdrop a blur samples. After the single-cover test, try a bounded
 // union of stationary opaque interiors. A gap or overflow means repaint.
 fn damageCovered(layers:*Stack,start:i64,r:Rect) -> bool {
-    if covered(layers,start,r) { return true }
+    for i in start..layers.len {
+        let l = &layers.data[i]
+        if canCover(l) && hides(l,r) { return true }
+        // A blur below a later cover can carry this damage past its edge.
+        if l.blurCount!=0 { return false }
+    }
     if layers.len-start<2 { return false }
     var holes:[MOST_PARTS]Rect
     var n:i64 = 0
     for i in start..layers.len {
         let l = &layers.data[i]
-        if l.blurCount!=0 { return false }
-        if l.moving || l.ghost || l.shaped || l.stale || l.through || valid(l.destination) { continue }
+        if !canCover(l) { continue }
         let area = clip(r,l.bounds)
-        if !valid(area) || !opaque(*l) || scaled(l) { continue }
+        if !valid(area) { continue }
         if hides(l,area) {
             if n==MOST_PARTS { return false }
             holes[n] = area
@@ -598,7 +617,6 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,glas
         add(p,layerBounds(&layers.data[i],fx))
         changes += 1
     }
-    expandBlurDamage(layers,p,fx)
 }
 
 // Reconstruct the new footprint once. Only the uncovered strips of the

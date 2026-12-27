@@ -627,11 +627,15 @@ fn clear32(d:Display,root:Xid) -> Xid {
     put(d,id,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
     return id
 }
-fn glass(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+fn glassWith(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64,level:u64) -> Xid {
     let id = popup(d,root,x,y,w,h,rgb)
     put(d,id,"_LOPIX_BLUR_REGION_V1",[0u64,0,32767,32767][..])
-    put(d,id,"_LOPIX_GLASS_V1",[128u64][..])
+    var g = [level]
+    put(d,id,"_LOPIX_GLASS_V1",g[..])
     return id
+}
+fn glass(d:Display,root:Xid,x:i32,y:i32,w:u32,h:u32,rgb:u64) -> Xid {
+    return glassWith(d,root,x,y,w,h,rgb,128)
 }
 
 struct Sheet { window:Xid, tiles:[256]Xid, count:i64, across:i64 }
@@ -669,7 +673,7 @@ fn draw(d:Display,s:*const Sheet,turn:i64,from:i64,to:i64) {
     XUngrabServer(d)
 }
 
-enum Over { None, Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar, Faint, Low }
+enum Over { None, Note, Styled, Glass, Edge, Pile, Apart, Bars, Outside, Bar, Faint, Low, Panel, Veil, TopPanel, SidePanel }
 fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
     let soft = [14u64,1,0x8090ff,0,12,36,153,2,8,102]
     match what {
@@ -707,12 +711,32 @@ fn above(d:Display,root:Xid,what:i64,out:*Xid) -> i64 {
         }
         // Over a round corner of the large window.
         Over.Low => { out[0] = glass(d,root,521,391,111,81,0x204060) return 1 }
+        Over.Panel => { out[0] = glassWith(d,root,0,437,640,43,0x18202c,240) return 1 }
+        // The transparent veil keeps the repair whole even on an opaque sheet.
+        Over.Veil => {
+            out[0] = glassWith(d,root,0,437,640,43,0x18202c,240)
+            out[1] = clear32(d,root)
+            return 2
+        }
+        Over.TopPanel => {
+            out[0] = glassWith(d,root,0,0,640,41,0x1c2028,240)
+            out[1] = popup(d,root,451,47,141,83,0x3070b0)
+            put(d,out[1],"_LOPIX_WINDOW_STYLE_V1",[12u64,0,0,0,0,0,0,0,0,0][..])
+            return 2
+        }
+        Over.SidePanel => {
+            out[0] = glassWith(d,root,0,0,53,480,0x1c1828,240)
+            out[1] = popup(d,root,59,337,123,91,0x3070b0)
+            put(d,out[1],"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+            put(d,out[1],"_NET_WM_WINDOW_OPACITY",[0x90000000u64][..])
+            return 2
+        }
         Over.Outside => { out[0] = popup(d,root,561,201,75,91,0x2040a0) return 1 }
         _ => { out[0] = glass(d,root,0,440,640,40,0x101010) out[1] = popup(d,root,421,33,181,71,0x2040a0) return 2 }
     }
 }
 enum Edge { Square, Round, Ring }
-struct Scene { name:*const u8, x:i32, y:i32, w:i32, h:i32, edge:i64, over:i64, from:i64, to:i64, split:bool }
+struct Scene { name:*const u8, x:i32, y:i32, w:i32, h:i32, edge:i64, over:i64, from:i64, to:i64, split:bool, hidden:bool }
 
 fn mark(n:*i64,kind:*const u8) -> bool {
     n[0] += 1
@@ -853,6 +877,30 @@ fn structuralPictures(d:Display,root:Xid,n:*i64) -> bool {
     XDestroyWindow(d,w)
     return true
 }
+// The same background in one rectangle, then in overlapping parts.
+// The horizontal cuts cross a row of contrasting tiles. Rounding the
+// window must leave the middle of each of those rows unchanged, too.
+fn glassBands(d:Display,root:Xid) -> bool {
+    var base:Sheet
+    if !sheet(d,root,0,0,640,480,true,&base) { return false }
+    defer XDestroyWindow(d,base.window)
+    draw(d,&base,1,0,99)
+    XMapWindow(d,base.window)
+    let w = glass(d,root,121,89,257,163,0x183042)
+    defer XDestroyWindow(d,w)
+    XMapWindow(d,w)
+    if !settled(d,root,false) { return false }
+    for i in 0..WIDE*HIGH { full[i] = seen[i] }
+    put(d,w,"_LOPIX_BLUR_REGION_V1",[0u64,0,257,7, 0,5,257,81, 0,86,257,77][..])
+    if !again(d,root) || unlike(&full[0],&seen[0])!=0 { return false }
+    put(d,w,"_LOPIX_WINDOW_STYLE_V1",[5u64,0,0,0,0,0,0,0,0,0][..])
+    if !settled(d,root,true) { return false }
+    for y in 89..252 { for x in 126..373 {
+        if full[y*WIDE+x]!=seen[y*WIDE+x] { return false }
+    } }
+    return true
+}
+
 fn split(d:Display,root:Xid) -> i64 {
     let scenes = [
         Scene { name:"a shadow",w:640,h:480,over:Over.Note,to:99,split:true },
@@ -868,12 +916,19 @@ fn split(d:Display,root:Xid) -> i64 {
         Scene { name:"over its edge",x:21,y:19,w:601,h:441,over:Over.Outside,to:99,split:true },
         Scene { name:"round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,over:Over.Note,to:99,split:true },
         Scene { name:"between round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,over:Over.Outside,from:1,to:8,split:true },
-        Scene { name:"beside a glass bar",w:640,h:440,over:Over.Bar,to:99 },
+        Scene { name:"beside a glass bar",w:640,h:440,over:Over.Bar,to:99,split:true },
+        // Odd seams exercise both phases of the blur grid. All three passes
+        // must agree on every pixel, even with a veil forcing a whole repair.
+        Scene { name:"bottom panel",w:640,h:437,over:Over.Panel,to:99,split:true },
+        Scene { name:"hidden shadows",w:640,h:437,over:Over.Panel,to:99,hidden:true,split:true },
+        Scene { name:"hidden shadows under a veil",w:640,h:437,over:Over.Veil,to:99,hidden:true },
+        Scene { name:"top panel and corners",y:41,w:640,h:439,over:Over.TopPanel,to:99,hidden:true,split:true },
+        Scene { name:"side panel and opacity",x:53,w:587,h:480,over:Over.SidePanel,to:99,hidden:true,split:true },
         Scene { name:"only round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,to:99,split:true },
         Scene { name:"a ring and a shadow",x:21,y:19,w:601,h:441,edge:Edge.Ring,to:99,split:true },
         Scene { name:"the lower corners",x:21,y:19,w:601,h:441,edge:Edge.Ring,from:4,to:99,split:true },
         Scene { name:"a ring below a style",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Styled,to:99,split:true },
-        // Its blur reaches over the edge, and so does the repair.
+        // Two adjacent strips meet at the corner and take the whole repair.
         Scene { name:"a corner below glass",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Low,to:99 },
         Scene { name:"glass over a window",x:21,y:19,w:601,h:441,over:Over.Glass,to:99,split:true },
         Scene { name:"glass over a ring",x:21,y:19,w:601,h:441,edge:Edge.Ring,over:Over.Glass,to:99,split:true },
@@ -884,8 +939,17 @@ fn split(d:Display,root:Xid) -> i64 {
     if !structuralPictures(d,root,&n) { return 66 }
     if !seamPictures(d,root,&n) { return 67 }
     if !patchPictures(d,root,&n) { return 68 }
+    if !glassBands(d,root) { io_println("glass bands changed the blur") return 69 }
     for s in scenes {
         for pass in 0..3 {
+            var hidden:[5]Xid
+            if s.hidden {
+                // The shadows fit under the sheet and stay clear of all panels.
+                for i in 0..5 {
+                    hidden[i] = XCreateSimpleWindow(d,root,130+62*i as i32,100+39*i as i32,100,81,0,0,0xe04231)
+                    XMapWindow(d,hidden[i])
+                }
+            }
             var cover:Sheet
             if !sheet(d,root,s.x,s.y,s.w,s.h,(pass==0 && s.edge!=Edge.Ring) || pass==2,&cover) { return 60 }
             if s.edge==Edge.Round { put(d,cover.window,"_LOPIX_WINDOW_STYLE_V1",[12u64,0,0,0,0,0,0,0,0,0][..]) }
@@ -921,11 +985,17 @@ fn split(d:Display,root:Xid) -> i64 {
                 }
                 var kind:*const u8 = "whole"
                 if pass>0 && s.split { kind = "split" }
+                if pass>0 {
+                    if s.over==Over.TopPanel { kind = "split corners" }
+                    else if s.over==Over.Veil { kind = "whole quiet" }
+                    else if s.over==Over.Panel || s.over==Over.SidePanel { kind = "split quiet" }
+                }
                 if !mark(&n,kind) { return 64 }
             }
             for i in 0..count { XDestroyWindow(d,small[i]) }
             if veil!=0 { XDestroyWindow(d,veil) }
             XDestroyWindow(d,cover.window)
+            if s.hidden { for w in hidden { XDestroyWindow(d,w) } }
         }
     }
     io_println("at the end")

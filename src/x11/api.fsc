@@ -54,6 +54,7 @@ extern "libXdamage.so.1" fn XDamageSubtract(d:Display,id:Xid,repair:Xid,parts:Xi
 extern "libXrender.so.1" fn XRenderQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
 extern "libXrender.so.1" fn XRenderFindVisualFormat(d:Display,v:*u8) -> *u8
 extern "libXrender.so.1" fn XRenderCreatePicture(d:Display,p:Xid,fmt:*u8,mask:u64,a:*u8) -> Xid
+extern "libXrender.so.1" fn XRenderSetPictureClipRectangles(d:Display,p:Xid,x:i32,y:i32,rects:*const Rectangle,n:i32)
 extern "libXrender.so.1" fn XRenderFreePicture(d:Display,p:Xid)
 extern "libXrender.so.1" fn XRenderFillRectangle(d:Display,op:i32,p:Xid,c:*Color,x:i32,y:i32,w:u32,h:u32)
 extern "libXrender.so.1" fn XRenderComposite(d:Display,op:i32,src:Xid,mask:Xid,dst:Xid,sx:i32,sy:i32,mx:i32,my:i32,x:i32,y:i32,w:u32,h:u32)

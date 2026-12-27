@@ -8,7 +8,7 @@ import scene.damage
 const BACKDROPS = 4
 // Quiet counts blurs of the whole window without a change below. The second
 // one is kept, so a window that moves pays nothing.
-struct Backdrop { window:Xid, layer:i64, area:Rect, reach:i32, quiet:i32, pixmap:Xid, picture:Xid, used:i64 }
+struct Backdrop { window:Xid, layer:i64, area:Rect, inputs:Rect, quiet:i32, pixmap:Xid, picture:Xid, used:i64 }
 var backdrops:[BACKDROPS]Backdrop
 var backdropClock:i64 = 0
 var backdropHits:i64 = 0
@@ -26,7 +26,7 @@ fn dropBackdrops(d:Display) {
 fn touchBackdrops(d:Display,layer:i64,r:Rect) {
     for i in 0..BACKDROPS {
         let b = &backdrops[i]
-        if b.window!=0 && layer<b.layer && valid(clip(expandRect(b.area,b.reach),r)) { dropBackdrop(d,b) }
+        if b.window!=0 && layer<b.layer && valid(clip(b.inputs,r)) { dropBackdrop(d,b) }
     }
 }
 fn findBackdrop(window:Xid) -> *Backdrop {
@@ -42,13 +42,13 @@ fn showBackdrop(d:Display,b:*Backdrop,to:Xid,part:Rect) {
         (part.right-part.x) as u32,(part.bottom-part.y) as u32)
 }
 // Called when all of area, the visible window, has its blur in from.
-fn keepBackdrop(d:Display,overlay:Xid,from:Xid,fmt:*u8,depth:u32,window:Xid,layer:i64,area:Rect,reach:i32) {
+fn keepBackdrop(d:Display,overlay:Xid,from:Xid,fmt:*u8,depth:u32,window:Xid,layer:i64,area:Rect,inputs:Rect) {
     var b = findBackdrop(window)
     if b==null {
         b = &backdrops[0]
         for i in 1..BACKDROPS { if backdrops[i].used<b.used { b = &backdrops[i] } }
         dropBackdrop(d,b)
-        *b = Backdrop { window:window,layer:layer,area:area,reach:reach }
+        *b = Backdrop { window:window,layer:layer,area:area,inputs:inputs }
     }
     backdropClock += 1
     b.used = backdropClock

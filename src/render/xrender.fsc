@@ -37,6 +37,7 @@ fn resize(d:Display,overlay:Xid,t:*Target) -> bool {
 
 var pixels:i64 = 0
 var directCopies:i64 = 0
+var directPixels:i64 = 0
 var repairs:i64 = 0
 var blurUs:i64 = 0
 var copyUs:i64 = 0
@@ -49,24 +50,36 @@ fn drawBlurRegions(d:Display,t:*Target,layers:*Stack,index:i64,r:Rect,shown:Rect
     let l = &layers.data[index]
     if l.blurCount<=0 || effectiveAlpha(*l)==0 { return }
     let t0 = os_clock_ns()
-    let needed = clip(blurNeeded(layers,index,shown,fx),r)
-    var parts:[3*MAX_BLUR_RECTS]Rect
-    var count:i64 = 0
-    for j in 0..l.blurCount { count += blurParts(l,j,fx,&parts[count]) }
+    let needed = clip(blurInputs(layers,index+1,layers.len,shown,fx),r)
+    var parts:[MAX_BLUR_PARTS]Rect
+    let count = blurAreas(l,fx,&parts[0])
     var kept = findBackdrop(l.window)
     if kept!=null && (kept.picture==0 || l.animAlpha!=65535 || l.moving) { kept = null }
     var whole = l.animAlpha==65535 && !l.moving
+    var visible:i64 = 0
     for j in 0..count {
         let q = clip(parts[j],needed)
         if !valid(q) { continue }
-        if covered(layers,index+1,q) { whole = false continue }
+        let hiddenArea = hiddenPart(layers,index,q,fx)
+        if valid(hiddenArea) {
+            whole = false
+            if contains(hiddenArea,q) { continue }
+        }
         if kept!=null { showBackdrop(d,kept,t.back,q) continue }
-        if !blurPart(d,&t.blur,t.buffer,t.back,t.blurFmt,q,fx,l.animAlpha) { return }
+        parts[visible] = q
+        visible += 1
+    }
+    var start:i64 = 0
+    while start<visible {
+        let n = blurGroup(&parts[start],visible-start,fx)
+        if !blurPart(d,&t.blur,t.buffer,t.back,t.blurFmt,&parts[start],n,fx,l.animAlpha) { return }
+        start += n
     }
     // Only what is shown is right to the last pixel, see context.
     let area = clip(l.bounds,t.bounds)
     if whole && kept==null && contains(shown,area) {
-        keepBackdrop(d,t.overlay,t.back,t.blurFmt,t.depth,l.window,index,area,2*blurReach(fx))
+        let inputs = blurInputs(layers,0,index+1,area,fx)
+        keepBackdrop(d,t.overlay,t.back,t.blurFmt,t.depth,l.window,index,area,inputs)
     }
     let dt = (os_clock_ns()-t0)/1000
     if dt>0 { blurUs += dt }
@@ -77,57 +90,49 @@ fn copyWindow(d:Display,t:*Target,l:*Layer,q:Rect) {
     // A movement may have left it in another size.
     fitPicture(d,l)
     XRenderComposite(d,1,l.picture,0,t.front,q.x-l.bounds.x,q.y-l.bounds.y,0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    repairs += 1
+    pixels += size(q)
     directCopies += 1
+    directPixels += size(q)
 }
 fn showBack(d:Display,t:*Target,q:Rect) {
     XRenderComposite(d,1,t.back,0,t.front,q.x,q.y,0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
 }
 
 fn paint(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
-    if !t.hold {
-        let above = smallAbove(layers,shown,fx)
-        if above.cover>=0 {
-            // First what takes time and is not seen. The copies then follow each
-            // other, and together they are as large as the one they replace.
-            t.hold = true
-            for i in 0..above.count { paintWhole(d,t,layers,above.places[i],fx) }
-            t.hold = false
-            let start = os_clock_ns()
-            for i in 0..above.partCount {
-                copyWindow(d,t,&layers.data[above.cover],above.parts[i])
-                repairs += 1
-                pixels += size(above.parts[i])
-            }
-            for i in 0..above.count { showBack(d,t,above.places[i]) }
-            let us = (os_clock_ns()-start)/1000
-            if us>0 { copyUs += us }
-            return
-        }
+    let above = smallAbove(layers,shown,fx)
+    if above.cover<0 {
+        paintWhole(d,t,layers,shown,fx)
+        return
     }
-    paintWhole(d,t,layers,shown,fx)
+    // Finish the boundary and all its sampling in scratch before updating
+    // the overlay. Only the disjoint output rectangles go to the front.
+    t.hold = true
+    for i in 0..above.count { paintWhole(d,t,layers,above.places[i],fx) }
+    t.hold = false
+    let start = os_clock_ns()
+    for i in 0..above.partCount {
+        copyWindow(d,t,&layers.data[above.cover],above.parts[i])
+    }
+    for i in 0..above.count { showBack(d,t,above.places[i]) }
+    let us = (os_clock_ns()-start)/1000
+    if us>0 { copyUs += us }
 }
 fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
     let r = context(layers,shown,t.bounds,fx)
     let tPaint0 = os_clock_ns()
     let w = (r.right-r.x) as u32
     let h = (r.bottom-r.y) as u32
-    repairs += 1
-    pixels += (w as i64)*(h as i64)
     var first:i64 = 0
     var clearArea = true
     var top = true
     for i in 0..layers.len rev {
         let l = &layers.data[i]
         if effectiveAlpha(*l)==0 || !valid(clip(footprint(l,l.bounds,fx),r)) { continue }
-        if hides(l,r) {
+        if top && l.through && hides(l,r) { return } // The server shows it.
+        if canCover(l) && hides(l,r) {
             // The back buffer is scratch, never a source of retained pixels.
-            if top && !t.hold && !fadesOver(l) {
-                if l.picture==0 {
-                    // The server shows it.
-                    repairs -= 1
-                    pixels -= (w as i64)*(h as i64)
-                    return
-                }
+            if top && !t.hold {
                 copyWindow(d,t,l,shown)
                 let dtD = (os_clock_ns() - tPaint0) / 1000
                 if dtD > 0 { copyUs += dtD }
@@ -139,24 +144,30 @@ fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
         }
         top = false
     }
+    repairs += 1
+    pixels += size(r)
     if clearArea {
         XRenderFillRectangle(d,1,t.back,&t.backdrop,r.x,r.y,w,h)
     }
     let bl = blurEnabled(fx)
     for i in first..layers.len {
         let l = &layers.data[i]
-        if l.picture==0 { continue }
+        if l.picture==0 || effectiveAlpha(*l)==0 { continue }
+        let area = clip(footprint(l,l.bounds,fx),r)
+        if !valid(area) { continue }
+        var parts:[4]Rect
+        let count = without(area,hiddenPart(layers,i,area,fx),&parts[0])
+        if count==0 { continue }
         fitPicture(d,l)
         let layer = *l
-        let ea = effectiveAlpha(layer)
-        if ea==0 { continue }
         var skin:*Skin = null
-        if dressed(&layer,fx) && valid(clip(footprint(&layer,layer.bounds,fx),r)) {
-            skin = drawAround(d,t.overlay,t.back,&layer,fx,r)
+        if dressed(&layer,fx) {
+            for j in 0..count { skin = drawAround(d,t.overlay,t.back,&layer,fx,parts[j]) }
         }
+        // Sample each blur once, after all of the visible decoration.
         if bl && layer.blurCount>0 { drawBlurRegions(d,t,layers,i,r,shown,fx) }
         if !valid(clip(layer.bounds,r)) { continue }
-        drawOwn(d,t,layers,i,&layer,skin,r,fx)
+        for j in 0..count { drawOwn(d,t,&layer,skin,parts[j]) }
         if layer.shot.picture==0 || !layer.moving { continue }
         // How it was before, less and less of it.
         var old = layer
@@ -168,7 +179,7 @@ fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
         old.mask = 0
         old.maskAlpha = 65535
         syncMask(d,&old)
-        if old.maskAlpha!=0 { drawOwn(d,t,layers,i,&old,skin,r,fx) }
+        if old.maskAlpha!=0 { for j in 0..count { drawOwn(d,t,&old,skin,parts[j]) } }
         if old.mask!=0 { XRenderFreePicture(d,old.mask) }
     }
     if t.hold {
@@ -182,18 +193,19 @@ fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
 }
 
 // The window itself, without what is around it.
-fn drawOwn(d:Display,t:*Target,layers:*const Stack,index:i64,layer:*const Layer,skin:*const Skin,r:Rect,fx:Effects) {
+fn drawOwn(d:Display,t:*Target,layer:*const Layer,skin:*const Skin,r:Rect) {
     let q = clip(layer.bounds,r)
+    if !valid(q) { return }
     if skin!=null {
         var rest:[3]Rect
         let n = drawRound(d,t.back,skin,layer,r,&rest[0])
         for j in 0..n {
             let part = clip(q,rest[j])
-            if valid(part) { blend(d,t,layers,index,layer,part,fx) }
+            if valid(part) { blend(d,t,layer,part) }
         }
         return
     }
-    if !layer.shaped { blend(d,t,layers,index,layer,q,fx) return }
+    if !layer.shaped { blend(d,t,layer,q) return }
     // SHAPE coordinates start inside the border. The named pixmap
     // starts at the outside edge. Server region bands are disjoint.
     for j in 0..(layer.count as i64) {
@@ -201,19 +213,14 @@ fn drawOwn(d:Display,t:*Target,layers:*const Stack,index:i64,layer:*const Layer,
         let x = layer.border+a.x as i32
         let y = layer.border+a.y as i32
         let part = clip(q,shownAt(layer,Rect { x:x,y:y,right:x+a.width as i32,bottom:y+a.height as i32 }))
-        if valid(part) { blend(d,t,layers,index,layer,part,fx) }
+        if valid(part) { blend(d,t,layer,part) }
     }
 }
 
-fn blend(d:Display,t:*Target,layers:*const Stack,index:i64,layer:*const Layer,area:Rect,fx:Effects) {
+fn blend(d:Display,t:*Target,layer:*const Layer,q:Rect) {
     var op:i32 = 3
     // The edge of a picture in another size covers its pixels only in part.
     if opaque(*layer) && !scaled(layer) { op = 1 }
-    var parts:[4]Rect
-    let n = without(area,hiddenPart(layers,index+1,area,fx),&parts[0])
-    for k in 0..n {
-        let q = parts[k]
-        XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-layer.bounds.x,q.y-layer.bounds.y,0,0,
-            q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
-    }
+    XRenderComposite(d,op,layer.picture,layer.mask,t.back,q.x-layer.bounds.x,q.y-layer.bounds.y,0,0,
+        q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
 }

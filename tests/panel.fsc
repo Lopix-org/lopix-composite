@@ -1,0 +1,153 @@
+// Full-window Present copies on a private software display. Only a 12x24
+// patch touching the panel edge changes between the two immutable pixmaps.
+import x11.api
+import session as s
+import observer as o
+import delivery
+import process
+import std.io
+import std.os
+
+extern "libXpresent.so.1" fn XPresentPixmap(d:Display,w:Xid,p:Xid,serial:u32,valid:Xid,update:Xid,x:i32,y:i32,target:Xid,wait:Xid,idle:Xid,options:u32,msc:u64,divisor:u64,remainder:u64,notifies:*u8,n:i32)
+extern "libXpresent.so.1" fn XPresentQueryVersion(d:Display,major:*i32,minor:*i32) -> i32
+
+// The first field is main-thread runtime in nanoseconds.
+fn cpuNs(pid:i32) -> i64 {
+    var path:[64]u8
+    var buf:[128]u8
+    s.snprintf(&path,64,"/proc/%d/schedstat",pid,0,0)
+    if s.load(&path,buf[..])<1 { return -1 }
+    return s.strtol(&buf,null,10)
+}
+
+// Read only a complete new line from this private server. Take both
+// snapshots outside the CPU timing interval.
+fn serverStats(buf:[]u8) -> bool {
+    let old = s.load("/tmp/server",buf)
+    if old<0 || kill(s.serverPid,12)!=0 { return false }
+    for i in 0..200 {
+        os_sleep_ms(10)
+        let n = s.load("/tmp/server",buf)
+        if n>old && buf[n-1]==10 && s.strstr(buf.ptr+old,"LOPIX_METRICS_V1 ")!=null {
+            return s.lastCounter(buf.ptr+old," overflow=")==0
+        }
+    }
+    return false
+}
+
+fn panel(blur:bool,five:bool) -> bool {
+    s.deliveryRate = "60"
+    if s.setenv("DELIVERY_SCREEN","1920x1080",1)!=0 || !s.host(true) { return false }
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    let root = XRootWindow(d,0)
+    var a:i32
+    var b:i32
+    if XPresentQueryVersion(d,&a,&b)==0 { return false }
+    if five {
+        for i in 0..5 {
+            let small = XCreateSimpleWindow(d,root,(100+120*i) as i32,(50+60*i) as i32,900,615,0,0,0x884411)
+            o.XMapWindow(d,small)
+        }
+    }
+    var v:o.VisualInfo
+    if o.XMatchVisualInfo(d,0,32,4,&v)==0 { return false }
+    var attr = o.Settings { background:0xff000000,colormap:o.XCreateColormap(d,root,v.visual,0) }
+    let w = o.XCreateWindow(d,root,0,0,1920,1032,0,32,1,v.visual,8202,&attr)
+    o.put(d,w,"_NET_WM_OPAQUE_REGION",[0u64,0,1920,1032][..])
+    o.put(d,w,"_NET_WM_BYPASS_COMPOSITOR",[2u64][..])
+    o.XMapWindow(d,w)
+    let bar = o.glassWith(d,root,0,1032,1920,48,0x111111,240)
+    o.put(d,bar,"_LOPIX_WINDOW_STYLE_V1",[0u64,0,0,0,0,0,0,0,0,0][..])
+    var property = XInternAtom(d,"_NET_WM_WINDOW_TYPE_DOCK",0)
+    XChangeProperty(d,bar,XInternAtom(d,"_NET_WM_WINDOW_TYPE",0),4,32,0,&property,1)
+    o.XMapWindow(d,bar)
+    var frames:[2]Xid
+    for i in 0..2 {
+        frames[i] = XCreatePixmap(d,w,1920,1032,32)
+        let pic = XRenderCreatePicture(d,frames[i],XRenderFindVisualFormat(d,v.visual),0,null)
+        var base = Color { red:0x8888,green:0x9999,blue:0xeeee,alpha:65535 }
+        var patch = Color { red:(i*65535) as u16,green:0x2222,blue:0x1111,alpha:65535 }
+        XRenderFillRectangle(d,1,pic,&base,0,0,1920,1032)
+        XRenderFillRectangle(d,1,pic,&patch,1123,1008,12,24)
+        XRenderFreePicture(d,pic)
+    }
+    XSync(d,0)
+    if blur {
+        if !s.replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 blur=4\n"[..]) { return false }
+    } else {
+        if !s.replaceProfile("v2 backdrop=basic shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 blur=0\n"[..]) { return false }
+    }
+    let cmargs = [s.CM,"--profile",s.PROFILE,"--stats",null as Arg]
+    let cm = spawn(cmargs[..],-1,s.LOG)
+    if cm<=0 || !s.awaitText(s.LOG,"ready") { return false }
+    os_sleep_ms(200)
+    var before:[8192]u8
+    var after:[8192]u8
+    let metrics = getenv("PANEL_METRICS")!=null
+    var startStats:[8192]u8
+    var endStats:[8192]u8
+    if s.snapshot(cm,before[..])<=0 { return false }
+    if metrics && !serverStats(startStats[..]) { return false }
+    let c0 = cpuNs(s.serverPid)
+    let t0 = os_clock_ns()
+    // Async | Copy. Both pixmaps remain valid for the entire run.
+    for i in 0..120 {
+        if i>0 && !untilTime(t0+i*1000000000/60) { return false }
+        XPresentPixmap(d,w,frames[i%2],(i+1) as u32,0,0,0,0,0,0,0,3,0,0,0,null,0)
+        XFlush(d)
+    }
+    XSync(d,0)
+    os_sleep_ms(80)
+    let cpu = cpuNs(s.serverPid)-c0
+    if c0<=0 || cpu<=0 || s.snapshot(cm,after[..])<=0 { return false }
+    if metrics && !serverStats(endStats[..]) { return false }
+    io_print("panel")
+    field("blur",4*blur as i64)
+    field("covered",5*five as i64)
+    field("cpu_us",cpu/1000)
+    for key in ["frames="," damage="," pixels="," repairs="," direct="," direct_pixels="," shadow_ops=",
+            " blur_ops="," blur_pixels="," present_us="," through="," errors="] {
+        let start = s.lastCounter(&before,key)
+        let end = s.lastCounter(&after,key)
+        if start<0 && s.strstr(key,"direct_pixels=")!=null && getenv("PANEL_COMPARE")!=null { continue }
+        if start<0 || end<start { return false }
+        if key[0]!=32 { io_print(" ") }
+        io_print(key) io_print_i64(end-start)
+    }
+    if metrics {
+        for key in [" present_copy="," present_cpu_bytes="," present_cpu_pixels=",
+                " xrender_src_cpu_ops="," xrender_src_cpu_pixels="," xrender_over_cpu_ops="," xrender_over_cpu_pixels=",
+                " render_batches="," render_batch_ns="," input_wait_count="," input_wait_ns="] {
+            let start = s.lastCounter(&startStats,key)
+            let end = s.lastCounter(&endStats,key)
+            if start<0 || end<start { io_print(" missing") io_println(key) return false }
+            io_print(key) io_print_i64(end-start)
+        }
+        let presented = s.lastCounter(&endStats," present_cpu_pixels=")-s.lastCounter(&startStats," present_cpu_pixels=")
+        if presented!=120*1920*1032 { return false }
+    }
+    io_println("")
+    if !o.expect(d,root,1125,1010,0xff2211) { return false }
+    if kill(cm,15)!=0 || !finish(cm,3,0) { return false }
+    let submitted = s.lastCounter(&after,"frames=")-s.lastCounter(&before,"frames=")
+    // Older comparison binaries predate direct_pixels. Still report their costs.
+    let initial = s.lastCounter(&before," direct_pixels=")
+    if submitted<=0 || s.lastCounter(&after," through=")!=0 || s.lastCounter(&after," errors=")!=0 { return false }
+    if initial<0 { return getenv("PANEL_COMPARE")!=null }
+    var blurred:i64 = 0
+    if blur { blurred = submitted*1920*6 }
+    return s.lastCounter(&after," direct_pixels=")-initial==submitted*1920*1032 &&
+        s.lastCounter(&after," direct=")-s.lastCounter(&before," direct=")==submitted &&
+        s.lastCounter(&after," shadow_ops=")==s.lastCounter(&before," shadow_ops=") &&
+        s.lastCounter(&after," blur_pixels=")-s.lastCounter(&before," blur_pixels=")==blurred &&
+        (s.lastCounter(&after," blur_ops=")>s.lastCounter(&before," blur_ops="))==blur
+}
+
+fn main(argc:i64,argv:**u8) -> i64 {
+    if argc!=2 || access(s.CM,1)!=0 || access("/work/session",1)!=0 { return 1 }
+    if panel(s.strstr(argv[1],"panel-on-")!=null,s.strstr(argv[1],"-5")!=null) { return 0 }
+    s.dump(s.LOG)
+    return 1
+}

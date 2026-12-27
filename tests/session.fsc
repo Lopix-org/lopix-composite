@@ -92,8 +92,10 @@ fn host(lopix:bool) -> bool {
             var heightText:[24]u8
             number(w,&widthText)
             number(h,&heightText)
+            var metrics:Arg
+            if getenv("PANEL_METRICS")!=null { metrics = "--metrics-v1" }
             let one = ["build/lopix-server",":73","--headless","--software","--no-reset","--refresh",deliveryRate,
-                "--width",&widthText as Arg,"--height",&heightText as Arg,"--auth-out",AUTH,null as Arg]
+                "--width",&widthText as Arg,"--height",&heightText as Arg,"--auth-out",AUTH,metrics,null as Arg]
             var left:[96]u8
             var right:[96]u8
             snprintf(&left,96,"LEFT,%dx%d+0+0,600x340",w as i32,h as i32,0)
@@ -1246,19 +1248,22 @@ fn tail(path:Arg,buf:[]u8) -> i64 {
     buf[n] = 0
     return size
 }
+fn statsLine(buf:[]u8) -> bool {
+    let before = tail(LOG,buf)
+    if before<0 || kill(cmPid,10)!=0 { return false }
+    for _ in 0..200 {
+        os_sleep_ms(5)
+        if tail(LOG,buf)>before && buf[strlen(buf.ptr)-1]==10 {
+            return lastCounter(buf.ptr," errors=")==0
+        }
+    }
+    return false
+}
 // A counter of the compositor now, -1 after an error.
 fn count(key:Arg) -> i64 {
     var buf:[2048]u8
-    let before = tail(LOG,buf[..])
-    if before<0 || kill(cmPid,10)!=0 { return -1 }
-    for _ in 0..200 {
-        os_sleep_ms(5)
-        if tail(LOG,buf[..])>before && buf[strlen(&buf)-1]==10 {
-            if lastCounter(&buf," errors=")!=0 { return -1 }
-            return lastCounter(&buf,key)
-        }
-    }
-    return -1
+    if !statsLine(buf[..]) { return -1 }
+    return lastCounter(&buf,key)
 }
 // Waits until the compositor has let so many windows go in all.
 fn gone(n:i64,what:Arg) -> bool {
@@ -1481,8 +1486,10 @@ fn splits() -> bool {
     let watcher = spawn(watch[..],pipe[0],CLIENT)
     if watcher<=0 { return false }
     var before:i64 = 0
+    var beforeShadow:i64 = 0
     var parts:i64 = 0
     var wholes:i64 = 0
+    var quiet:i64 = 0
     var startPixels:i64 = 0
     var startHidden:i64 = 0
     for n in 1..400 {
@@ -1491,7 +1498,7 @@ fn splits() -> bool {
         var buf:[8192]u8
         var found:Arg = null
         for _ in 0..600 {
-            if load(CLIENT,buf[..])>0 {
+            if tail(CLIENT,buf[..])>0 {
                 found = strstr(&buf,&name)
                 if (found!=null && strstr(found,"\n")!=null) || strstr(&buf,"at the end")!=null { break }
             }
@@ -1499,14 +1506,19 @@ fn splits() -> bool {
             os_sleep_ms(5)
         }
         if found==null { break }
-        let direct = count(" direct=")
-        if direct<0 { return false }
+        var stat:[2048]u8
+        if !statsLine(stat[..]) { return false }
+        let direct = lastCounter(&stat," direct=")
+        let shadows = lastCounter(&stat," shadow_ops=")
+        if direct<0 || shadows<0 { return false }
         let made = direct-before
         before = direct
-        if strstr(found,"before ")!=null { startPixels = count(" pixels=") }
-        if strstr(found,"before hidden")!=null { startHidden = count(" hidden=") }
+        let shadowMade = shadows-beforeShadow
+        beforeShadow = shadows
+        if strstr(found,"before ")!=null { startPixels = lastCounter(&stat," pixels=") }
+        if strstr(found,"before hidden")!=null { startHidden = lastCounter(&stat," hidden=") }
         if strstr(found,"hidden seam")!=null {
-            var now = count(" hidden=")
+            var now = lastCounter(&stat," hidden=")
             for _ in 0..50 { if now!=startHidden { break } now = count(" hidden=") }
             if startHidden<0 || now<=startHidden || startPixels<0 || count(" pixels=")!=startPixels {
                 io_println("hidden seam was painted or missed")
@@ -1514,10 +1526,10 @@ fn splits() -> bool {
             }
         }
         if strstr(found,"local repair")!=null {
-            let cost = count(" pixels=")-startPixels
+            let cost = lastCounter(&stat," pixels=")-startPixels
             if startPixels<0 || cost<=0 || cost>=640*480 { io_print("local pixels=") io_print_i64(cost) io_println("") return false }
         }
-        if strstr(found,"repaint")!=null && (startPixels<0 || count(" pixels=")-startPixels<640*480) {
+        if strstr(found,"repaint")!=null && (startPixels<0 || lastCounter(&stat," pixels=")-startPixels<640*480) {
             io_println("full comparison did not repaint the whole screen")
             return false
         }
@@ -1528,11 +1540,21 @@ fn splits() -> bool {
             wholes += 1
             if made!=0 { io_print(&name) io_println("was to be put together as a whole") return false }
         }
+        // shadow_ops also counts the four visible rounded corner masks.
+        if strstr(found,"corners")!=null && shadowMade!=4 {
+            io_print(&name) io_print("corner operations=") io_print_i64(shadowMade) io_println("")
+            return false
+        }
+        if strstr(found,"quiet")!=null {
+            quiet += 1
+            if shadowMade!=0 { io_print(&name) io_print("unexpected hidden shadow_ops=") io_print_i64(shadowMade) io_println("") return false }
+        }
         if os_write(pipe[1] as i64,"n",1)!=1 { return false }
     }
-    if !finish(watcher,3,0) || parts==0 || wholes==0 || kill(cmPid,15)!=0 || !finish(cmPid,3,0) { return false }
+    if !finish(watcher,3,0) || parts==0 || wholes==0 || quiet==0 || kill(cmPid,15)!=0 || !finish(cmPid,3,0) { return false }
     io_print("small windows above passed: the same pixels in ") io_print_i64(parts)
-    io_print(" split pictures and ") io_print_i64(wholes) io_println(" whole ones")
+    io_print(" split pictures, ") io_print_i64(quiet)
+    io_print(" quiet panel repairs and ") io_print_i64(wholes) io_println(" whole ones")
     return true
 }
 // Without taking its answer, which finish does.

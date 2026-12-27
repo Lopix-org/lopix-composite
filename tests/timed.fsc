@@ -406,7 +406,11 @@ fn sameWhileMoving(d:Display) -> bool {
             recolor(d,cover,0xff000000|(0x0b1a29*(i as u64+1)))
             // Then all is painted again, whatever was taken for changed.
             if pass==0 { hidden[i] = bare(d,-90,-90,9,9,0) XMapWindow(d,hidden[i]) }
-            if !after(d,33) { return false }
+            // Submit the change and let the compositor collect its events
+            // before advancing the test clock. Otherwise a movement can
+            // claim this tick while the recolor is still buffered in Xlib.
+            XSync(d,0)
+            if !asks() || !asks() || !after(d,33) { return false }
             let now = value(" direct=")
             if now>direct { split += 1 }
             direct = now

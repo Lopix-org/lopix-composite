@@ -8,6 +8,7 @@ import scene.damage
 import scene.through
 import scene.motion
 import scene.solid
+import render.blur
 import render.skin
 import render.glx
 import scheduler.pacing
@@ -40,10 +41,13 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     var cm:Arg = "build/lopix-composite"
     var observer:Arg = "build/observer"
     var session:Arg = "build/session"
+    let panel = strstr(mode,"panel-")==mode
+    if panel { session = "build/panel" }
     when memory=="strict" {
         cm = "build/strict/lopix-composite"
         observer = "build/strict/observer"
         session = "build/strict/session"
+        if panel { session = "build/strict/panel" }
     }
     if fixture!=null { cm = fixture }
     let base = ["/usr/bin/bwrap","--unshare-all","--die-with-parent","--new-session","--clearenv",
@@ -56,6 +60,13 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     var args:[128]Arg
     for i,arg in base { args[i] = arg }
     var n = base[..].len
+    if panel && fixture!=null {
+        for arg in ["--setenv","PANEL_COMPARE","1"] { args[n] = arg n += 1 }
+    }
+    let metrics = getenv("PANEL_METRICS")
+    if panel && metrics!=null && strcmp(metrics,"1")==0 {
+        for arg in ["--setenv","PANEL_METRICS","1"] { args[n] = arg n += 1 }
+    }
     let screen = getenv("DELIVERY_SCREEN")
     if screen!=null {
         let extra = ["--setenv","DELIVERY_SCREEN",screen]
@@ -68,7 +79,7 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     }
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"timed-heads")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || panel || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"timed-heads")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -278,7 +289,7 @@ fn checkJoin() -> bool {
     let screen = Rect { right:640,bottom:480 }
     var layers = Stack { len:2 }
     layers.data[0] = Layer { bounds:screen,animAlpha:65535,glass:65535,alpha:65535,maskAlpha:65535,rectangularRGB:true }
-    layers.data[1] = Layer { bounds:Rect { x:20,y:50,right:260,bottom:250 },animAlpha:32768,glass:65535,alpha:65535,maskAlpha:32768,rectangularRGB:true }
+    layers.data[1] = Layer { picture:2,bounds:Rect { x:20,y:50,right:260,bottom:250 },animAlpha:32768,glass:65535,alpha:65535,maskAlpha:32768,rectangularRGB:true }
     var p = Repairs { screen:screen }
     add(&p,Rect { x:500,y:400,right:520,bottom:420 })
     add(&p,Rect { x:16,y:48,right:20,bottom:248 })
@@ -300,7 +311,7 @@ fn checkJoin() -> bool {
     if q.len!=2 { return false }
     // What is below it is drawn around it, further off for a blur.
     var parts:[4]Rect
-    let h = hiddenPart(&layers,1,screen,fx)
+    let h = hiddenPart(&layers,0,screen,fx)
     if h.x!=20 || h.y!=48 || h.right!=260 || h.bottom!=250 || without(screen,h,&parts[0])!=4 { return false }
     var left:i64 = 0
     for i in 0..4 {
@@ -309,12 +320,121 @@ fn checkJoin() -> bool {
         for j in 0..i { if valid(clip(parts[i],parts[j])) { return false } }
     }
     if left!=size(screen)-size(h) || without(h,h,&parts[0])!=0 { return false }
-    let far = hiddenPart(&layers,1,screen,Effects { version:2,blur:10 })
-    if far.x!=54 || far.y!=82 || far.right!=226 || far.bottom!=216 { return false }
+    let blur = Effects { version:2,blur:10 }
+    if !sameRect(hiddenPart(&layers,0,screen,blur),h) { return false }
+    layers.data[0].blurCount = 1
+    layers.data[0].blurRects[0] = screen
+    let far = hiddenPart(&layers,0,screen,blur)
+    if !sameRect(far,expandRect(h,-blurReach(blur))) { return false }
     layers.data[1].animAlpha = 32768
     layers.data[1].maskAlpha = 32768
-    let none = hiddenPart(&layers,1,screen,fx)
+    let none = hiddenPart(&layers,0,screen,fx)
     return !valid(none) && without(screen,none,&parts[0])==1 && size(parts[0])==size(screen)
+}
+
+// A maximized ARGB client that asks to stay composited. The panel can be
+// along any edge and its first row need not lie on a downsampling boundary.
+fn checkPanel() -> bool {
+    drawsStyles = true
+    defer { drawsStyles = false }
+    let screen = Rect { right:1920,bottom:1080 }
+    var layers = Stack { len:3 }
+    let back = &layers.data[0]
+    let cover = &layers.data[1]
+    let bar = &layers.data[2]
+    *back = Layer { picture:1,bounds:Rect { x:200,y:120,right:1100,bottom:735 },
+        rectangularRGB:true,alpha:65535,animAlpha:65535,glass:65535 }
+    *cover = Layer { picture:2,hasAlpha:true,solid:true,alpha:65535,animAlpha:65535,glass:65535,asks:2 }
+    *bar = Layer { picture:3,styled:true,rectangularRGB:true,blurCount:1,alpha:65535,animAlpha:65535 }
+    bar.blurRects[0] = screen
+    let panels = [Rect { y:1032,right:1920,bottom:1080 },Rect { right:1920,bottom:47 },
+        Rect { right:49,bottom:1080 },Rect { x:1871,right:1920,bottom:1080 }]
+    for side,panel in panels {
+        bar.bounds = panel
+        var other:[4]Rect
+        if without(screen,panel,&other[0])!=1 { return false }
+        cover.bounds = other[0]
+        for strength in [0,4,8,16] {
+            let fx = Effects { version:2,blur:strength as i32,shadow:10,shadow_alpha:77 }
+            bar.glass = 240u16*257
+            if strength==0 { bar.glass = 65535 }
+            let shown = blurDamage(&layers,cover.bounds,screen,fx)
+            if strength==0 {
+                if !sameRect(shown,cover.bounds) || !oneWindow(&layers,shown,fx) { return false }
+                continue
+            }
+            let a = smallAbove(&layers,shown,fx)
+            let edge = clip(panel,expandRect(cover.bounds,blurReach(fx)))
+            if a.cover!=1 || a.count!=1 || a.partCount!=1 || !sameRect(a.parts[0],cover.bounds) ||
+                !sameRect(a.places[0],edge) || size(shown)!=size(edge)+size(cover.bounds) { return false }
+            let read = context(&layers,edge,screen,fx)
+            if !sameRect(read,clip(blurSamples(edge,fx),screen)) { return false }
+            if side==0 && strength==4 && (shown.bottom!=1038 || read.y!=1026 || read.bottom!=1044) { return false }
+            let shade = footprint(back,back.bounds,fx)
+            if !sameRect(hiddenPart(&layers,0,shade,fx),shade) { return false }
+        }
+    }
+    // A partial update grows sideways within the same opaque window.
+    bar.bounds = panels[0]
+    cover.bounds = Rect { right:1920,bottom:1032 }
+    let blur = Effects { version:2,blur:4 }
+    let partial = Rect { x:10,y:80,right:1900,bottom:1032 }
+    let changed = blurDamage(&layers,partial,screen,blur)
+    let inset = smallAbove(&layers,changed,blur)
+    if inset.cover!=1 || inset.count!=1 || inset.partCount!=1 || inset.places[0].y!=1032 ||
+        !sameRect(inset.parts[0],Rect { x:4,y:80,right:1906,bottom:1032 }) { return false }
+    // A clock tick may be inside the strip, or a separate part further down.
+    var batch = Repairs { screen:screen }
+    add(&batch,blurDamage(&layers,cover.bounds,screen,blur))
+    add(&batch,Rect { x:1850,y:1032,right:1910,bottom:1038 })
+    if batch.len!=1 || smallAbove(&layers,batch.items[0],blur).cover!=1 { return false }
+    bar.style.ring = 1
+    add(&batch,Rect { x:1850,y:1036,right:1910,bottom:1076 })
+    join(&batch,&layers,blur)
+    if batch.len!=2 || smallAbove(&layers,screen,blur).cover!=1 { return false }
+    // One blurred background for all three bands of a rounded panel.
+    bar.style.radius = 8
+    for low in [true,false] {
+        let strong = Effects { version:2,blur:16,low_power:low }
+        if blurDamage(&layers,cover.bounds,screen,strong).bottom!=1032+blurReach(strong) { return false }
+    }
+    bar.style = Style {}
+    cover.styled = true
+    cover.style.radius = 12
+    let lower = Rect { x:169,y:1026,right:1131,bottom:1041 }
+    if !sameRect(hiddenPart(&layers,0,lower,blur),clip(lower,cover.bounds)) { return false }
+    cover.styled = false
+    bar.bounds = panels[3]
+    cover.bounds = Rect { right:1871,bottom:1080 }
+    // A strip of the shadow outside the cover must survive. A blur
+    // between the two windows also needs pixels on the hidden side.
+    let fx = Effects { version:2,blur:4,shadow:10,shadow_alpha:77 }
+    let band = Rect { x:1860,y:100,right:1890,bottom:120 }
+    if hiddenPart(&layers,0,band,fx).right!=1871 { return false }
+    let top = *cover
+    *cover = *bar
+    *bar = top
+    if hiddenPart(&layers,0,band,fx).right!=1865 { return false }
+    if damageCovered(&layers,1,Rect { x:1868,y:101,right:1871,bottom:119 }) { return false }
+    let shown = Rect { right:1877,bottom:1080 }
+    if smallAbove(&layers,shown,fx).cover!=2 { return false }
+    for i in 0..10 {
+        *bar = top
+        match i {
+            0 => { bar.shaped = true }
+            1 => { bar.alpha = 65534 }
+            2 => { bar.solid = false }
+            3 => { bar.wide = 1000; bar.high = 1080 }
+            4 => { bar.moving = true; bar.shot.picture = 4 }
+            5 => { bar.through = true; bar.picture = 0 }
+            6 => { bar.stale = true }
+            7 => { bar.destination = screen }
+            8 => { bar.ghost = true }
+            _ => { bar.picture = 0 }
+        }
+        if damageCovered(&layers,2,bar.bounds) || smallAbove(&layers,shown,fx).cover>=0 { return false }
+    }
+    return true
 }
 
 // What small windows above a large one take away from its copy.
@@ -365,7 +485,7 @@ fn checkAbove() -> bool {
             1 => { l.alpha = 65000 }
             2 => { l.wide = 600; l.high = 480 }
             3 => { l.moving = true; l.shot.picture = 2 }
-            _ => { l.bounds.right = 639 }
+            _ => { l.bounds.right = 319 }
         }
         if valid(smallAbove(&layers,screen,fx).places[0]) { return false }
     }
@@ -531,46 +651,33 @@ fn checkBlur() -> bool {
     layers.data[1].blurRects[0] = Rect { x:0,y:0,right:90,bottom:60 } // root: [100..190, 100..160], margin: [87..203, 87..173]
     let lbEdge = layerBounds(&layers.data[1],normFx)
     if lbEdge.x!=87 || lbEdge.y!=87 || lbEdge.right!=300 || lbEdge.bottom!=250 { return false }
-    var far = Repairs { screen:Rect { right:640,bottom:480 } }
-    add(&far,Rect { x:400,y:400,right:440,bottom:440 })
-    expandBlurDamage(&layers,&far,normFx)
-    if far.len!=1 || far.items[0].x!=400 { return false }
-    var hit = Repairs { screen:Rect { right:640,bottom:480 } }
-    add(&hit,Rect { x:95,y:95,right:105,bottom:105 })
-    expandBlurDamage(&layers,&hit,normFx)
-    // Only that far as the blur of the dirty part reaches.
-    var sawMargined = false
-    for i in 0..hit.len {
-        let r = hit.items[i]
-        if r.x==82 && r.y==82 && r.right==118 && r.bottom==118 { sawMargined = true }
-    }
-    if !sawMargined { return false }
-    // A blur that lies in the rect with all that changes in it does not make it larger.
-    var over = Repairs { screen:Rect { right:640,bottom:480 } }
-    add(&over,Rect { x:80,y:90,right:320,bottom:270 })
-    expandBlurDamage(&layers,&over,normFx)
-    if over.len!=1 || over.items[0].x!=80 || over.items[0].bottom!=270 { return false }
-    // One row less, and the blur changes there.
-    over.items[0] = Rect { x:80,y:90,right:320,bottom:159 }
-    expandBlurDamage(&layers,&over,normFx)
-    if over.items[0].bottom!=172 { return false }
-    let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
-    if wide.x!=87 || wide.bottom!=126 || context(&layers,far.items[0],far.screen,normFx).x!=400 { return false }
+    let screen = Rect { right:640,bottom:480 }
+    let far = Rect { x:400,y:400,right:440,bottom:440 }
+    if !sameRect(blurDamage(&layers,far,screen,normFx),far) { return false }
+    let hit = Rect { x:95,y:95,right:105,bottom:105 }
+    if !sameRect(blurDamage(&layers,hit,screen,normFx),Rect { x:95,y:95,right:118,bottom:118 }) { return false }
+    // A blur only grows the damage where it reaches beyond it.
+    var over = Rect { x:80,y:90,right:320,bottom:270 }
+    if !sameRect(blurDamage(&layers,over,screen,normFx),over) { return false }
+    over.bottom = 159
+    if blurDamage(&layers,over,screen,normFx).bottom!=160 { return false }
+    let wide = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },screen,normFx)
+    if wide.x!=88 || wide.bottom!=128 || context(&layers,far,screen,normFx).x!=400 { return false }
     // A second one that blurs only reads what the first one blurred.
     layers.data[0].blurCount = 1
     layers.data[0].blurRects[0] = Rect { x:0,y:114,right:640,bottom:480 }
-    let two = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },hit.screen,normFx)
+    let two = context(&layers,Rect { x:100,y:100,right:113,bottom:113 },screen,normFx)
     layers.data[0].blurCount = 0
-    if two.x!=74 || two.bottom!=139 { return false }
+    if two.x!=76 || two.bottom!=140 { return false }
     // Only what is shown is blurred, and around it for a blurred window above.
     let shown = Rect { x:120,y:120,right:130,bottom:130 }
-    if blurNeeded(&layers,0,shown,normFx).x!=107 || blurNeeded(&layers,1,shown,normFx).x!=120 ||
-       blurNeeded(&layers,0,far.items[0],normFx).x!=400 { return false }
-    // When blur is disabled, damage stays untouched.
-    var offRep = Repairs { screen:Rect { right:640,bottom:480 } }
-    add(&offRep,Rect { x:95,y:95,right:105,bottom:105 })
-    expandBlurDamage(&layers,&offRep,Effects { version:2, blur:0 })
-    if offRep.len!=1 || offRep.items[0].x!=95 { return false }
+    if blurInputs(&layers,1,2,shown,normFx).x!=108 || blurInputs(&layers,2,2,shown,normFx).x!=120 ||
+       blurInputs(&layers,1,2,far,normFx).x!=400 { return false }
+    // Adjacent or overlapping parts sample a single background. A remote
+    // part need not filter the space in between.
+    var parts = [Rect { x:100,y:100,right:120,bottom:150 },far,Rect { x:120,y:100,right:150,bottom:150 }]
+    if blurGroup(&parts[0],3,normFx)!=2 || !sameRect(parts[2],far) { return false }
+    if !sameRect(blurDamage(&layers,hit,screen,Effects { version:2 }),hit) { return false }
     // Overlapping opaque layer hides occluded blur rect.
     var occ = Stack { len:3 }
     occ.data[0] = layers.data[0]
@@ -806,6 +913,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
+    if !checkPanel() { io_println("panel repair regression") return 1 }
     if !checkAbove() { io_println("small windows above regression") return 1 }
     if !checkCorners() { io_println("round corners regression") return 1 }
     if !checkClaims() { io_println("solid region regression") return 1 }
@@ -817,9 +925,20 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkPacing() { io_println("pacing regression") return 1 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
-    if argc<=2 && access(server,1)!=0 {
+    if (argc<=2 || (argc==3 && strcmp(argv[1],"panel")==0)) && access(server,1)!=0 {
         io_print("Nothing tested, there is no server at ") io_println(server)
         return 1
+    }
+    if (argc==2 || argc==3) && strcmp(argv[1],"panel")==0 {
+        var fixture:Arg
+        if argc==3 {
+            fixture = argv[2]
+            if access(fixture,1)!=0 { io_print("No executable at ") io_println(fixture) return 1 }
+        }
+        for mode in ["panel-off-0","panel-off-5","panel-on-0","panel-on-5"] {
+            if !isolate(mode,server,fixture,null) { return 1 }
+        }
+        return 0
     }
     // Follow up a rotation at the shortest deadline. Balance both
     // position and order over all six permutations of three binaries.

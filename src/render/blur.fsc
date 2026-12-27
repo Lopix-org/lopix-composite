@@ -26,7 +26,7 @@ struct Blur {
     radius:i32, passes:i32, spread:i32, w:i32, h:i32, taps:i64,
     half:Small, small:Small, other:Small,
     // How the next one reads: the back buffer and half shrunk, small enlarged.
-    wide:Xid, halved:Xid, enlarged:Xid,
+    wide:Xid, halved:Xid, enlarged:Xid, clipped:Xid,
     rows:[MOST_TAPS]Tap, columns:[MOST_TAPS]Tap,
 }
 var blurOps:i64 = 0
@@ -43,7 +43,7 @@ fn releaseBlur(d:Display,b:*Blur) {
         // Both directions share it.
         if b.rows[i].mask!=0 { XRenderFreePicture(d,b.rows[i].mask) }
     }
-    for p in [b.wide,b.halved,b.enlarged] { if p!=0 { XRenderFreePicture(d,p) } }
+    for p in [b.wide,b.halved,b.enlarged,b.clipped] { if p!=0 { XRenderFreePicture(d,p) } }
     releaseSmall(d,&b.half)
     releaseSmall(d,&b.small)
     releaseSmall(d,&b.other)
@@ -154,18 +154,37 @@ fn smear(d:Display,taps:*const Tap,n:i64,to:Xid,x:i32,y:i32,dx:i32,dy:i32,w:i32,
     blurOps += n
 }
 
-// Blurs q of the back buffer, whose pixels are in buffer. strength blends it with
-// what was there, while a window appears.
-fn blurPart(d:Display,b:*Blur,buffer:Xid,back:Xid,format:*u8,q:Rect,fx:Effects,strength:u16) -> bool {
+// Join parts which could read one another. A rounded window has three
+// adjacent bands. Downsample them together before writing any band back.
+// Keep distant regions separate so the gap costs no filtering.
+fn blurGroup(parts:*Rect,count:i64,fx:Effects) -> i64 {
+    var q = parts[0]
+    var n:i64 = 1
+    var i:i64 = 1
+    while i<count {
+        if !valid(clip(blurSamples(q,fx),parts[i])) { i += 1 continue }
+        q = around(q,parts[i])
+        let next = parts[i]
+        parts[i] = parts[n]
+        parts[n] = next
+        n += 1
+        i = n
+    }
+    return n
+}
+
+fn blurPart(d:Display,b:*Blur,buffer:Xid,back:Xid,format:*u8,parts:*const Rect,count:i64,fx:Effects,strength:u16) -> bool {
+    var q = parts[0]
+    for i in 1..count { q = around(q,parts[i]) }
     let passes = effectiveBlurPasses(fx)
     let n = blurSpread(fx)
-    // The small pixels that q is enlarged from, one more on each side.
-    let x = (q.x>>passes)-1
-    let y = (q.y>>passes)-1
-    let w = ((q.right-1)>>passes)+2-x
-    let h = ((q.bottom-1)>>passes)+2-y
-    let allW = w+2*n
-    let allH = h+2*n
+    let samples = blurSamples(q,fx)
+    let x = (samples.x>>passes)+n
+    let y = (samples.y>>passes)+n
+    let allW = (samples.right-samples.x)>>passes
+    let allH = (samples.bottom-samples.y)>>passes
+    let w = allW-2*n
+    let h = allH-2*n
     if !prepareBlur(d,b,buffer,format,fx,allW,allH) { return false }
     if passes==2 {
         XRenderComposite(d,1,b.wide,0,b.half.plain,2*(x-n),2*(y-n),0,0,0,0,(2*allW) as u32,(2*allH) as u32)
@@ -182,9 +201,22 @@ fn blurPart(d:Display,b:*Blur,buffer:Xid,back:Xid,format:*u8,q:Rect,fx:Effects,s
         mask = XRenderCreateSolidFill(d,&part)
         op = 3
     }
-    XRenderComposite(d,op,b.enlarged,mask,back,q.x-(x<<passes),q.y-(y<<passes),0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
+    var to = back
+    if count>1 {
+        // A separate Picture on the same pixmap keeps this clip local.
+        // Overlapping requests are blended just once during a fade.
+        if b.clipped==0 { b.clipped = XRenderCreatePicture(d,buffer,format,0,null) }
+        to = b.clipped
+        var rects:[MAX_BLUR_PARTS]Rectangle
+        for i in 0..count {
+            let r = parts[i]
+            rects[i] = Rectangle { x:r.x as i16,y:r.y as i16,width:(r.right-r.x) as u16,height:(r.bottom-r.y) as u16 }
+        }
+        XRenderSetPictureClipRectangles(d,to,0,0,&rects[0],count as i32)
+    }
+    XRenderComposite(d,op,b.enlarged,mask,to,q.x-(x<<passes),q.y-(y<<passes),0,0,q.x,q.y,(q.right-q.x) as u32,(q.bottom-q.y) as u32)
     if mask!=0 { XRenderFreePicture(d,mask) }
     blurOps += (passes+1) as i64
-    blurPixels += size(q)
+    for i in 0..count { blurPixels += size(parts[i]) }
     return true
 }

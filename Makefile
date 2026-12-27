@@ -14,12 +14,14 @@ TESTS = observer session run
 TOOLS = $(addprefix build/,$(TESTS))
 build/run: $(SOURCES)
 build/session: $(SOURCES) tests/delivery.fsc tests/motion.fsc tests/timed.fsc
+build/panel: $(SOURCES) tests/observer.fsc tests/session.fsc tests/delivery.fsc tests/motion.fsc tests/timed.fsc
 build/%: tests/%.fsc tests/process.fsc src/x11/api.fsc Makefile | compiler build
 	$(FICSHC) $(TESTFLAGS) $< -o $@
 check: compiler
 	$(FICSHC) $(FLAGS) --check src/main.fsc
 	$(FICSHC) $(TESTFLAGS) --check tests/observer.fsc
 	$(FICSHC) $(TESTFLAGS) --check tests/session.fsc
+	$(FICSHC) $(TESTFLAGS) --check tests/panel.fsc
 	$(FICSHC) $(TESTFLAGS) --check tests/run.fsc
 # The server to test with, as in the other repositories.
 ifdef SERVER
@@ -27,7 +29,9 @@ export LOPIX_SERVER := $(abspath $(SERVER))
 endif
 test: all $(TOOLS)
 	build/run
-.PHONY: test-controls test-effects test-backend test-pacing
+.PHONY: test-controls test-effects test-backend test-pacing test-panel
+test-panel: all build/observer build/panel build/run
+	build/run panel
 test-controls: all $(TOOLS)
 	build/run controls
 test-effects: all $(TOOLS)
@@ -65,6 +69,7 @@ strict: check | build
 	$(FICSHC) $(FLAGS) --memory=strict src/main.fsc -o build/strict/lopix-composite
 	$(FICSHC) $(TESTFLAGS) --memory=strict tests/observer.fsc -o build/strict/observer
 	$(FICSHC) $(TESTFLAGS) --memory=strict tests/session.fsc -o build/strict/session
+	$(FICSHC) $(TESTFLAGS) --memory=strict tests/panel.fsc -o build/strict/panel
 	$(FICSHC) $(TESTFLAGS) --memory=strict tests/run.fsc -o build/strict/run
 	build/strict/run
 	build/strict/run controls

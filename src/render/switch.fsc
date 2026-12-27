@@ -28,7 +28,7 @@ fn holes(d:Display,t:*Target,o:*Through) {
 
 fn compose(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
     t.hold = true
-    paint(d,t,layers,r,fx)
+    paintWhole(d,t,layers,r,fx)
     t.hold = false
 }
 
