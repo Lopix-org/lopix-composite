@@ -246,6 +246,9 @@ fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
     if p==null || p.count<=0 { return }
     for i in 0..p.count {
         let s = &p.slots[i]
+        // Another output may be ready for a repair that spans both.
+        // Keep this output's deadline for changes still waiting on the server.
+        if s.pending && nowNs<s.due_ns { continue }
         if valid(clip(r,s.bounds)) {
             s.change_ns = nowNs
             if s.pending { s.change_ns = s.asked_ns }
@@ -690,17 +693,22 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         drainDamage(d,&layers,&dirty,parts,&batchDamage)
         // Keep raw damage until its turn. A change of outputs, profile or
         // stacking while deferred can change which glass panels it reaches.
-        var ready = Repairs { screen:target.bounds }
         for i in 0..deferred.len { add(&dirty,deferred.items[i]) }
         deferred = Repairs { screen:target.bounds }
+        var due = Repairs { screen:target.bounds }
         for i in 0..dirty.len {
-            let shown = blurDamage(&layers,dirty.items[i],target.bounds,p.fx)
-            if frames==0 || pacerShouldPresent(&pacer,shown,nowNs) { add(&ready,shown) }
-            else { add(&deferred,dirty.items[i]) }
+            let area = dirty.items[i]
+            if frames==0 || pacerShouldPresent(&pacer,area,nowNs) { add(&due,area) }
+            else { add(&deferred,area) }
         }
-        if ready.len>0 {
-            // Before they are joined: a part may reach over the edge of another output then.
-            for i in 0..ready.len { pacerMarkPresented(&pacer,ready.items[i],nowNs) }
+        if due.len>0 {
+            // Pace the original damage. A blur or a joined repair can reach
+            // into a neighbouring output without showing its waiting windows.
+            var ready = Repairs { screen:target.bounds }
+            for i in 0..due.len {
+                pacerMarkPresented(&pacer,due.items[i],nowNs)
+                add(&ready,blurDamage(&layers,due.items[i],target.bounds,p.fx))
+            }
             if activeBackend==1 {
                 let t0 = os_clock_ns()
                 paintGlx(d,&glxTarget,&layers,p.fx,&ready)
@@ -716,7 +724,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if dtSync > 0 { presentUs += dtSync }
                 let cost = os_clock_ns()-t0
                 if steps { noteStep(cost) }
-                for i in 0..ready.len { pacerCost(&pacer,ready.items[i],cost) }
+                for i in 0..due.len { pacerCost(&pacer,due.items[i],cost) }
                 frames += 1
             }
             if frames==1 {

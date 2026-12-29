@@ -144,6 +144,13 @@ fn empty(what:Arg) -> bool {
 }
 fn px(x:i64,y:i64) -> u32 { return shot[y*W+x] }
 
+fn pixel(d:Display,x:i32,y:i32) -> i64 {
+    let image = XGetImage(d,XRootWindow(d,0),x,y,1,1,4294967295,2)
+    if image==null { return -1 }
+    defer XDestroyImage(image)
+    return (XGetPixel(image,0,0) & 0xffffff) as i64
+}
+
 fn put(d:Display,w:Xid,name:Arg,kind:Xid,v:*u64,n:i32) { XChangeProperty(d,w,XInternAtom(d,name,0),kind,32,0,v,n) }
 fn one(d:Display,w:Xid,name:Arg,v:u64) { var x:[1]u64 = [v]; put(d,w,name,6,&x[0],1) }
 fn state(d:Display,w:Xid,v:u64) { var x:[2]u64 = [v,0]; put(d,w,"WM_STATE",XInternAtom(d,"WM_STATE",0),&x[0],2) }

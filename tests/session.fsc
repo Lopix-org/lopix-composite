@@ -540,13 +540,6 @@ fn controls(dual:bool) -> bool {
     return true
 }
 
-fn pixel(d:Display,x:i32,y:i32) -> i64 {
-    let image = XGetImage(d,XRootWindow(d,0),x,y,1,1,4294967295,2)
-    if image==null { return -1 }
-    defer XDestroyImage(image)
-    return (XGetPixel(image,0,0) & 0xffffff) as i64
-}
-
 fn lum(rgb:i64) -> i64 {
     return ((rgb >> 16) & 255) + ((rgb >> 8) & 255) + (rgb & 255)
 }

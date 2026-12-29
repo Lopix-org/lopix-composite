@@ -244,6 +244,46 @@ fn otherHead(d:Display) -> bool {
     return stop()
 }
 
+// A 165 Hz game reaches into the glass panel on the 60 Hz output. A change
+// away from that strip must still appear while the game keeps drawing.
+fn besideGame(d:Display) -> bool {
+    output = "LEFT"
+    let begin = nowMs+1000
+    if !addMode("fast","66.000",false) || !setMode(d,"fast") || !at(begin) { return false }
+    let game = solid(d,0,0,640,480,PLAIN_ROSE)
+    one(d,game,"_NET_WM_BYPASS_COMPOSITOR",2)
+    let app = solid(d,680,20,200,150,PLAIN_ROSE)
+    let panel = solid(d,640,240,400,60,0)
+    var region = [0u64,0,400,60]
+    put(d,panel,"_LOPIX_BLUR_REGION_V1",6,&region[0],4)
+    one(d,panel,"_LOPIX_GLASS_V1",128)
+    XSync(d,0)
+    if !start(d,"v2 backdrop=basic blur=4\n"[..],"xrender",true) || !idle(d) || value(" outputs=")!=2 { return false }
+    if !at(begin+1) { return false }
+    recolor(d,app,PLAIN_LIME)
+    if !idle(d) || pixel(d,700,50)!=PLAIN_ROSE { return timedFail("the 60 Hz change did not wait") }
+    var edge = pixel(d,640,270)
+    for i in 1..7 {
+        if !at(begin+i*6) { return false }
+        var rgb:u64 = PLAIN_LIME
+        if i%2==0 { rgb = PLAIN_ROSE }
+        recolor(d,game,rgb)
+        if !idle(d) || pixel(d,100,100)!=rgb as i64 { return timedFail("the game missed a frame") }
+        let changed = pixel(d,640,270)
+        if changed<0 || changed==edge { return timedFail("the game did not update the adjacent blur") }
+        edge = changed
+        if i==3 && pixel(d,700,50)!=PLAIN_LIME { return timedFail("the game delayed the other output") }
+    }
+    // After a quiet refresh, a fresh change is shown at once, even a
+    // millisecond after a game frame repainted the edge of this output.
+    if !at(begin+37) { return false }
+    recolor(d,app,PLAIN_ROSE)
+    if !idle(d) || pixel(d,700,50)!=PLAIN_ROSE { return timedFail("the blur reset the other output's clock") }
+    for w in [panel,app,game] { XDestroyWindow(d,w) }
+    XSync(d,0)
+    return stop()
+}
+
 // A window with an alpha channel in root or in another one.
 fn deep(d:Display,parent:Xid,x:i32,y:i32,w:u32,h:u32,argb:u64,bypass:i32) -> Xid {
     var v:Visual32
@@ -465,8 +505,8 @@ fn moments(heads:bool,lopix:bool) -> bool {
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
     if heads {
-        if !newPlace(d) || !otherHead(d) { return false }
-        io_println("timed passed: an output moves, one of two windows fits no more")
+        if !newPlace(d) || !otherHead(d) || !besideGame(d) { return false }
+        io_println("timed passed for output moves, fullscreen changes and a 60 Hz window beside a 165 Hz game")
         return true
     }
     output = "screen"
