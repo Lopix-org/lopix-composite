@@ -905,12 +905,17 @@ fn checkRefresh() -> bool {
     return true
 }
 
+// A crowded screen leaves out the lowest windows and never ends the compositor.
+fn checkCrowd() -> bool {
+    return surplus(0)==0 && surplus(LIMIT)==0 && surplus(LIMIT+1)==1 && surplus(LIMIT+4096)==4096
+}
 fn main(argc:i64,argv:**u8) -> i64 {
     if !checkSwaps() { io_println("GLX repair history regression") return 1 }
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
+    if !checkCrowd() { io_println("crowded screen regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkPanel() { io_println("panel repair regression") return 1 }

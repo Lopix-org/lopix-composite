@@ -901,6 +901,49 @@ fn glassBands(d:Display,root:Xid) -> bool {
     return true
 }
 
+fn becomes(d:Display,root:Xid,x:i32,y:i32,color:u64) -> bool {
+    for _ in 0..600 {
+        let image = XGetImage(d,root,x,y,1,1,4294967295,2)
+        if image==null { return false }
+        let pixel = XGetPixel(image,0,0) & 16777215
+        XDestroyImage(image)
+        if pixel==color { return true }
+        os_sleep_ms(10)
+    }
+    return expect(d,root,x,y,color)
+}
+// More windows than the scene has places: the lowest is not drawn, the highest
+// is, and with fewer windows all of them are there again.
+fn crowd(d:Display,root:Xid,n:*i64) -> bool {
+    let lowest = popup(d,root,40,30,60,60,0x104060)
+    XMapWindow(d,lowest)
+    if !becomes(d,root,50,40,0x104060) { return false }
+    var small:[4200]Xid
+    XGrabServer(d)
+    for i in 0..4200 {
+        small[i] = popup(d,root,(200+i%64) as i32,(200+i/64) as i32,1,1,0x804010)
+        XMapWindow(d,small[i])
+    }
+    let highest = popup(d,root,400,30,60,60,0x10e050)
+    XMapWindow(d,highest)
+    XUngrabServer(d)
+    XSync(d,0)
+    if !becomes(d,root,410,40,0x10e050) || !expect(d,root,263,264,0x804010) { return false }
+    // Its picture is gone, and what is shown there is the empty screen.
+    let bare = XGetImage(d,root,300,300,1,1,4294967295,2)
+    if bare==null { return false }
+    let nothing = XGetPixel(bare,0,0) & 16777215
+    XDestroyImage(bare)
+    if nothing==0x104060 || !becomes(d,root,50,40,nothing) || !mark(n,"crowd") { return false }
+    XGrabServer(d)
+    for w in small { XDestroyWindow(d,w) }
+    XUngrabServer(d)
+    if !becomes(d,root,50,40,0x104060) || !expect(d,root,410,40,0x10e050) { return false }
+    XDestroyWindow(d,highest)
+    XDestroyWindow(d,lowest)
+    return mark(n,"crowd gone")
+}
+
 fn split(d:Display,root:Xid) -> i64 {
     let scenes = [
         Scene { name:"a shadow",w:640,h:480,over:Over.Note,to:99,split:true },
@@ -998,6 +1041,7 @@ fn split(d:Display,root:Xid) -> i64 {
             if s.hidden { for w in hidden { XDestroyWindow(d,w) } }
         }
     }
+    if !crowd(d,root,&n) { io_println("too many windows") return 59 }
     io_println("at the end")
     return 0
 }

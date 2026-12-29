@@ -1497,7 +1497,7 @@ fn splits() -> bool {
         snprintf(&name,32,"at %d ",n as i32,0,0)
         var buf:[8192]u8
         var found:Arg = null
-        for _ in 0..600 {
+        for _ in 0..2400 {
             if tail(CLIENT,buf[..])>0 {
                 found = strstr(&buf,&name)
                 if (found!=null && strstr(found,"\n")!=null) || strstr(&buf,"at the end")!=null { break }
