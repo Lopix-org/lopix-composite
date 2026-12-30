@@ -163,12 +163,19 @@ fn checkSwaps() -> bool {
     var ready = Repairs { screen:screen }
     var h:GlxHistory
     add(&ready,Rect { right:10,bottom:10 })
-    if !sameRect(glxArea(&h,&ready,0),screen) { return false }
+    let first = glxAreas(&h,&ready,0)
+    if first.len!=1 || !sameRect(first.items[0],screen) { return false }
     ready.items[0] = Rect { x:110,right:120,bottom:10 }
-    if size(glxArea(&h,&ready,2))!=1200 { return false }
-    ready.items[0] = Rect { x:130,right:140,bottom:10 }
-    if size(glxArea(&h,&ready,2))!=300 { return false }
-    if size(glxArea(&h,&ready,1))!=100 || !sameRect(glxArea(&h,&ready,6),screen) { return false }
+    let two = glxAreas(&h,&ready,2)
+    if two.len!=2 || size(two.items[0])+size(two.items[1])!=200 { return false }
+    ready.items[0] = Rect { x:115,right:125,bottom:10 }
+    let overlap = glxAreas(&h,&ready,2)
+    if overlap.len!=1 || size(overlap.items[0])!=150 { return false }
+    add(&ready,Rect { x:310,right:320,bottom:10 })
+    let now = glxAreas(&h,&ready,1)
+    if now.len!=2 || size(now.items[0])+size(now.items[1])!=200 { return false }
+    let expired = glxAreas(&h,&ready,6)
+    if expired.len!=1 || !sameRect(expired.items[0],screen) { return false }
     var layers = Stack { len:1 }
     let l = &layers.data[0]
     *l = Layer { pixmap:1,picture:2,glx:3,wide:640,high:480,rectangularRGB:true,bounds:screen,glass:65535,animAlpha:65535,alpha:65535 }

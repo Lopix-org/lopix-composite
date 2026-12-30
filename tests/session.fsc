@@ -1,6 +1,7 @@
 import x11.api
 import render.glx as glx
 import scene.stack as stack
+import scene.damage as damage
 import control.profile as profile
 import process
 import delivery
@@ -1029,7 +1030,7 @@ fn hostMode(kind:Arg) -> bool {
 extern "libGL.so.1" fn glReadPixels(x:i32,y:i32,w:i32,h:i32,format:u32,kind:u32,data:*u32)
 
 // Xvfb need not provide buffer ages. Keep the same software back buffer
-// without swapping, repair an asymmetric patch, and compare every pixel
+// without swapping, repair two disjoint patches, and compare every pixel
 // with a full composition of the updated pixmap.
 fn retainedBuffer() -> bool {
     let d = XOpenDisplay(":73")
@@ -1052,22 +1053,29 @@ fn retainedBuffer() -> bool {
     var color = Color { blue:65535,alpha:65535 }
     XRenderFillRectangle(d,1,pic,&color,0,0,128,96)
     XSync(d,0)
-    glx.drawGlxArea(d,&t,&layers,fx,t.bounds)
+    var full = damage.Repairs { screen:t.bounds }
+    damage.add(&full,t.bounds)
+    glx.drawGlxAreas(d,&t,&layers,fx,&full)
     color = Color { red:65535,alpha:65535 }
     XRenderFillRectangle(d,1,pic,&color,37,21,9,12)
-    XSync(d,0)
-    glx.drawGlxArea(d,&t,&layers,fx,stack.Rect { x:37,y:21,right:46,bottom:33 })
+    XRenderFillRectangle(d,1,pic,&color,109,71,6,7)
+    var parts = damage.Repairs { screen:t.bounds }
+    damage.add(&parts,stack.Rect { x:37,y:21,right:46,bottom:33 })
+    damage.add(&parts,stack.Rect { x:109,y:71,right:115,bottom:78 })
+    let binds = glx.glxBinds
+    glx.drawGlxAreas(d,&t,&layers,fx,&parts)
+    if glx.glxBinds!=binds+1 { return false }
     var partial:[128*96]u32
     var whole:[128*96]u32
     glReadPixels(0,0,128,96,0x1908,0x1401,&partial[0])
-    glx.drawGlxArea(d,&t,&layers,fx,t.bounds)
+    glx.drawGlxAreas(d,&t,&layers,fx,&full)
     glReadPixels(0,0,128,96,0x1908,0x1401,&whole[0])
     var red:i64 = 0
     for i in 0..128*96 {
         if partial[i]!=whole[i] { return false }
         if (whole[i]&0xffffff)==255 { red += 1 }
     }
-    return red==9*12 && glx.glxPartial==1
+    return red==9*12+6*7 && glx.glxPartial==2
 }
 
 fn runBackendTrial(backendArg:Arg,label:Arg,expectFallback:bool,expectBackend:Arg) -> bool {
