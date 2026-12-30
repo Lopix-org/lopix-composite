@@ -12,6 +12,7 @@ import scene.through
 import scene.motion
 import scene.solid
 import render.blur
+import render.behind
 import render.skin
 import render.glx
 import scheduler.pacing
@@ -257,6 +258,23 @@ fn checkSeam() -> bool {
     return !damageCovered(&layers,1,Rect { right:65,bottom:1 })
 }
 
+fn checkAnimationOutput() -> bool {
+    var p:OutputPacer
+    let fast = Rect { right:640,bottom:480 }
+    let slow = Rect { x:640,right:1040,bottom:300 }
+    if !setPacerOutput(&p,0,fast,165000) || !setPacerOutput(&p,1,slow,60000) { return false }
+    var layers = Stack { len:1 }
+    let a = &layers.data[0]
+    *a = Layer { bounds:Rect { x:800,right:900,bottom:120 },moving:true }
+    a.toPlace = a.bounds
+    scheduleSteps(&p,&layers,Effects {},1000)
+    if nextWake(&p,&layers,1000,0)!=p.slots[1].period_ns { return false }
+    layers.len = 2
+    layers.data[1] = Layer { bounds:fast,toPlace:fast,moving:true }
+    scheduleSteps(&p,&layers,Effects {},1000)
+    return nextWake(&p,&layers,1000,0)==p.slots[0].period_ns && a.stepAt==1000+p.slots[1].period_ns
+}
+
 fn checkRevision() -> bool {
     let screen = Rect { right:1920,bottom:1080 }
     let old = Rect { x:20,y:20,right:60,bottom:52 }
@@ -267,7 +285,7 @@ fn checkRevision() -> bool {
     var p = Repairs { screen:screen }
     var same:Revision
     matchWindow(&same,7,0,l,old,true)
-    repairRevision(&same,&layers,&p)
+    repairRevision(null,&same,&layers,&p)
     if p.len!=0 { return false }
     let patch = Rect { x:400,y:400,right:401,bottom:401 }
     add(&p,patch)
@@ -275,18 +293,61 @@ fn checkRevision() -> bool {
     matchWindow(&resized,7,0,l,next,false)
     l.bounds = next
     l.home = next
-    repairRevision(&resized,&layers,&p)
+    repairRevision(null,&resized,&layers,&p)
     if p.len!=2 || !sameRect(p.items[0],patch) || size(p.items[1])!=1312 || !sameRect(p.items[1],next) { return false }
+    // A third blur used to exceed the old two-layer context. Work
+    // backwards through all three layers and forwards through their output.
+    var chain = Revision { fx:Effects { version:2,blur:4 } }
+    let base = Rect { x:110,y:110,right:114,bottom:114 }
+    *l = Layer { window:7,picture:8,bounds:base,home:base }
+    matchWindow(&chain,7,0,l,base,false)
+    layers.len = 4
+    for i in 1..4 {
+        let panel = Rect { right:400,bottom:320 }
+        let a = &layers.data[i]
+        *a = Layer { window:(10+i) as Xid,picture:11,bounds:panel,blurCount:1,alpha:65535,glass:32768,animAlpha:65535 }
+        a.blurRects[0] = panel
+    }
+    var local = Repairs { screen:screen }
+    repairRevision(null,&chain,&layers,&local)
+    if local.len!=1 || !sameRect(local.items[0],base) { return false }
+    let lower = blurSamples(blurSamples(blurSamples(base,chain.fx),chain.fx),chain.fx)
+    if !sameRect(context(&layers,base,screen,chain.fx),lower) ||
+        !sameRect(blurDamage(&layers,base,screen,chain.fx),expandRect(base,3*blurReach(chain.fx))) { return false }
+    layers.len = 1
+    l.home = next
+    l.bounds = next
     var reversed:Revision
     matchWindow(&reversed,7,1,l,next,true)
     matchWindow(&reversed,8,0,l,next,true)
-    if reversed.whole || reversed.changed!=8 || !sameRect(reversed.old,next) { return false }
-    changedWindow(&reversed,9,null)
+    if reversed.whole || reversed.items[0].window!=8 || !sameRect(reversed.items[0].old,next) { return false }
+    changedWindow(&reversed,9,-1,null)
+    if reversed.whole || reversed.count!=2 { return false }
+    for i in 2..MAX_REPAIRS+1 { changedWindow(&reversed,(i+8) as Xid,-1,null) }
     if !reversed.whole { return false }
     var q = Repairs { screen:screen }
     l.moving = true
-    repairRevision(&resized,&layers,&q)
-    return q.len==1 && sameRect(q.items[0],screen)
+    repairRevision(null,&resized,&layers,&q)
+    if q.len!=1 || !sameRect(q.items[0],next) { return false }
+    // Changes above the glass and on a remote monitor leave its
+    // samples alone. A change below or a removed source invalidates it.
+    defer dropBackdrops(null)
+    layers.len = 3
+    l.moving = false
+    layers.data[1] = Layer { window:11,bounds:next,picture:12 }
+    layers.data[2] = Layer { window:12,bounds:next,picture:13 }
+    backdrops[0] = Backdrop { window:11,layer:1,inputs:next,quiet:1 }
+    var above:Revision
+    changedWindow(&above,12,2,&layers.data[2])
+    repairRevision(null,&above,&layers,&q)
+    if backdrops[0].quiet!=1 { return false }
+    var remote:Revision
+    var distant = Layer { window:15,bounds:patch }
+    changedWindow(&remote,15,0,&distant)
+    repairRevision(null,&remote,&layers,&q)
+    if backdrops[0].quiet!=1 { return false }
+    repairRevision(null,&resized,&layers,&q)
+    return backdrops[0].window==0
 }
 
 // Exercise the real incremental path with and without queued pixmap
@@ -886,10 +947,10 @@ fn checkWake() -> bool {
     l.fetching = false
     if !oldestReply(&p,&layers).frame || oldestReply(&p,&layers).index!=1 { return false }
     p.slots[1].busy = false
-    if nextWake(&p,&layers,0,100,0)!=-1 { return false }
+    if nextWake(&p,&layers,100,0)!=-1 { return false }
     p.slots[1].pending = true
     p.slots[1].due_ns = 15000100
-    return nextWake(&p,&layers,0,100,0)==15000000
+    return nextWake(&p,&layers,100,0)==15000000
 }
 
 fn checkPacing() -> bool {
@@ -1039,8 +1100,8 @@ fn checkRefresh() -> bool {
     if !setPacerOutput(&p,1,all,60000) { return false }
     for i in 1..12 {
         let at = later+i*period
-        if stepTimeout(&p,at,at)!=period || stepTimeout(&p,at,at+ms)!=period-ms ||
-           stepTimeout(&p,at,at+period)!=0 { return false }
+        if stepTimeout(&p,at,at,all)!=period || stepTimeout(&p,at,at+ms,all)!=period-ms ||
+           stepTimeout(&p,at,at+period,all)!=0 { return false }
     }
     return true
 }
@@ -1053,6 +1114,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkSwaps() { io_println("GLX repair history regression") return 1 }
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
+    if !checkAnimationOutput() { io_println("animation output regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkCrowd() { io_println("crowded screen regression") return 1 }

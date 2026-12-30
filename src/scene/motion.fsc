@@ -11,6 +11,7 @@ import control.profile
 import scene.stack
 import scene.damage
 import scene.through
+import render.behind
 
 extern "libX11.so.6" fn XQueryPointer(d:Display,w:Xid,root:*Xid,child:*Xid,rx:*i32,ry:*i32,x:*i32,y:*i32,mask:*u32) -> i32
 
@@ -222,6 +223,7 @@ fn slideBy(r:Rect,m:*const Moves,way:i32) -> Rect {
 
 fn startWay(l:*Layer,way:i64,from:Rect,to:Rect,strength:u16,end:u16,ns:i64,m:*const Moves) {
     l.moving = true
+    l.stepAt = 0
     l.way = way
     l.fromPlace = from
     l.toPlace = to
@@ -279,10 +281,6 @@ fn step(d:Display,l:*Layer,nowNs:i64) -> bool {
     return t>=1.0
 }
 
-fn hasActiveAnim(layers:*const Stack) -> bool {
-    for i in 0..layers.len { if layers.data[i].moving { return true } }
-    return false
-}
 var fadeFrames:i64 = 0
 var moveFrames:i64 = 0
 
@@ -292,8 +290,9 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
     var i:i64 = 0
     while i<layers.len {
         let l = &layers.data[i]
-        if !l.moving { i += 1 continue }
+        if !l.moving || l.stepAt>nowNs { i += 1 continue }
         let old = layerBounds(l,fx)
+        touchBackdrops(d,i-1,old)
         let over = step(d,l,nowNs)
         if l.fromAlpha!=l.toAlpha { fades = true }
         if !sameRect(l.fromPlace,l.toPlace) { glide = true }
@@ -301,11 +300,13 @@ fn advanceAnims(d:Display,layers:*Stack,dirty:*Repairs,fx:Effects,nowNs:i64) {
             if l.ghost {
                 add(dirty,old)
                 removeGhost(d,layers,i)
+                alignBackdrops(d,layers)
                 continue
             }
             endWay(d,l)
         } else { syncMask(d,l) }
         let next = layerBounds(l,fx)
+        touchBackdrops(d,i-1,next)
         add(dirty,next)
         exposeOld(dirty,old,next)
         i += 1

@@ -1,60 +1,60 @@
-// Only a single insertion, removal, inversion or replacement in an otherwise identical
-// visible stack may use a local repair. Raw predecessors still come from the
-// entire root tree. Compare actual property replies as well as pending events.
+// Raw predecessors come from the complete root tree. Match visible layers
+// by ID and retain both footprints of each changed window. A burst beyond
+// the repair budget uses one whole-scene repair.
 import x11.api
 import scene.stack
 import scene.damage
 import scene.through
 import control.profile
+import render.behind
 
-struct Revision { whole:bool, previous:i64, changed:Xid, old:Rect, fx:Effects }
+struct Changed { window:Xid, before:i64, old:Rect }
+struct Revision { whole:bool, previous:i64, items:[MAX_REPAIRS]Changed, count:i64, fx:Effects }
 
-fn changedWindow(v:*Revision,w:Xid,old:*const Layer) {
+fn changedWindow(v:*Revision,w:Xid,index:i64,old:*const Layer) {
     if v.whole { return }
-    if v.changed!=0 { v.whole = true return }
-    v.changed = w
-    if old!=null { v.old = layerBounds(old,v.fx) }
+    if v.count==MAX_REPAIRS { v.whole = true return }
+    let item = &v.items[v.count]
+    v.count += 1
+    item.window = w
+    item.before = index
+    if old!=null { item.old = layerBounds(old,v.fx) }
 }
 
-// index is the old position, -1 for a window just mapped. A restack
-// reverses at least one pair of surviving windows.
+// Each reversed pair has a survivor below the running maximum. Its
+// footprint includes the changed overlap, including its filter inputs.
 fn matchWindow(v:*Revision,w:Xid,index:i64,old:*const Layer,r:Rect,reused:bool) {
     if v.whole { return }
-    if index>=0 {
-        // Every reversed pair includes a window below the running maximum.
-        // Its footprint covers the changed overlap. A second change still
-        // falls back to the whole scene.
-        if index+1>v.previous {
-            v.previous = index+1
-            if reused && sameRect(old.home,r) { return }
-        }
+    if index>=0 && index+1>v.previous {
+        v.previous = index+1
+        if reused && sameRect(old.home,r) && !old.pendingStyle && !old.pendingGlass &&
+           !old.pendingBlur && !old.pendingAlpha && !old.pendingSolid && !valid(old.destination) { return }
     }
-    changedWindow(v,w,old)
+    changedWindow(v,w,index,old)
 }
 
 fn uncertain(l:*const Layer) -> bool {
-    // An unchanged opening is painted by the server. Closing one always
-    // performs its own complete repair before it becomes visible again.
-    return l.ghost || l.moving || l.reparented || l.shaped ||
-        (l.through && (!l.full || l.stale)) || (!l.through && l.picture==0) ||
-        l.pendingStyle || l.pendingGlass || l.pendingBlur || l.pendingAlpha || l.pendingSolid
+    return l.reparented || (l.through && (!l.full || l.stale)) || (!l.through && l.picture==0)
 }
 
-// After motion, opacity claims and full-output status have settled. Keep
-// exposures and other pending repairs. Blur expansion runs on the union.
-fn repairRevision(v:*const Revision,layers:*const Stack,p:*Repairs) {
-    if v.whole { add(p,p.screen) return }
-    var area = v.old
-    var blurs:i64 = 0
-    for i in 0..layers.len {
-        let l = &layers.data[i]
-        if uncertain(l) { add(p,p.screen) return }
-        // Keep complex structural changes on the whole-screen path.
-        if blurEnabled(v.fx) { blurs += l.blurCount }
-        if blurs>2 { add(p,p.screen) return }
-        if l.window!=v.changed { continue }
-        let now = layerBounds(l,v.fx)
-        if valid(area) { area = around(area,now) } else { area = now }
+// The old indices still describe the cache. Invalidate below each glass
+// window in that order first, then repeat in the new order. The renderer
+// follows blur inputs down the entire stack and their effects back up.
+fn repairRevision(d:Display,v:*const Revision,layers:*const Stack,p:*Repairs) {
+    if v.whole { dropBackdrops(d); add(p,p.screen); return }
+    for j in 0..v.count {
+        let item = &v.items[j]
+        if item.before>=0 { touchBackdrops(d,item.before-1,item.old) }
     }
-    if valid(area) { add(p,area) }
+    alignBackdrops(d,layers)
+    for j in 0..v.count {
+        let item = &v.items[j]
+        let i = layerOf(layers,item.window)
+        if i>=0 {
+            let now = layerBounds(&layers.data[i],v.fx)
+            touchBackdrops(d,i-1,now)
+            add(p,now)
+        }
+        if valid(item.old) { add(p,item.old) }
+    }
 }

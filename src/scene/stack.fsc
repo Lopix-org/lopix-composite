@@ -37,7 +37,7 @@ struct Layer {
     // the size of its picture. The rest is its movement, see scene/motion.fsc.
     home:Rect, before:Rect, wide:i32, high:i32,
     animAlpha:u16, shade:u16, moving:bool, way:i64, change:i64,
-    fromPlace:Rect, toPlace:Rect, fromAlpha:u16, toAlpha:u16, startNs:i64, lastNs:i64,
+    stepAt:i64, fromPlace:Rect, toPlace:Rect, fromAlpha:u16, toAlpha:u16, startNs:i64, lastNs:i64,
     // How it looked in its last size, over the new picture while that grows.
     shot:Shot, shotAlpha:u16,
     // Only its last picture. Window is 0 then, and was what it was.
@@ -386,7 +386,11 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     var prior:[8192]i64
     var place:[LIMIT]i64 // Where the old layers are now, from 1.
     for i in 0..layers.len {
-        if uncertain(&layers.data[i]) { v.whole = true }
+        let old = &layers.data[i]
+        if uncertain(old) { v.whole = true }
+        // A ghost may resume, end or be retired by the storage limit.
+        if old.ghost { changedWindow(v,old.was,i,old) }
+        else if old.shot.picture!=0 { changedWindow(v,old.window,i,old) }
         if layers.data[i].window==0 { continue }
         var k = slot(layers.data[i].window)
         while prior[k]!=0 { k = (k+1)%8192 }
@@ -434,7 +438,6 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         if words<0 || n<0 { u.gone = true }
         if !u.replace {
             layer = *old
-            *old = Layer {}
         } else {
             layer.window = w
             layer.border = a.border
@@ -490,7 +493,11 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             }
         }
         let blurChanged = setBlurRegion(&layer,&a.words[0],a.count)
-        if !u.replace && (blurChanged || layer.alpha!=a.alpha || u.gone) { v.whole = true }
+        if !u.replace {
+            if blurChanged || layer.alpha!=a.alpha { changedWindow(v,w,known,old) }
+            if u.gone { v.whole = true }
+            *old = Layer {}
+        }
         layer.alpha = a.alpha
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
@@ -524,7 +531,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     for i in 0..layers.len {
         let l = &layers.data[i]
         if place[i]>highest { highest = place[i] }
-        if place[i]==0 && l.window!=0 { changedWindow(v,l.window,l) }
+        if place[i]==0 && l.window!=0 { changedWindow(v,l.window,i,l) }
         if !l.ghost && (!keep || l.window==0 || place[i]!=0 || l.reparented || l.picture==0 || l.plain || l.full) { continue }
         if count2==MOST_KEPT || reading.len+count2==LIMIT { break }
         if !l.ghost {
@@ -563,6 +570,7 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
     to.toPlace = from.toPlace
     to.fromAlpha = from.fromAlpha
     to.toAlpha = from.toAlpha
+    to.stepAt = from.stepAt
     to.startNs = from.startNs
     to.lastNs = from.lastNs
     to.shotAlpha = from.shotAlpha

@@ -4,6 +4,7 @@
 import x11.api
 import scene.stack
 import scene.damage
+import scene.through
 
 const BACKDROPS = 4
 // Quiet counts blurs of the whole window without a change below. The second
@@ -18,9 +19,18 @@ fn dropBackdrop(d:Display,b:*Backdrop) {
     if b.pixmap!=0 { XFreePixmap(d,b.pixmap) }
     *b = Backdrop {}
 }
-// Places, order, styles or effects may have changed.
+// Use only when the change cannot be localized.
 fn dropBackdrops(d:Display) {
     for i in 0..BACKDROPS { if backdrops[i].window!=0 { dropBackdrop(d,&backdrops[i]) } }
+}
+// An unrelated insertion or removal can shift every following index.
+fn alignBackdrops(d:Display,layers:*const Stack) {
+    for k in 0..BACKDROPS {
+        let b = &backdrops[k]
+        if b.window==0 { continue }
+        b.layer = layerOf(layers,b.window)
+        if b.layer<0 || layers.data[b.layer].moving { dropBackdrop(d,b) }
+    }
 }
 // The layer drew into r. The windows above it that blur r have to do it again.
 fn touchBackdrops(d:Display,layer:i64,r:Rect) {

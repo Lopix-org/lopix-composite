@@ -583,7 +583,14 @@ fn queueMove(layers:*Stack,c:*Configure) -> bool {
 
 fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,glassAtom:Xid,p:*Repairs,fx:Effects) {
     for i in 0..layers.len {
-        let destination = layers.data[i].destination
+        let current = &layers.data[i]
+        let destination = current.destination
+        // A change of geometry or decoration also changes the owner's
+        // own blur. Ordinary content damage touches only layers above.
+        let changed = valid(destination) || current.pendingBlur || current.pendingStyle ||
+            current.pendingGlass || current.pendingAlpha || current.pendingSolid
+        if changed { touchBackdrops(d,i-1,layerBounds(current,fx)) }
+        defer { if changed { touchBackdrops(d,i-1,layerBounds(current,fx)) } }
         if valid(destination) {
             let old = layerBounds(&layers.data[i],fx)
             layers.data[i].bounds = destination

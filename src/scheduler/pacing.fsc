@@ -291,10 +291,11 @@ fn pacerTimeout(p:*const OutputPacer, nowNs:i64) -> i64 {
 }
 
 // The same until the next step of an animation, which was at atNs the last time.
-fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64) -> i64 {
+fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64,area:Rect) -> i64 {
     var best:i64 = 50000000
     for i in 0..p.count {
         let s = &p.slots[i]
+        if valid(area) && !valid(clip(area,s.bounds)) { continue }
         var due = atNs+s.period_ns
         // A clipped step can leave the last presentation far behind.
         // Only consult the presentation clock for a trusted sample.
@@ -306,12 +307,33 @@ fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64) -> i64 {
     return best
 }
 
-fn nextWake(pacer:*const OutputPacer,layers:*const Stack,stepNs:i64,at:i64,wakeNs:i64) -> i64 {
-    var timeout = pacerTimeout(pacer,at)
-    if hasActiveAnim(layers) {
-        let step = stepTimeout(pacer,stepNs,at)
-        if timeout<0 || step<timeout { timeout = step }
+// Keep separate deadlines even when two animations run together. A
+// movement wholly off screen still advances and retires its resources.
+fn scheduleSteps(p:*const OutputPacer,layers:*Stack,fx:Effects,now:i64) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if !l.moving || l.stepAt>now { continue }
+        let area = around(layerBounds(l,fx),footprint(l,l.toPlace,fx))
+        l.stepAt = now+stepTimeout(p,now,now,area)
     }
+}
+
+fn animationWait(layers:*const Stack,now:i64) -> i64 {
+    var best:i64 = -1
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if !l.moving { continue }
+        let left = l.stepAt-now
+        if left<=0 { return 0 }
+        if best<0 || left<best { best = left }
+    }
+    return best
+}
+
+fn nextWake(pacer:*const OutputPacer,layers:*const Stack,at:i64,wakeNs:i64) -> i64 {
+    var timeout = pacerTimeout(pacer,at)
+    let step = animationWait(layers,at)
+    if step>=0 && (timeout<0 || step<timeout) { timeout = step }
     if wakeNs!=0 && timeout!=0 {
         var left = wakeNs-at
         if left<0 { left = 0 }
@@ -506,7 +528,6 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let outputBase = hearOutputs(d,root)
     // PR_SET_TIMERSLACK: the default wakes up to 50 us late.
     prctl(29,1000,0,0,0)
-    var stepNs:i64 = 0
     var deferred = Repairs { screen:target.bounds }
     var frames:i64 = 0
     var events:i64 = 0
@@ -516,7 +537,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var timeout:i64 = -1
         var dirty = Repairs { screen:target.bounds }
         if structural || XPending(d)>0 || replyReady(d,&pacer,&layers,&dirty) { timeout = 0 }
-        else { timeout = nextWake(&pacer,&layers,stepNs,clockNs(),wakeNs) }
+        else { timeout = nextWake(&pacer,&layers,clockNs(),wakeNs) }
         var wait = Wait { seconds:timeout/1000000000,nanos:timeout%1000000000 }
         var limit = &wait
         if timeout<0 { limit = null }
@@ -605,7 +626,6 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
-                uncertainTree = true
                 invalidate(&layers,&e)
                 structural = true
             } else if outputBase>0 && (e.kind==outputBase || e.kind==outputBase+1) {
@@ -630,13 +650,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
         if lost { break }
-        // Damage alone says what changed. After anything else blurs start again.
         // A frame reply or another client's damage must not keep moving
         // the animation deadline or invalidating blur caches between steps.
         let changed = structural || incremental || resized || reloaded ||
-            (hasActiveAnim(&layers) && stepTimeout(&pacer,stepNs,nowNs)==0)
+            animationWait(&layers,nowNs)==0
         let everything = resized
-        if changed { dropBackdrops(d) }
+        if resized || reloaded { dropBackdrops(d) }
         if resized {
             if activeBackend==1 {
                 if !resizeGlx(d,overlay,&glxTarget) { return 1 }
@@ -678,7 +697,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // What is open already does not appear: at a start it only gets
             // another painter, and must not let through what is below.
             dirty.screen = target.bounds
-            var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded || incremental ||
+            var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded ||
                 otherwise || other || past.busy || frames==0 }
             let failed = errors+staleWindows
             if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx),&revision) { return 1 }
@@ -691,11 +710,14 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // Force a fresh tree on the next turn. Events stay in order.
             structural = sceneNews(d,base,root,past.floor)
             if errors+staleWindows!=failed { revision.whole = true }
-            repairRevision(&revision,&layers,&dirty)
+            repairRevision(d,&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
-        let steps = changed && hasActiveAnim(&layers)
-        if steps { advanceAnims(d,&layers,&dirty,p.fx,nowNs) stepNs = nowNs }
+        let steps = animationWait(&layers,nowNs)==0
+        if steps {
+            advanceAnims(d,&layers,&dirty,p.fx,nowNs)
+            scheduleSteps(&pacer,&layers,p.fx,nowNs)
+        }
         if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
            look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
             var repaired:Rect

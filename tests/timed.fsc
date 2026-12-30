@@ -535,6 +535,39 @@ fn sameWhileMoving(d:Display) -> bool {
 
 extern "libX11.so.6" fn XRaiseWindow(d:Display,w:Xid) -> i32
 
+// The old two-blur context could miss the bottom input to the third
+// blur. Warm the cache first, then move and remove a source below all
+// three. Each local result must match a freshly rendered desktop.
+fn glassChain(d:Display) -> bool {
+    let rules = "v2 backdrop=slate blur=4\n"[..]
+    let source = solid(d,151,130,48,91,PLAIN_LIME)
+    var panels:[3]Xid
+    for i in 0..3 {
+        let w = solid(d,100+i as i32*4,90,260,170,0x101020)
+        panels[i] = w
+        var area = [0u64,0,260,170]
+        put(d,w,"_LOPIX_BLUR_REGION_V1",6,&area[0],4)
+        one(d,w,"_LOPIX_GLASS_V1",48)
+    }
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,rules,"xrender",true) { return false }
+    for turn in 0..2 {
+        for i in 0..4 { XClearWindow(d,panels[2]) if !idle(d) || !later(d,50) { return false } }
+        if value(" blur_kept=")<1 { return timedFail("no warm glass") }
+        let before = value(" pixels=")
+        if turn==0 { XMoveResizeWindow(d,source,205,144,36,72) }
+        else { XDestroyWindow(d,source) }
+        if !idle(d) || !later(d,50) || !after(d,50) { return false }
+        if value(" pixels=")-before>=W*H { return timedFail("unrelated pixels below three blurs") }
+        for j in 0..W*H { firstTime[j] = shot[j] }
+        if !stop() || !start(d,rules,"xrender",true) || !drawn(d) { return false }
+        for j in 0..W*H { if firstTime[j]!=shot[j] { return timedFail("stale glass after structural repair") } }
+    }
+    for w in panels { XDestroyWindow(d,w) }
+    XSync(d,0)
+    return stop()
+}
+
 // Cross several event and child batches. Replace pictures, reverse the
 // survivors and remove children while the compositor imports them. Compare
 // every pixel with a new compositor reading the final, stationary tree.
@@ -679,7 +712,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     }
     output = "screen"
     if lopix { output = "Lopix-0" }
-    if !churning(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
+    if !churning(d) || !glassChain(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
        !bypassHints(d) || !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
     io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions, round corners below movements and a small stack")
