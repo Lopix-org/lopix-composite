@@ -84,14 +84,57 @@ fn askChild(c:*void,q:*ChildQuery) {
 // Like XGetWindowProperty, widen CARDINALs to native words. An absent,
 // malformed or incomplete property has no words. A failed request is distinct.
 fn cardinals(c:*void,cookie:u32,w:Xid,out:*u64,limit:u32) -> i64 {
+    return propertyWords(c,cookie,w,6,out,limit)
+}
+fn propertyWords(c:*void,cookie:u32,w:Xid,kind:u32,out:*u64,limit:u32) -> i64 {
     let r = answer(c,cookie,w)
     if r==null { return -1 }
     defer XFree(r)
     let p = r as *Property
-    if p.kind!=6 || p.format!=32 || p.left!=0 || p.count>limit || p.length!=p.count { return 0 }
+    if p.kind!=kind || p.format!=32 || p.left!=0 || p.count>limit || p.length!=p.count {
+        // A present but unreadable window role or transient parent must
+        // not be treated as an ordinary top-level window.
+        if p.kind!=0 && (kind==4 || kind==33) { return -1 }
+        return 0
+    }
     let words = (r+32) as *u32
     for i in 0..(p.count as i64) { out[i] = words[i] as u64 }
     return p.count as i64
+}
+
+const TRANSIENT_FOR = 68 // XA_WM_TRANSIENT_FOR
+struct ClientHints {
+    types:[8]Xid, count:i64, own:i64, managed:bool, transient:bool, failed:bool,
+}
+// The type, transient parent, and (inside a frame) the client's own
+// preferences share one reply barrier. Select first, even when a class
+// is all we have so far and the WM has yet to publish WM_STATE.
+fn clientHints(d:Display,w:Xid,inside:bool,follow:bool,kind:Xid,state:Xid,bypass:Xid) -> ClientHints {
+    if inside && follow { XSelectInput(d,w,4194304) }
+    XFlush(d)
+    let c = XGetXCBConnection(d)
+    let id = w as u32
+    let types = xcb_get_property(c,0,id,kind as u32,4,0,8)
+    let parent = xcb_get_property(c,0,id,TRANSIENT_FOR as u32,33,0,1)
+    var own:u32
+    var managed:u32
+    if inside {
+        own = xcb_get_property(c,0,id,bypass as u32,6,0,1)
+        managed = xcb_get_property(c,0,id,state as u32,state as u32,0,2)
+    }
+    var h = ClientHints { own:-1 }
+    h.count = propertyWords(c,types,w,4,&h.types[0],8)
+    var v:[2]u64
+    h.transient = propertyWords(c,parent,w,33,&v[0],1)!=0
+    h.failed = h.count<0
+    if inside {
+        let n = cardinals(c,own,w,&v[0],1)
+        if n==1 { h.own = v[0] as i64 }
+        let m = propertyWords(c,managed,w,state as u32,&v[0],2)
+        h.managed = m==2 && v[0]==1
+        if n<0 || m<0 { h.failed = true }
+    }
+    return h
 }
 
 fn finishChild(c:*void,q:*ChildQuery) {

@@ -137,6 +137,11 @@ fn checkChildReads() -> bool {
     for i in 0..35 { if queries[i].opacity!=0 || queries[i].blur!=0 { return false } }
     if !planImport(&queries[10],&layers).replace || queries[32].window!=0 ||
        queries[33].prior>=0 || queries[34].window!=0 || planImport(&queries[9],&layers).replace { return false }
+    // A client may switch between WM-managed and override-redirect
+    // fullscreen without changing its dimensions or visual.
+    queries[9].override = true
+    if !planImport(&queries[9],&layers).replace { return false }
+    queries[9].override = false
     queries[9].width = 9
     if !planImport(&queries[9],&layers).replace { return false }
     for kind in [17i32,18,19,21,22,26] {
@@ -674,6 +679,17 @@ fn checkClaims() -> bool {
     var many:[4*33]u64
     for i in 0..33 { many[4*i] = i as u64; many[4*i+2] = 1; many[4*i+3] = 80 }
     if !covers(many[..4*32],32,80) || covers(many[..],33,80) { return false }
+    // Crossing strips fragment the *uncovered* area before the final
+    // two rectangles arrive. Their union still covers every pixel.
+    var grid:[4*22]u64
+    for i in 0..10 {
+        grid[i*4] = (2*i+1) as u64; grid[i*4+2] = 1; grid[i*4+3] = 80
+        grid[40+i*4+1] = (2*i+1) as u64; grid[40+i*4+2] = 100; grid[40+i*4+3] = 1
+    }
+    grid[82] = 50; grid[83] = 80; grid[84] = 50; grid[86] = 50; grid[87] = 80
+    if !covers(grid[..],100,80) { return false }
+    grid[84] = 51
+    if covers(grid[..],100,80) { return false }
     // A pattern that leaves too many parts is given up, not half looked at.
     var holes:[32]Rect
     for i in 0..32 { let y = i as i32*3 holes[i] = Rect { x:40,y:y+1,right:50,bottom:y+2 } }
@@ -889,6 +905,22 @@ fn checkThrough() -> bool {
     layers.len = 1
     let good = layers.data[0]
     if !fits(&o,&layers,0,fx) { return false }
+    // A role change must take effect even at the same size. Neither
+    // an unmanaged cover nor a popup gets a hole of its own.
+    for role in [Sort.Popup,Sort.Still] {
+        layers.data[0].sort = role
+        if fits(&o,&layers,0,fx) { return false }
+    }
+    let atoms = AskAtoms { normal:10,dialog:11,desktop:12 }
+    var hints = ClientHints { count:3 }
+    hints.types[0] = 99; hints.types[1] = atoms.dialog; hints.types[2] = atoms.normal
+    var barred = false
+    if sortOf(&hints,false,&atoms,&barred)!=Sort.Window || !barred { return false }
+    let frame = &layers.data[0]
+    *frame = Layer { window:4,client:7,hasAlpha:true,asked:true,followed:true,barred:true,fitNs:1000 }
+    if hintsChanged(&layers,5) || !hintsChanged(&layers,7) || frame.asked || frame.followed ||
+       !frame.pendingSolid || frame.fitNs!=0 { return false }
+    layers.data[0] = good
     for i in 0..9 {
         layers.data[0] = good
         let l = &layers.data[0]

@@ -2,6 +2,7 @@ import x11.controls
 import control.profile
 import x11.api
 import x11.manager
+import x11.queries
 import scene.stack
 import scene.damage
 import scene.revision
@@ -608,14 +609,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==28 && e.window==root {
                 if e.detail==m.current && turn(d,&m) { other = true }
-            } else if e.kind==28 && e.detail==m.managed {
-                hearAgain(d,&layers,e.window,&m)
-            } else if e.kind==28 && e.detail==plainAtom {
-                if noteClaim(&layers,e.window) { incremental = true }
-                for i in 0..layers.len {
-                    let l = &layers.data[i]
-                    if l.window==e.window || l.client==e.window { l.asked = false; l.followed = false; l.asks = 0; l.fitNs = 0; otherwise = true break }
-                }
+            } else if e.kind==28 && (e.detail==m.managed || e.detail==plainAtom ||
+                                     e.detail==atoms.kind || e.detail==TRANSIENT_FOR) {
+                if e.detail==m.managed { hearAgain(d,&layers,e.window,&m) }
+                if hintsChanged(&layers,e.window) { incremental = true }
             } else if e.kind>=16 && e.kind<=22 && e.window==overlay {
                 if e.detail!=past.lid { past.busy = othersIn(d,overlay,past.lid); otherwise = true }
             } else if e.kind>=16 && e.kind<=22 && past.floor!=0 && e.detail==past.floor {
@@ -776,7 +773,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if due>=0 && !structural {
             let went = letThrough(d,&target,&past,&layers,due,p.fx,base)
             if went==Passage.Open { past.waiting -= 1; noteOpened(&past,nowNs) }
-            else if went==Passage.Changed { layers.data[due].fitNs = nowNs }
+            else if went==Passage.Changed {
+                layers.data[due].fitNs = nowNs
+                if layers.data[due].stale { structural = true }
+            }
             else { past.retryNs = clockNs()+20000000 }
             // Process queued news now, but never grab again on this turn.
             if nextDue(&past,&layers,p.fx,nowNs,&wakeNs)>=0 { wakeNs = nowNs }

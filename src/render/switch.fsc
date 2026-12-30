@@ -75,6 +75,9 @@ fn openHole(d:Display,t:*Target,o:*Through,l:*Layer,base:i32) -> i64 {
     var a:Attr
     var r:Rect
     if !placeNow(d,l.window,&a,&r) || !sameRect(r,l.bounds) { return Passage.Changed }
+    // Changing override-redirect need not change geometry or send an
+    // event. Do not open on a cached classification of another role.
+    if (a.overrideRedirect!=0)!=l.override { l.stale = true; return Passage.Changed }
     // The reply also delivers all news from before the grab.
     if sceneNews(d,base,0,o.floor) { return Passage.News }
     holes(d,t,o,false)

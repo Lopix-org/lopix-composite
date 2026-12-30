@@ -571,7 +571,7 @@ fn queueMove(layers:*Stack,c:*Configure) -> bool {
         let l = layers.data[i]
         if l.window!=c.window { continue }
         let b = l.home
-        if c.above!=l.below || c.border!=l.border || c.width+2*c.border!=b.right-b.x
+        if c.above!=l.below || (c.overrideRedirect!=0)!=l.override || c.border!=l.border || c.width+2*c.border!=b.right-b.x
             || c.height+2*c.border!=b.bottom-b.y { return false }
         let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
         layers.data[i].destination = r

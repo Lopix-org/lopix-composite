@@ -3,6 +3,7 @@
 // without a copy, and may use variable refresh and direct scanout on that output.
 import x11.api
 import x11.manager
+import x11.queries
 import control.profile
 import scene.stack
 import scene.damage
@@ -45,16 +46,20 @@ fn askAtoms(d:Display,bypass:Xid) -> AskAtoms {
 }
 // The first type that is known here counts. A program without one has an
 // ordinary window, and past the window manager something for a moment.
-fn sortOf(d:Display,w:Xid,own:bool,a:*const AskAtoms) -> i64 {
-    var v:[8]u64
-    let n = readWords(d,w,a.kind,4,&v[0],8)
-    for i in 0..n {
-        if v[i]==a.desktop || v[i]==a.still[0] || v[i]==a.still[1] { return Sort.Still }
-        if v[i]==a.normal || v[i]==a.dialog { return Sort.Window }
-        for p in a.popups { if v[i]==p { return Sort.Popup } }
+fn sortOf(h:*const ClientHints,own:bool,a:*const AskAtoms,barred:*bool) -> i64 {
+    for i in 0..h.count {
+        let kind = h.types[i]
+        if kind==a.desktop || kind==a.still[0] || kind==a.still[1] { return Sort.Still }
+        if kind==a.dialog { *barred = true; return Sort.Window }
+        if kind==a.normal { return Sort.Window }
+        for p in a.popups { if kind==p { return Sort.Popup } }
     }
     if own { return Sort.Popup }
     return Sort.Window
+}
+
+fn excluded(l:*const Layer) -> bool {
+    return l.barred || l.sort==Sort.Still || l.sort==Sort.Popup || l.asks==2
 }
 
 fn sameRect(a:Rect,b:Rect) -> bool { return contains(a,b) && contains(b,a) }
@@ -66,7 +71,7 @@ fn layerOf(layers:*const Stack,w:Xid) -> i64 {
 // Whether the server would show the same as the compositor in this window's place.
 fn fits(o:*const Through,layers:*const Stack,index:i64,fx:Effects) -> bool {
     let l = &layers.data[index]
-    if o.busy || !l.full || l.barred || l.asks==2 || l.border!=0 || l.moving ||
+    if o.busy || !l.full || excluded(l) || l.border!=0 || l.moving ||
        valid(l.destination) || l.shaped || effectiveAlpha(*l)!=65535 { return false }
     // A fullscreen request is permission for this handoff only. It is
     // never proof of opacity for culling or for an ordinary window.
@@ -136,23 +141,35 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
         }
         if at!=0 { importing = at }
     }
+    if l.client==0 { l.client = likely }
     var named = l.window
-    if l.client!=0 && l.client!=l.window {
-        named = l.client
-        importing = named
-        if follow { XSelectInput(d,named,4194304) }
-        let own = readWord(d,named,a.bypass,6)
-        if own>=0 { l.asks = own }
-    }
-    // A program that shows itself past the window manager is a lock screen, an
-    // overview or an animation. It gains nothing, and it is gone in a moment.
-    // Neither does the wallpaper.
-    l.barred = (l.override && (l.client==0 || l.client==l.window)) || readWord(d,named,a.kind,4)==a.desktop as i64
-    if l.client==0 && likely!=0 { l.client = likely; named = likely; importing = named }
-    if former!=l.client { l.maxKnown = false; l.watchingMax = false }
+    if l.client!=0 { named = l.client }
     importing = named
-    l.sort = sortOf(d,named,l.override && l.client==0,a)
+    let h = clientHints(d,named,named!=l.window,follow,a.kind,a.managed,a.bypass)
+    if h.own>=0 && l.asks!=2 { l.asks = h.own }
+    // A WM frame has a different, managed client inside. A class or a
+    // bypass request alone can equally well belong to a lock cover.
+    l.barred = vanished || h.failed || h.transient || (l.override && !h.managed)
+    if former!=l.client { l.maxKnown = false; l.watchingMax = false }
+    l.sort = sortOf(&h,l.override && l.client==0,a,&l.barred)
     endImport()
+}
+
+// A frame may become managed after mapping. Invalidate the cached veto
+// as well as permission, and start a new dwell only after reclassification.
+fn hintsChanged(layers:*Stack,w:Xid) -> bool {
+    var any = false
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.ghost || (l.window!=w && l.client!=w) { continue }
+        l.asked = false
+        l.followed = false
+        l.asks = 0
+        l.fitNs = 0
+        if l.hasAlpha { l.pendingSolid = true }
+        any = true
+    }
+    return any
 }
 
 // Looks again after a change. Returns how many windows have to come back, all of
@@ -179,7 +196,7 @@ fn look(d:Display,o:*Through,layers:*Stack,atoms:*const AskAtoms,fx:Effects,all:
         if !l.full || all { l.fitNs = 0 }
         if !l.full { continue }
         // A program that said never was perhaps asked before anyone listened to it.
-        if l.asks==2 && !l.followed { ask(d,l,atoms,true) }
+        if excluded(l) && !l.followed { ask(d,l,atoms,true) }
         if !fits(o,layers,i,fx) { l.fitNs = 0 continue }
         if !l.asked || !l.followed { ask(d,l,atoms,true); if !fits(o,layers,i,fx) { l.fitNs = 0 continue } }
         if l.fitNs==0 { l.fitNs = nowNs }

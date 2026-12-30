@@ -341,7 +341,7 @@ fn planImport(a:*ChildQuery,layers:*const Stack) -> Import {
     if a.prior>=0 {
         let old = &layers.data[a.prior]
         if !old.stale && old.wide==a.width+2*a.border && old.high==a.height+2*a.border &&
-           old.border==a.border && old.visualId==a.visual {
+           old.border==a.border && old.visualId==a.visual && old.override==a.override {
             return Import { readStyle:old.pendingStyle,readGlass:old.pendingGlass }
         }
     }
@@ -581,7 +581,7 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
     to.maximized = from.maximized
     to.maxKnown = from.maxKnown
     to.watchingMax = from.watchingMax
-    if from.client!=0 {
+    if from.client!=0 && from.override==to.override {
         to.asked = from.asked
         to.asks = from.asks
         to.barred = from.barred

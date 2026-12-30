@@ -362,6 +362,40 @@ fn bypassHints(d:Display) -> bool {
     XDeleteProperty(d,w,XInternAtom(d,"_NET_WM_STATE",0))
     if !returns(d,1,"fullscreen withdrawn") { return false }
     XDestroyWindow(d,w)
+    // A lock cover can have a class and ask for plain presentation.
+    // Even a full opaque region is not permission to open it.
+    let f = deep(d,XRootWindow(d,0),0,0,W as u32,H as u32,0xff203040,1)
+    var name = [0x006161006161u64]
+    XChangeProperty(d,f,67,31,8,0,&name[0],6)
+    one(d,f,"_NET_WM_BYPASS_COMPOSITOR",1)
+    says(d,f,[0u64,0,640,480][..])
+    XMapWindow(d,f)
+    if !returns(d,1,"unmanaged cover") { return false }
+    XDestroyWindow(d,f)
+    // A WM can map a frame before it sets WM_STATE on the child.
+    // A class identifies which child to listen to, never a reason to open.
+    let frame = deep(d,XRootWindow(d,0),0,0,W as u32,H as u32,0xff102030,1)
+    let child = deep(d,frame,0,0,W as u32,H as u32,0xff405060,0)
+    XChangeProperty(d,child,67,31,8,0,&name[0],6)
+    says(d,child,[0u64,0,640,480][..])
+    XMapWindow(d,child)
+    XMapWindow(d,frame)
+    if !returns(d,1,"class alone") { return false }
+    state(d,child,1)
+    if !goesPast(d,2,child,"late WM_STATE") { return false }
+    var types = [XInternAtom(d,"_NET_WM_WINDOW_TYPE_DIALOG",0),XInternAtom(d,"_NET_WM_WINDOW_TYPE_NORMAL",0)]
+    put(d,child,"_NET_WM_WINDOW_TYPE",4,&types[0],2)
+    if !returns(d,2,"dialog with fallback type") { return false }
+    put(d,child,"_NET_WM_WINDOW_TYPE",4,&types[1],1)
+    if !goesPast(d,3,child,"normal window again") { return false }
+    var owner = XRootWindow(d,0)
+    put(d,child,"WM_TRANSIENT_FOR",33,&owner,1)
+    if !returns(d,3,"transient password prompt") { return false }
+    XDeleteProperty(d,child,68)
+    if !goesPast(d,4,child,"transient parent withdrawn") { return false }
+    XDeleteProperty(d,child,XInternAtom(d,"WM_STATE",0))
+    if !returns(d,4,"unmanaged again") { return false }
+    XDestroyWindow(d,frame)
     XSync(d,0)
     return stop()
 }

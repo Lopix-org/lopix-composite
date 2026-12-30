@@ -15,7 +15,6 @@ const MOST_CLAIMS = 32 // Rectangles. A region with more is not looked at.
 // Whether these words, x, y, width and height each, cover w times h pixels.
 fn covers(words:[]const u64,w:i32,h:i32) -> bool {
     if w<=0 || h<=0 || words.len==0 || words.len%4!=0 || words.len>4*MOST_CLAIMS { return false }
-    let all = Rect { right:w,bottom:h }
     var parts:[MOST_CLAIMS]Rect
     var count:i64 = 0
     var i:i64 = 0
@@ -29,11 +28,30 @@ fn covers(words:[]const u64,w:i32,h:i32) -> bool {
         if wide>0x7fffffff || high>0x7fffffff { return false }
         let part = Rect { x:within(signed(x),w),y:within(signed(y),h),right:within(signed(x)+wide,w),bottom:within(signed(y)+high,h) }
         if !valid(part) { continue }
-        parts[count] = part
+        var at = count
+        while at>0 && parts[at-1].x>part.x { parts[at] = parts[at-1]; at -= 1 }
+        parts[at] = part
         count += 1
     }
-    var left:[MOST_PARTS]Rect
-    return leftOver(all,&parts[0],count,&left[0])==0
+    // Prove one horizontal band at a time. Subtracting rectangles in
+    // property order can exhaust the damage scratch space on a complete
+    // region. Each band here ends at a distinct bottom, at most 32 scans.
+    var top:i32 = 0
+    while top<h {
+        var right:i32 = 0
+        var bottom = h
+        for j in 0..count {
+            let p = parts[j]
+            if p.x>right { break }
+            if p.y>top || p.bottom<=top || p.right<=right { continue }
+            right = p.right
+            bottom = smaller(bottom,p.bottom)
+            if right==w { break }
+        }
+        if right<w { return false }
+        top = bottom
+    }
+    return true
 }
 fn signed(n:i64) -> i64 { if n>0x7fffffff { return n-0x100000000 } return n }
 fn within(n:i64,most:i32) -> i32 {
