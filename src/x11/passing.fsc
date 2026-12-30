@@ -9,7 +9,9 @@ extern "libX11.so.6" fn XCheckIfEvent(d:Display,e:*Event,predicate:fn(Display,*E
 struct News { base:i32, found:bool, root:Xid, floor:Xid }
 fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     let news = data as *News
-    if e.synthetic!=0 || e.kind==news.base { return 0 }
+    // Changing the floor for a second output can itself cause Expose.
+    // Repaint it in order, without vetoing the opening that caused it.
+    if e.synthetic!=0 || e.kind==news.base || e.kind==12 { return 0 }
     let tree = (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26
     if tree && e.detail==news.floor && news.floor!=0 { return 0 }
     if news.root==0 || (tree && e.window==news.root) { news.found = true }

@@ -873,6 +873,8 @@ fn checkThrough() -> bool {
     var news = passing.News { base:91 }
     var event = Event { kind:91 }
     if passing.checkNews(null,&event,&news as *u8)!=0 || news.found { return false }
+    event.kind = 12
+    if passing.checkNews(null,&event,&news as *u8)!=0 || news.found { return false }
     event.kind = 19
     if passing.checkNews(null,&event,&news as *u8)!=0 || !news.found { return false }
     o.retryNs = 1000+STEADY_NS+20000000
