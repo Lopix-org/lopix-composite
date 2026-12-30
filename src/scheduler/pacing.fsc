@@ -604,6 +604,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
             } else if e.kind==28 && (e.detail==solidAtom || e.detail==m.states) {
+                if e.detail==m.states { stateChanged(&layers,e.window) }
                 if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==28 && e.window==root {
                 if e.detail==m.current && turn(d,&m) { other = true }

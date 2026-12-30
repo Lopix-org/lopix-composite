@@ -107,6 +107,7 @@ fn hasClass(d:Display,w:Xid) -> bool {
 // What the program says. With a window manager it says it on its own window,
 // which lies somewhere in the one that is a child of the root.
 fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
+    let former = l.client
     l.asked = true
     l.followed = follow
     l.client = 0
@@ -148,6 +149,8 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
     // Neither does the wallpaper.
     l.barred = (l.override && (l.client==0 || l.client==l.window)) || readWord(d,named,a.kind,4)==a.desktop as i64
     if l.client==0 && likely!=0 { l.client = likely; named = likely; importing = named }
+    if former!=l.client { l.maxKnown = false; l.watchingMax = false }
+    importing = named
     l.sort = sortOf(d,named,l.override && l.client==0,a)
     endImport()
 }

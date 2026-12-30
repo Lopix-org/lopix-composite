@@ -42,7 +42,7 @@ struct Layer {
     shot:Shot, shotAlpha:u16,
     // Only its last picture. Window is 0 then, and was what it was.
     ghost:bool, was:Xid, heard:bool, dropped:bool, resumed:bool, reparented:bool,
-    sort:i64, maximized:i32, placedNs:i64, streak:i32, handNs:i64, handSized:bool,
+    sort:i64, maximized:i32, maxKnown:bool, watchingMax:bool, placedNs:i64, streak:i32, handNs:i64, handSized:bool,
     // The size that the pictures are drawn in now, for the RENDER backend.
     drawnWide:i32, drawnHigh:i32,
     blurRects:[MAX_BLUR_RECTS]Rect, blurCount:i64, pendingBlur:bool,
@@ -579,6 +579,8 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
     to.handNs = from.handNs
     to.handSized = from.handSized
     to.maximized = from.maximized
+    to.maxKnown = from.maxKnown
+    to.watchingMax = from.watchingMax
     if from.client!=0 {
         to.asked = from.asked
         to.asks = from.asks

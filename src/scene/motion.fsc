@@ -152,10 +152,25 @@ fn iconPlace(d:Display,l:*const Layer,m:*const Moves) -> Rect {
 
 // ---- What a window is, and what its owner does with it ----
 
-fn isMaximized(d:Display,l:*const Layer,m:*const Moves) -> i32 {
+fn stateChanged(layers:*Stack,w:Xid) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.client==w { l.maxKnown = false }
+    }
+}
+
+fn isMaximized(d:Display,l:*Layer,m:*const Moves) -> i32 {
+    if l.maxKnown { return l.maximized }
     var v:[32]u64
     beginImport(d,l.client)
+    // Top-level clients are already selected. For a managed client
+    // listen before sampling, and share the subscription with bypass.
+    if l.client!=l.window && !l.watchingMax && !l.minded {
+        XSelectInput(d,l.client,4194304)
+        l.watchingMax = true
+    }
     let n = readWords(d,l.client,m.states,4,&v[0],32)
+    l.maxKnown = !vanished
     endImport()
     var out:i32 = 0
     for i in 0..n {
@@ -193,6 +208,13 @@ fn glides(d:Display,layers:*Stack,index:i64,from:Rect,to:Rect,m:*Moves) -> bool 
         l.maximized = now
     }
     if !told {
+        // Sample again halfway through the release grace period. A
+        // switch from moving to sizing (snap) needs a fresh answer.
+        if l.handNs!=0 && m.nowNs-l.handNs<HAND_NS/2 && sized==l.handSized {
+            l.placedNs = 0
+            l.streak = 0
+            return false
+        }
         if heldNow(d,m) { l.handNs = m.nowNs; l.handSized = sized; l.placedNs = 0; l.streak = 0; return false }
         if l.handNs!=0 && m.nowNs-l.handNs<HAND_NS && sized==l.handSized { return false }
         if l.streak>=2 { return false }
@@ -334,6 +356,7 @@ fn removeGhost(d:Display,layers:*Stack,index:i64) {
 fn unhear(d:Display,l:*Layer) {
     if !l.heard { return }
     l.heard = false
+    if l.followed || l.minded || l.window==l.client || (l.watchingMax && !l.ghost) { return }
     beginImport(d,l.client)
     XSelectInput(d,l.client,0)
     readWord(d,l.client,1,0)

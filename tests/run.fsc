@@ -891,6 +891,38 @@ fn checkThrough() -> bool {
 }
 
 // The way of a movement, one that takes over, and the direction of a desktop.
+// heldNow already shares a single sample within a turn. Supply that
+// sample and count which turns of a drag actually consult it.
+fn checkDrag() -> bool {
+    var layers = Stack { len:1 }
+    var m = Moves { nowNs:1000000000,held:true,fx:Effects { version:2,move_ms:140 } }
+    let l = &layers.data[0]
+    l.sort = Sort.Window
+    let from = Rect { right:80,bottom:60 }
+    let to = Rect { x:1,right:81,bottom:60 }
+    var checks:i64 = 0
+    for i in 0..10 {
+        m.nowNs += 10000000
+        m.askedNs = m.nowNs
+        let before = l.handNs
+        if glides(null,&layers,0,from,to,&m) { return false }
+        if l.handNs!=before { checks += 1 }
+    }
+    if checks!=2 { return false }
+    // No connection: an unnecessary state query would fail here.
+    l.client = 17
+    l.maximized = 3
+    l.maxKnown = true
+    stateChanged(&layers,18)
+    if isMaximized(null,l,&m)!=3 { return false }
+    var resized = to
+    resized.right += 20
+    m.held = false
+    if !glides(null,&layers,0,from,resized,&m) { return false }
+    stateChanged(&layers,17)
+    return !l.maxKnown
+}
+
 fn checkMotion() -> bool {
     var m = Moves { nowNs:1000,screen:Rect { right:640,bottom:480 },outputCount:1 }
     m.outputs[0] = m.screen
@@ -1127,6 +1159,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkV2Profile() { io_println("v2 profile regression") return 1 }
     if !checkBlur() { io_println("blur regression") return 1 }
     if !checkThrough() { io_println("full screen regression") return 1 }
+    if !checkDrag() { io_println("drag query regression") return 1 }
     if !checkMotion() { io_println("movement regression") return 1 }
     if !checkRefresh() { io_println("refresh regression") return 1 }
     if !checkWake() { io_println("reply wake regression") return 1 }
