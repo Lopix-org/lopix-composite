@@ -609,8 +609,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if noteClaim(&layers,e.window) { incremental = true }
             } else if e.kind==28 && e.window==root {
                 if e.detail==m.current && turn(d,&m) { other = true }
-            } else if e.kind==28 && (e.detail==m.managed || e.detail==plainAtom ||
-                                     e.detail==atoms.kind || e.detail==TRANSIENT_FOR) {
+            } else if e.kind==28 && (e.detail==m.managed || e.detail==plainAtom || e.detail==atoms.kind) {
                 if e.detail==m.managed { hearAgain(d,&layers,e.window,&m) }
                 if hintsChanged(&layers,e.window) { incremental = true }
             } else if e.kind>=16 && e.kind<=22 && e.window==overlay {

@@ -46,12 +46,11 @@ fn askAtoms(d:Display,bypass:Xid) -> AskAtoms {
 }
 // The first type that is known here counts. A program without one has an
 // ordinary window, and past the window manager something for a moment.
-fn sortOf(h:*const ClientHints,own:bool,a:*const AskAtoms,barred:*bool) -> i64 {
+fn sortOf(h:*const ClientHints,own:bool,a:*const AskAtoms) -> i64 {
     for i in 0..h.count {
         let kind = h.types[i]
         if kind==a.desktop || kind==a.still[0] || kind==a.still[1] { return Sort.Still }
-        if kind==a.dialog { *barred = true; return Sort.Window }
-        if kind==a.normal { return Sort.Window }
+        if kind==a.normal || kind==a.dialog { return Sort.Window }
         for p in a.popups { if kind==p { return Sort.Popup } }
     }
     if own { return Sort.Popup }
@@ -148,10 +147,12 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
     let h = clientHints(d,named,named!=l.window,follow,a.kind,a.managed,a.bypass)
     if h.own>=0 && l.asks!=2 { l.asks = h.own }
     // A WM frame has a different, managed client inside. A class or a
-    // bypass request alone can equally well belong to a lock cover.
-    l.barred = vanished || h.failed || h.transient || (l.override && !h.managed)
+    // bypass request alone can equally well belong to a lock cover. A
+    // managed dialog or a window with an owner looks the same either way,
+    // and some games open one of these as their full screen window.
+    l.barred = vanished || h.failed || (l.override && !h.managed)
     if former!=l.client { l.maxKnown = false; l.watchingMax = false }
-    l.sort = sortOf(&h,l.override && l.client==0,a,&l.barred)
+    l.sort = sortOf(&h,l.override && l.client==0,a)
     endImport()
 }
 

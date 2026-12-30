@@ -92,9 +92,9 @@ fn propertyWords(c:*void,cookie:u32,w:Xid,kind:u32,out:*u64,limit:u32) -> i64 {
     defer XFree(r)
     let p = r as *Property
     if p.kind!=kind || p.format!=32 || p.left!=0 || p.count>limit || p.length!=p.count {
-        // A present but unreadable window role or transient parent must
-        // not be treated as an ordinary top-level window.
-        if p.kind!=0 && (kind==4 || kind==33) { return -1 }
+        // A present but unreadable window role must not be treated as an
+        // ordinary top-level window.
+        if p.kind!=0 && kind==4 { return -1 }
         return 0
     }
     let words = (r+32) as *u32
@@ -102,12 +102,11 @@ fn propertyWords(c:*void,cookie:u32,w:Xid,kind:u32,out:*u64,limit:u32) -> i64 {
     return p.count as i64
 }
 
-const TRANSIENT_FOR = 68 // XA_WM_TRANSIENT_FOR
 struct ClientHints {
-    types:[8]Xid, count:i64, own:i64, managed:bool, transient:bool, failed:bool,
+    types:[8]Xid, count:i64, own:i64, managed:bool, failed:bool,
 }
-// The type, transient parent, and (inside a frame) the client's own
-// preferences share one reply barrier. Select first, even when a class
+// The type and (inside a frame) the client's own preferences share one
+// reply barrier. Select first, even when a class
 // is all we have so far and the WM has yet to publish WM_STATE.
 fn clientHints(d:Display,w:Xid,inside:bool,follow:bool,kind:Xid,state:Xid,bypass:Xid) -> ClientHints {
     if inside && follow { XSelectInput(d,w,4194304) }
@@ -115,7 +114,6 @@ fn clientHints(d:Display,w:Xid,inside:bool,follow:bool,kind:Xid,state:Xid,bypass
     let c = XGetXCBConnection(d)
     let id = w as u32
     let types = xcb_get_property(c,0,id,kind as u32,4,0,8)
-    let parent = xcb_get_property(c,0,id,TRANSIENT_FOR as u32,33,0,1)
     var own:u32
     var managed:u32
     if inside {
@@ -125,7 +123,6 @@ fn clientHints(d:Display,w:Xid,inside:bool,follow:bool,kind:Xid,state:Xid,bypass
     var h = ClientHints { own:-1 }
     h.count = propertyWords(c,types,w,4,&h.types[0],8)
     var v:[2]u64
-    h.transient = propertyWords(c,parent,w,33,&v[0],1)!=0
     h.failed = h.count<0
     if inside {
         let n = cardinals(c,own,w,&v[0],1)

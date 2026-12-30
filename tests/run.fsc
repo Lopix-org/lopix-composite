@@ -1007,8 +1007,9 @@ fn checkThrough() -> bool {
     let atoms = AskAtoms { normal:10,dialog:11,desktop:12 }
     var hints = ClientHints { count:3 }
     hints.types[0] = 99; hints.types[1] = atoms.dialog; hints.types[2] = atoms.normal
-    var barred = false
-    if sortOf(&hints,false,&atoms,&barred)!=Sort.Window || !barred { return false }
+    if sortOf(&hints,false,&atoms)!=Sort.Window { return false }
+    hints.types[1] = atoms.desktop
+    if sortOf(&hints,false,&atoms)!=Sort.Still { return false }
     let frame = &layers.data[0]
     *frame = Layer { window:4,client:7,hasAlpha:true,asked:true,followed:true,barred:true,fitNs:1000 }
     if hintsChanged(&layers,5) || !hintsChanged(&layers,7) || frame.asked || frame.followed ||

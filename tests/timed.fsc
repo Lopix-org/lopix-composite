@@ -385,16 +385,16 @@ fn bypassHints(d:Display) -> bool {
     if !goesPast(d,2,child,"late WM_STATE") { return false }
     var types = [XInternAtom(d,"_NET_WM_WINDOW_TYPE_DIALOG",0),XInternAtom(d,"_NET_WM_WINDOW_TYPE_NORMAL",0)]
     put(d,child,"_NET_WM_WINDOW_TYPE",4,&types[0],2)
-    if !returns(d,2,"dialog with fallback type") { return false }
-    put(d,child,"_NET_WM_WINDOW_TYPE",4,&types[1],1)
-    if !goesPast(d,3,child,"normal window again") { return false }
     var owner = XRootWindow(d,0)
     put(d,child,"WM_TRANSIENT_FOR",33,&owner,1)
-    if !returns(d,3,"transient password prompt") { return false }
-    XDeleteProperty(d,child,68)
-    if !goesPast(d,4,child,"transient parent withdrawn") { return false }
+    // A game may be a dialog or have an owner. Managed, it goes past too.
     XDeleteProperty(d,child,XInternAtom(d,"WM_STATE",0))
-    if !returns(d,4,"unmanaged again") { return false }
+    if !returns(d,2,"unmanaged again") { return false }
+    state(d,child,1)
+    if !goesPast(d,3,child,"managed dialog with an owner") { return false }
+    types[0] = XInternAtom(d,"_NET_WM_WINDOW_TYPE_NOTIFICATION",0)
+    put(d,child,"_NET_WM_WINDOW_TYPE",4,&types[0],2)
+    if !returns(d,3,"notification") { return false }
     XDestroyWindow(d,frame)
     XSync(d,0)
     return stop()
