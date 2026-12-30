@@ -706,6 +706,63 @@ fn checkV2Profile() -> bool {
     return nb.x==100 && nb.y==100 && nb.right==200 && nb.bottom==200 && checkStyles()
 }
 
+// Compare every sample with a finite rounded window blurred directly.
+// Opposite penumbras overlap on narrow windows, also with a vertical offset.
+fn checkShade(w:i64,h:i64,radius:i32,y:i32,blur:i32) -> bool {
+    let out = y+(5*blur+3)/4
+    let r = Rect { x:out,y:out,right:w as i32+out,bottom:h as i32+out }
+    let width = w+2*out as i64
+    let height = h+2*out as i64
+    for j in 0..height { for i in 0..((width+1)/2) { level[j*HALF_SIDE+i] = 1.0 } }
+    cast(width,height,r,radius,y,blur,255)
+    let shadow = Rect { x:r.x,y:r.y+y,right:r.right,bottom:r.bottom+y }
+    for j in 0..height { for i in 0..width {
+        field[j*SIDE+i] = coverage(i as i32,j as i32,shadow,radius) as f32
+    } }
+    soften(width,height,blur)
+    for j in 0..height { for i in 0..width {
+        let k = j*SIDE+i
+        var x = i
+        if i>=width/2 { x = width-1-i }
+        let error = level[j*HALF_SIDE+x] as f64 + field[k] as f64 - 1.0
+        if error < -0.000002 || error > 0.000002 {
+            io_print("wrong shadow at blur ") io_print_i64(blur as i64)
+            io_print(" x=") io_print_i64(i) io_print(" y=") io_print_i64(j) io_println("")
+            return false
+        }
+    } }
+    return true
+}
+fn checkShadeCache() -> bool {
+    let before = skinBlurs
+    for i in 0..20 {
+        let r = Rect { x:57,y:57,right:103+i as i32,bottom:127 }
+        cast(160+i,184,r,8,12,36,153)
+    }
+    if skinBlurs-before!=1 { return false }
+    for w in [16i32,17,64,65,115,137,232] {
+        let mask = smaller(w,131)
+        let half = (mask+1)/2
+        var parts:[3]Span
+        let n = reflectedSpans(w,mask,w>mask,&parts[0])
+        var at:i32 = 0
+        for i in 0..n {
+            let part = parts[i]
+            if part.from!=at { return false }
+            while at<part.to {
+                var x = part.at+at-part.from
+                if x>=half { x = 2*half-x-1 }
+                if part.stretched { x = half-1 }
+                if x!=smaller(smaller(at,w-at-1),half-1) { return false }
+                at += 1
+            }
+        }
+        if at!=w { return false }
+    }
+    return checkShade(16,17,8,12,36) && checkShade(31,33,0,4,19) &&
+        checkShade(97,76,4,0,8) && checkShade(17,19,7,4,0) && checkShade(15,14,7,0,1)
+}
+
 // How far a style reaches, what it hides, and how a profile scales its shadow.
 fn checkStyles() -> bool {
     drawsStyles = true
@@ -1152,6 +1209,7 @@ fn checkCrowd() -> bool {
     return surplus(0)==0 && surplus(LIMIT)==0 && surplus(LIMIT+1)==1 && surplus(LIMIT+4096)==4096
 }
 fn main(argc:i64,argv:**u8) -> i64 {
+    if !checkShadeCache() { io_println("shadow cache regression") return 1 }
     if !checkSwaps() { io_println("GLX repair history regression") return 1 }
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }

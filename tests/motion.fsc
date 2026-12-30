@@ -202,6 +202,28 @@ const MOVING = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=160 move_ms=
 const OFF = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 reduced_motion=0"
 const LESS = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=160 move_ms=160 reduced_motion=1"
 
+// Check the transmitted half-mask and its reflection on both servers.
+// Exercise odd, even and tiled widths, with the two shadows overlapping.
+fn resizeShade(d:Display) -> bool {
+    let w = XCreateSimpleWindow(d,XRootWindow(d,0),150,110,48,160,0,0,0xffffff)
+    var style = [8u64,1,0xff0000,0,12,36,153,2,8,102]
+    put(d,w,"_LOPIX_WINDOW_STYLE_V1",6,&style[0],10)
+    XMapWindow(d,w)
+    XSync(d,0)
+    if !start(d,OFF[..],"xrender",true) { return false }
+    for width in [48i64,49,121,157,158] {
+        XResizeWindow(d,w,width as u32,160)
+        if !after(d,100) { return false }
+        if light(px(146,200))>=light(BACK) || px(149,200)!=0xff0000 { return fail("no shadow or ring") }
+        for y in 51..329 { for x in 0..(58+width/2) {
+            if px(92+x,y)!=px(207+width-x,y) { return fail("asymmetric resized shadow") }
+        } }
+    }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+
 fn movements(kind:Arg,where:Arg) -> bool {
     backend = kind
     place = where
@@ -209,6 +231,7 @@ fn movements(kind:Arg,where:Arg) -> bool {
     if d==null || !at(1000) { return false }
     defer os_close(clockFd)
     defer XCloseDisplay(d)
+    if strstr(kind,"xrender")!=null && !resizeShade(d) { return false }
     let root = XRootWindow(d,0)
     one(d,root,"_NET_NUMBER_OF_DESKTOPS",3)
     one(d,root,"_NET_CURRENT_DESKTOP",0)

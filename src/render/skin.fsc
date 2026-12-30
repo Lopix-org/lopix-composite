@@ -17,7 +17,8 @@ extern "libm.so.6" fn sqrt(x:f64) -> f64
 const SIDE = 1280 // Fits the largest style readStyle accepts.
 const SKINS = 12
 var field:[SIDE*SIDE]f32
-var level:[SIDE*SIDE]f32
+const HALF_SIDE = SIDE/2
+var level:[HALF_SIDE*SIDE]f32
 var line:[SIDE]f32
 var bytes:[SIDE*SIDE]u8
 
@@ -31,6 +32,7 @@ struct Skin {
 }
 var skins:[SKINS]Skin
 var skinClock:i64 = 0
+var skinBlurs:i64 = 0
 var skinOps:i64 = 0
 var skinUs:i64 = 0
 
@@ -73,6 +75,7 @@ fn box(at:i64,step:i64,n:i64,reach:i64) {
 // deviation, as in a style sheet.
 fn soften(w:i64,h:i64,blur:i32) {
     if blur<=0 { return }
+    skinBlurs += 1
     let sigma = blur as f64/2.0
     let ideal = 12.0*sigma*sigma
     var low = sqrt(ideal/3.0+1.0) as i64
@@ -89,19 +92,81 @@ fn soften(w:i64,h:i64,blur:i32) {
     }
 }
 
-fn cast(w:i64,h:i64,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
-    if alpha<=0 { return }
-    let at = Rect { x:r.x,y:r.y+y,right:r.right,bottom:r.bottom+y }
-    for j in 0..h { for i in 0..w { field[j*SIDE+i] = coverage(i as i32,j as i32,at,radius) as f32 } }
-    soften(w,h,blur)
-    let a = alpha as f64/255.0
-    for j in 0..h { for i in 0..w {
-        let k = j*SIDE+i
-        level[k] = (level[k] as f64*(1.0-a*field[k] as f64)) as f32
+// Blurring is linear. A rounded rectangle has four rounded quadrants.
+// For one blurred quadrant Q(x,y), let X and Y be its straight edges far
+// from the corner. Store Q - (X+Y)/2 + 1/4. Summing the four reflected
+// copies leaves (left+right-1)*(top+bottom-1) minus the four rounded
+// cutouts, including where the far edge still affects a narrow shadow.
+// The three boxes each reach at most 80 pixels. The largest radius is 96.
+const CORNER_GRID = 2*3*80+96+1
+struct Quarter {
+    used:i64, radius:i32, blur:i32, pad:i64, last:i64,
+    values:[CORNER_GRID*CORNER_GRID]f32,
+}
+var quarters:[4]Quarter
+var quarterClock:i64 = 0
+fn quarter(radius:i32,blur:i32) -> *Quarter {
+    quarterClock += 1
+    var q = &quarters[0]
+    for i in 0..4 {
+        let item = &quarters[i]
+        if item.used!=0 && item.radius==radius && item.blur==blur {
+            item.used = quarterClock
+            return item
+        }
+        if item.used<q.used { q = item }
+    }
+    let pad = 3*((larger(blur,1) as i64+1)/2)
+    let end = 2*pad+radius as i64
+    let n = end+pad+1
+    q.used = quarterClock
+    q.radius = radius
+    q.blur = blur
+    q.pad = pad
+    q.last = end
+    let r = Rect { x:pad as i32,y:pad as i32,right:SIDE as i32,bottom:SIDE as i32 }
+    for j in 0..n { for i in 0..n { field[j*SIDE+i] = coverage(i as i32,j as i32,r,radius) as f32 } }
+    soften(n,n,blur)
+    for j in 0..end+1 { for i in 0..end+1 {
+        let edges = field[j*SIDE+end] as f64 + field[end*SIDE+i] as f64
+        q.values[j*CORNER_GRID+i] = (field[j*SIDE+i] as f64-edges*0.5+0.25) as f32
     } }
+    return q
 }
 
-fn upload(d:Display,overlay:Xid,x:i32,y:i32,w:i32,h:i32,tiled:bool) -> Mask {
+fn sampleAt(q:*const Quarter,distance:i64) -> i64 {
+    let at = q.pad+distance
+    if at<0 { return 0 }
+    if at>q.last { return q.last }
+    return at
+}
+
+// The shadow is symmetric horizontally. Its lower edge is displaced,
+// so the vertical samples must use both distances independently.
+fn cast(w:i64,h:i64,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
+    if alpha<=0 { return }
+    let q = quarter(radius,blur)
+    let half = (w+1)/2
+    var left:[SIDE]i64
+    var right:[SIDE]i64
+    for i in 0..half {
+        left[i] = sampleAt(q,i-r.x as i64)
+        right[i] = sampleAt(q,r.right as i64-1-i)
+    }
+    let a = alpha as f64/255.0
+    for j in 0..h {
+        let t = CORNER_GRID*sampleAt(q,j-(r.y+y) as i64)
+        let b = CORNER_GRID*sampleAt(q,(r.bottom+y) as i64-1-j)
+        for i in 0..half {
+            let near = q.values[t+left[i]] as f64 + q.values[b+left[i]] as f64
+            let far = q.values[t+right[i]] as f64 + q.values[b+right[i]] as f64
+            let k = j*HALF_SIDE+i
+            level[k] = (level[k] as f64*(1.0-a*(near+far))) as f32
+        }
+    }
+}
+
+fn upload(d:Display,overlay:Xid,x:i32,y:i32,w:i32,h:i32,repeat:u64) -> Mask {
     var m:Mask
     m.pixmap = XCreatePixmap(d,overlay,w as u32,h as u32,8)
     let gc = XCreateGC(d,m.pixmap,0,null)
@@ -113,7 +178,7 @@ fn upload(d:Display,overlay:Xid,x:i32,y:i32,w:i32,h:i32,tiled:bool) -> Mask {
     XFreeGC(d,gc)
     var attributes:[12]u64
     var mask:u64 = 0
-    if tiled { attributes[0] = 1; mask = 1 }
+    if repeat!=0 { attributes[0] = repeat; mask = 1 }
     m.picture = XRenderCreatePicture(d,m.pixmap,XRenderFindStandardFormat(d,2),mask,&attributes[0] as *u8)
     return m
 }
@@ -154,7 +219,7 @@ fn plate(d:Display,overlay:Xid,side:i32,radius:i32,ring:i32,inner:i32) -> Mask {
         if c<0.0 { c = 0.0 }
         bytes[j*SIDE+i] = (c*255.0+0.5) as u8
     } }
-    return upload(d,overlay,0,0,2*side,2*side,false)
+    return upload(d,overlay,0,0,2*side,2*side,0)
 }
 
 // width and height are those of the ring's outside.
@@ -187,18 +252,19 @@ fn findSkin(d:Display,overlay:Xid,style:*const Style,width:i32,height:i32) -> *S
         let fw = w+2*out
         let fh = h+2*out
         let r = Rect { x:out,y:out,right:out+w,bottom:out+h }
-        for j in 0..(fh as i64) { for i in 0..(fw as i64) { level[j*SIDE+i] = 1.0 } }
+        let half = (fw+1)/2
+        for j in 0..(fh as i64) { for i in 0..(half as i64) { level[j*HALF_SIDE+i] = 1.0 } }
         cast(fw as i64,fh as i64,r,style.radius,style.y1,style.blur1,style.alpha1)
         cast(fw as i64,fh as i64,r,style.radius,style.y2,style.blur2,style.alpha2)
         // Nothing below the window itself, which may be translucent.
-        for j in 0..(fh as i64) { for i in 0..(fw as i64) {
-            let k = j*SIDE+i
-            let a = (1.0-level[k] as f64)*(1.0-coverage(i as i32,j as i32,r,style.radius))
-            bytes[k] = (a*255.0+0.5) as u8
+        for j in 0..(fh as i64) { for i in 0..(half as i64) {
+            let a = (1.0-level[j*HALF_SIDE+i] as f64)*(1.0-coverage(i as i32,j as i32,r,style.radius))
+            bytes[j*SIDE+i] = (a*255.0+0.5) as u8
         } }
-        s.shade = upload(d,overlay,0,0,fw,fh,false)
-        if wide { s.column = upload(d,overlay,out+deep,0,1,fh,true) }
-        if tall { s.row = upload(d,overlay,0,out+deep,fw,1,true) }
+        // RENDER 0.10 RepeatReflect supplies the other half of each row.
+        s.shade = upload(d,overlay,0,0,half,fh,3)
+        if wide { s.column = upload(d,overlay,out+deep,0,1,fh,1) }
+        if tall { s.row = upload(d,overlay,0,out+deep,half,1,3) }
     }
     let side = cornerSide(style)
     let inner = innerRadius(style)
@@ -231,6 +297,21 @@ fn spans(length:i32,mask:i32,stretched:bool,out:*Span) -> i64 {
     return 3
 }
 
+// Reflect repeats the middle texel. Skip its second copy in an odd
+// mask. For a stretched mask a separate column supplies the middle.
+fn reflectedSpans(length:i32,mask:i32,stretched:bool,out:*Span) -> i64 {
+    if stretched {
+        let n = spans(length,mask,true,out)
+        out[2].at += 1
+        return n
+    }
+    if mask%2==0 { return spans(length,mask,false,out) }
+    let half = (mask+1)/2
+    out[0] = Span { to:half }
+    out[1] = Span { from:half,to:length,at:half+1 }
+    return 2
+}
+
 fn drawShade(d:Display,back:Xid,s:*const Skin,outer:Rect,r:Rect,source:Xid) {
     let out = styleReach(&s.style)-s.style.ring
     let all = expandRect(outer,out)
@@ -242,7 +323,7 @@ fn drawShade(d:Display,back:Xid,s:*const Skin,outer:Rect,r:Rect,source:Xid) {
         Rect { x:larger(all.right-edge,all.x+edge),y:all.y+edge,right:all.right,bottom:all.bottom-edge }]
     var columns:[3]Span
     var rows:[3]Span
-    let nx = spans(all.right-all.x,s.width+2*out,s.stretchX,&columns[0])
+    let nx = reflectedSpans(all.right-all.x,s.width+2*out,s.stretchX,&columns[0])
     let ny = spans(all.bottom-all.y,s.height+2*out,s.stretchY,&rows[0])
     for band in bands {
         let area = clip(band,r)
