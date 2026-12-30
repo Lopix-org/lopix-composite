@@ -16,18 +16,49 @@ fn discardFrames(d:Display,p:*const OutputPacer) {
     }
 }
 
-fn pollFrames(d:Display,p:*OutputPacer) -> bool {
-    var waiting = false
+fn pollFrame(d:Display,s:*OutputSlot) -> bool {
+    if !passed(XGetXCBConnection(d),s.cookie) { return false }
+    s.busy = false
+    // This includes time queued behind other clients and outputs. Never
+    // feed that delay back into the next frame's rendering budget.
+    presentUs += (os_clock_ns()-s.sent_ns)/1000
+    return true
+}
+fn pollFrames(d:Display,p:*OutputPacer) {
     for i in 0..p.count {
         let s = &p.slots[i]
-        if !s.busy { continue }
-        if !passed(XGetXCBConnection(d),s.cookie) { waiting = true continue }
-        s.busy = false
-        // This includes time queued behind other clients and outputs. Never
-        // feed that delay back into the next frame's rendering budget.
-        presentUs += (os_clock_ns()-s.sent_ns)/1000
+        if s.busy { pollFrame(d,s) }
     }
-    return waiting
+}
+
+// Xlib and XCB share one socket. After XPending, probe only the oldest
+// outstanding reply as the last read before ppoll. Replies arrive in wire
+// order. If absent, no later reply can be stranded in the other library's
+// buffers. If present, run a turn (also drains events read with the reply).
+// Sequence numbers wrap. At most one reply per picture or output is live.
+struct NextReply { index:i64, cookie:u32, frame:bool }
+fn oldestReply(p:*const OutputPacer,layers:*const Stack) -> NextReply {
+    var first = NextReply { index:-1 }
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if s.busy && (first.index<0 || (s.cookie-first.cookie) as i32<0) {
+            first = NextReply { index:i,cookie:s.cookie,frame:true }
+        }
+    }
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.fetching && (first.index<0 || (l.region.fetch-first.cookie) as i32<0) {
+            first = NextReply { index:i,cookie:l.region.fetch }
+        }
+    }
+    return first
+}
+
+fn replyReady(d:Display,p:*OutputPacer,layers:*Stack,dirty:*Repairs) -> bool {
+    let first = oldestReply(p,layers)
+    if first.index<0 { return false }
+    if first.frame { return pollFrame(d,&p.slots[first.index]) }
+    return pollDamage(d,layers,first.index,dirty)
 }
 
 struct OutputWork { ready:Repairs, pixels:i64 }

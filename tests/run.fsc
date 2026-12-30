@@ -830,6 +830,28 @@ fn checkMotion() -> bool {
     return fills(&m,Rect { x:-5,right:700,bottom:480 }) && !fills(&m,Rect { x:1,right:700,bottom:480 })
 }
 
+fn checkWake() -> bool {
+    var layers:Stack
+    var p = OutputPacer { count:2 }
+    p.slots[0].busy = true
+    p.slots[0].cookie = 4
+    p.slots[1].busy = true
+    p.slots[1].cookie = 2
+    layers.len = 1
+    let l = &layers.data[0]
+    l.fetching = true
+    l.region.fetch = 0xffffffff
+    let first = oldestReply(&p,&layers)
+    if first.frame || first.cookie!=0xffffffff { return false }
+    l.fetching = false
+    if !oldestReply(&p,&layers).frame || oldestReply(&p,&layers).index!=1 { return false }
+    p.slots[1].busy = false
+    if nextWake(&p,&layers,0,100,0)!=-1 { return false }
+    p.slots[1].pending = true
+    p.slots[1].due_ns = 15000100
+    return nextWake(&p,&layers,0,100,0)==15000000
+}
+
 fn checkPacing() -> bool {
     // Mixed-refresh dual outputs: 60 Hz left [0..1920], 144 Hz right [1920..3840].
     var p:OutputPacer
@@ -1005,6 +1027,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkThrough() { io_println("full screen regression") return 1 }
     if !checkMotion() { io_println("movement regression") return 1 }
     if !checkRefresh() { io_println("refresh regression") return 1 }
+    if !checkWake() { io_println("reply wake regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }
     if !checkSpanning() { io_println("spanning window pacing regression") return 1 }
     if argc==2 && strcmp(argv[1],"quick")==0 { return 0 }

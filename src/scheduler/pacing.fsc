@@ -306,6 +306,20 @@ fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64) -> i64 {
     return best
 }
 
+fn nextWake(pacer:*const OutputPacer,layers:*const Stack,stepNs:i64,at:i64,wakeNs:i64) -> i64 {
+    var timeout = pacerTimeout(pacer,at)
+    if hasActiveAnim(layers) {
+        let step = stepTimeout(pacer,stepNs,at)
+        if timeout<0 || step<timeout { timeout = step }
+    }
+    if wakeNs!=0 && timeout!=0 {
+        var left = wakeNs-at
+        if left<0 { left = 0 }
+        if timeout<0 || left<timeout { timeout = left }
+    }
+    return timeout
+}
+
 fn stopDescriptor() -> i32 {
     // SIGHUP, SIGINT, SIGUSR1 and SIGTERM. Consume via poll so there is no check/sleep race.
     var mask:[16]u64
@@ -499,34 +513,17 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var rebuilds:i64 = 0
     loop {
         var timeout:i64 = -1
-        // Xlib and XCB can each queue work for the other while reading.
         var dirty = Repairs { screen:target.bounds }
-        let queued = XPending(d)>0
-        let waiting = pollFrames(d,&pacer)
-        var received = false
-        let fetching = drainDamage(d,&layers,&dirty,&received)
-        if structural || queued || received || XPending(d)>0 { timeout = 0 }
-        else {
-            let at = clockNs()
-            timeout = pacerTimeout(&pacer,at)
-            if hasActiveAnim(&layers) {
-                let step = stepTimeout(&pacer,stepNs,at)
-                if timeout<0 || step<timeout { timeout = step }
-            }
-            // A reply already read into XCB will not wake ppoll.
-            if (waiting || fetching) && (timeout<0 || timeout>4000000) { timeout = 4000000 }
-            if wakeNs!=0 && timeout!=0 {
-                var left = wakeNs-at
-                if left<0 { left = 0 }
-                if timeout<0 || left<timeout { timeout = left }
-            }
-        }
+        if structural || XPending(d)>0 || replyReady(d,&pacer,&layers,&dirty) { timeout = 0 }
+        else { timeout = nextWake(&pacer,&layers,stepNs,clockNs(),wakeNs) }
         var wait = Wait { seconds:timeout/1000000000,nanos:timeout%1000000000 }
         var limit = &wait
         if timeout<0 { limit = null }
         if ppoll(&fds[0],2,limit,null)<0 { return 1 }
-        if waiting { pollFrames(d,&pacer) }
-        if fetching { drainDamage(d,&layers,&dirty,null) }
+        pollFrames(d,&pacer)
+        for i in 0..layers.len {
+            if layers.data[i].fetching { pollDamage(d,&layers,i,&dirty) }
+        }
         let nowNs = clockNs()
         m.nowNs = nowNs
         m.fx = p.fx
