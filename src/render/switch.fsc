@@ -8,6 +8,8 @@
 // because nothing can be drawn into a hole before.
 import x11.api
 import x11.manager
+import x11.queries
+import x11.imports
 import x11.passing
 import control.profile
 import scene.stack
@@ -17,21 +19,25 @@ import render.behind
 import render.xrender
 import render.sized
 
-fn holes(d:Display,t:*Target,o:*Through,opening:bool) {
+fn holes(d:Display,t:*Target,o:*Through,floorOnly:bool) {
     var list:[MOST_OPEN]Rectangle
     for k in 0..o.count {
         let r = clip(o.items[k].bounds,t.bounds)
         list[k] = Rectangle { x:r.x as i16,y:r.y as i16,width:(r.right-r.x) as u16,height:(r.bottom-r.y) as u16 }
     }
-    // The floor only occupies the holes. Unmapping a root-sized floor
-    // would otherwise expose the whole overlay on every monitor.
-    if opening {
-        limitCover(d,o.floor,&list[0],o.count)
-        if o.count==1 { XMapWindow(d,o.floor) }
-        shows(d,t,o.floor,o.items[o.count-1].bounds)
-    }
-    cutHoles(d,t.overlay,t.bounds.right,t.bounds.bottom,&list[0],o.count)
-    if !opening && o.count>0 { limitCover(d,o.floor,&list[0],o.count) }
+    if floorOnly {
+        if o.count==0 { XUnmapWindow(d,o.floor) }
+        else { limitCover(d,o.floor,&list[0],o.count) }
+    } else { cutHoles(d,t.overlay,t.bounds.right,t.bounds.bottom,&list[0],o.count) }
+}
+
+fn releaseFloor(d:Display,o:*Through) {
+    if o.floorPixmap==0 { return }
+    XSetWindowBackgroundPixmap(d,o.floor,0)
+    XRenderFreePicture(d,o.floorPicture)
+    XFreePixmap(d,o.floorPixmap)
+    o.floorPicture = 0
+    o.floorPixmap = 0
 }
 
 fn compose(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
@@ -40,15 +46,14 @@ fn compose(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
     t.hold = false
 }
 
-fn shows(d:Display,t:*Target,w:Xid,r:Rect) {
-    XSetWindowBackgroundPixmap(d,w,t.buffer)
-    XClearArea(d,w,r.x,r.y,(r.right-r.x) as u32,(r.bottom-r.y) as u32,0)
+fn clearFloor(d:Display,o:*Through,r:Rect) {
+    XClearArea(d,o.floor,r.x,r.y,(r.right-r.x) as u32,(r.bottom-r.y) as u32,0)
 }
 
-fn wide(d:Display,t:*Target,w:Xid) {
+fn wide(d:Display,t:*Target,w:Xid,pixmap:Xid) {
     XMoveResizeWindow(d,w,0,0,t.bounds.right as u32,t.bounds.bottom as u32)
     XLowerWindow(d,w)
-    XSetWindowBackgroundPixmap(d,w,t.buffer)
+    XSetWindowBackgroundPixmap(d,w,pixmap)
 }
 
 // The server's place of a window now. False when it is not on the screen.
@@ -64,100 +69,179 @@ fn placeNow(d:Display,w:Xid,a:*Attr,r:*Rect) -> bool {
 // Changed: the window is another one now, and its event is on the way. News: the
 // scene is no longer sure, as when a new window lies above. That comes first.
 enum Passage { Open, Changed, News }
-fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects,base:i32) -> i64 {
-    let l = &layers.data[index]
-    let area = clip(l.bounds,t.bounds)
+fn openHole(d:Display,t:*Target,o:*Through,l:*Layer,base:i32) -> i64 {
     XGrabServer(d)
     defer { XUngrabServer(d) XFlush(d) }
     var a:Attr
     var r:Rect
     if !placeNow(d,l.window,&a,&r) || !sameRect(r,l.bounds) { return Passage.Changed }
-    // All that happened before the grab has arrived with the answer.
-    if sceneNews(d,base) { return Passage.News }
+    // The reply also delivers all news from before the grab.
+    if sceneNews(d,base,0,o.floor) { return Passage.News }
+    holes(d,t,o,false)
+    XCompositeUnredirectWindow(d,l.window,1)
+    return Passage.Open
+}
+
+fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects,base:i32) -> i64 {
+    let l = &layers.data[index]
+    let area = clip(l.bounds,t.bounds)
+    // Scratch may be overwritten by a blur on the next output, including
+    // while a window disappears. Keep the floor independent until the last
+    // hole closes. The overlay still covers the one we are preparing.
+    if o.count==0 {
+        o.floorPixmap = XCreatePixmap(d,t.overlay,t.bounds.right as u32,t.bounds.bottom as u32,t.depth)
+        o.floorPicture = XRenderCreatePicture(d,o.floorPixmap,t.blurFmt,0,null)
+        wide(d,t,o.floor,o.floorPixmap)
+    }
     fitPicture(d,l)
-    // The floor has the same picture as the window, then the hole opens, then
-    // the window is there. In this order Xorg keeps what is in it.
-    XRenderComposite(d,1,l.picture,0,t.back,area.x-l.bounds.x,area.y-l.bounds.y,0,0,area.x,area.y,
-        (area.right-area.x) as u32,(area.bottom-area.y) as u32)
-    if o.count==0 { wide(d,t,o.floor) }
+    let w = (area.right-area.x) as u32
+    let h = (area.bottom-area.y) as u32
+    XRenderComposite(d,1,l.picture,0,o.floorPicture,area.x-l.bounds.x,area.y-l.bounds.y,0,0,area.x,area.y,w,h)
     o.items[o.count] = Opening { window:l.window,bounds:l.bounds }
     o.count += 1
     holes(d,t,o,true)
-    XCompositeUnredirectWindow(d,l.window,1)
-    // From here on the floor waits for the end of the window.
+    if o.count==1 { XMapWindow(d,o.floor) }
+    clearFloor(d,o,area)
+    let went = openHole(d,t,o,l,base)
+    if went!=Passage.Open {
+        o.count -= 1
+        holes(d,t,o,true)
+        if o.count==0 { releaseFloor(d,o) }
+        return went
+    }
+    // The unredirected window is now in front. Prepare what it uncovers.
     let all = layers.len
     layers.len = index
     compose(d,t,layers,area,fx)
     layers.len = all
     dropBackdrops(d)
-    shows(d,t,o.floor,area)
+    XRenderComposite(d,1,t.back,0,o.floorPicture,area.x,area.y,0,0,area.x,area.y,w,h)
+    clearFloor(d,o,area)
     dropPixels(d,l)
     l.through = true
     l.fitNs = 0
     return Passage.Open
 }
 
-// Keep a single stable handoff local. Concurrent moves, topology changes
-// and multiple closures still use the complete scene.
-// True when a window is no longer as the scene has it.
-fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects,whole:bool,repaired:*Rect) -> bool {
-    var changed = false
-    var area:Rect
-    if whole || o.busy { area = t.bounds }
-    var seen:[MOST_OPEN]Attr
-    XGrabServer(d)
-    for k in 0..o.count {
-        if !o.items[k].close { continue }
-        if valid(area) { area = t.bounds } else { area = clip(o.items[k].bounds,t.bounds) }
-        let a = &seen[k]
-        var r:Rect
-        let there = placeNow(d,o.items[k].window,a,&r)
-        let i = layerOf(layers,o.items[k].window)
-        if i<0 { continue }
-        let l = &layers.data[i]
-        if !there { removeLayer(d,layers,i) changed = true continue }
-        if a.border!=0 || !sameRect(r,l.home) { changed = true }
-        if !sameRect(r,o.items[k].bounds) { area = t.bounds }
-        // Redirected this way it has a pixmap again and is still on the screen.
-        XCompositeRedirectWindow(d,l.window,0)
-        l.pixmap = XCompositeNameWindowPixmap(d,l.window)
-        l.damaged = false
-        l.damage = XDamageCreate(d,l.pixmap,3)
-        l.picture = XRenderCreatePicture(d,l.pixmap,XRenderFindVisualFormat(d,a.visual),0,null)
-        l.through = false
+struct ReturnWindow {
+    item:Opening, query:ChildQuery, source:Import, automatic:bool,
+    redirect:u32, manual:u32, undo:u32,
+}
+
+// Automatic redirection keeps the window visible while we name and
+// compose its picture. A failed name never becomes a picture or a watch.
+fn prepareReturn(d:Display,layers:*Stack,items:[]ReturnWindow) -> bool {
+    XFlush(d)
+    let c = XGetXCBConnection(d)
+    for k in 0..items.len {
+        let a = &items[k]
+        let w = a.item.window
+        if layerOf(layers,w)<0 { continue }
+        a.query.window = w
+        a.redirect = askRedirect(c,w,1,0)
+        askName(c,w as u32,&a.source)
+        askChild(c,&a.query)
     }
-    if changed || !valid(area) { area = t.bounds }
-    *repaired = area
-    area = blurDamage(layers,area,t.bounds,fx)
-    compose(d,t,layers,area,fx)
-    shows(d,t,o.floor,area)
+    var changed = false
+    var created = false
+    for k in 0..items.len {
+        let a = &items[k]
+        let q = &a.query
+        if q.window==0 { continue }
+        let u = &a.source
+        finishChild(c,q)
+        a.automatic = allocated(c,u,a.redirect,q.window)
+        if !allocated(c,u,u.name,q.window) { u.pixmap = 0 }
+        let i = layerOf(layers,q.window)
+        let l = &layers.data[i]
+        if q.viewable { u.format = formatFor(d,q.visual) as *PictureFormat }
+        if u.failed || !q.viewable || u.format==null {
+            if u.pixmap!=0 { XFreePixmap(d,u.pixmap) }
+            removeLayer(d,layers,i)
+            changed = true
+            continue
+        }
+        let r = Rect { x:q.x,y:q.y,right:q.x+q.width+2*q.border,bottom:q.y+q.height+2*q.border }
+        if q.border!=0 || !sameRect(r,l.home) || !sameRect(r,a.item.bounds) { changed = true }
+        askPixels(c,u)
+        created = true
+    }
+    if !created { return changed }
+    XFree(answer(c,xcb_get_input_focus(c),0))
+    for k in 0..items.len {
+        let a = &items[k]
+        let u = &a.source
+        if u.damage==0 { continue }
+        finishPixels(c,u)
+        let i = layerOf(layers,a.item.window)
+        let l = &layers.data[i]
+        l.pixmap = u.pixmap
+        l.damage = u.damage
+        l.picture = u.picture
+        l.damaged = false
+        l.through = false
+        l.fitNs = 0
+        if u.failed { removeLayer(d,layers,i); changed = true }
+    }
+    return changed
+}
+
+fn closeHoles(d:Display,t:*Target,o:*Through,items:[]ReturnWindow) {
+    let c = XGetXCBConnection(d)
+    XGrabServer(d)
+    XFlush(d)
+    for k in 0..items.len {
+        let a = &items[k]
+        // Also for unmapped windows, or they could come back unredirected.
+        a.manual = askRedirect(c,a.item.window,1,1)
+        if a.automatic { a.undo = askRedirect(c,a.item.window,3,0) }
+    }
+    xcb_flush(c)
+    XMapWindow(d,o.lid)
+    holes(d,t,o,false)
+    holes(d,t,o,true)
+    XUngrabServer(d)
+    XFlush(d)
+}
+
+// Keep a stable handoff local. Topology changes and multiple closures
+// can require the whole scene. The lid is below any foreign overlay child.
+fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects,whole:bool,repaired:*Rect) -> bool {
+    var items:[MOST_OPEN]ReturnWindow
+    var n:i64 = 0
     var left:i64 = 0
     for k in 0..o.count {
         let item = o.items[k]
-        if !item.close { o.items[left] = item left += 1 continue }
-        if seen[k].mapped<0 { continue }
-        // Also when it is not mapped, or it would come back past the compositor.
-        XCompositeRedirectWindow(d,item.window,1)
-        let i = layerOf(layers,item.window)
-        if i<0 { continue }
-        let l = &layers.data[i]
-        XCompositeUnredirectWindow(d,item.window,0)
-        l.fitNs = 0
+        if item.close { items[n].item = item; n += 1 }
+        else { o.items[left] = item; left += 1 }
     }
-    o.count = left
-    wide(d,t,o.lid)
+    let changed = prepareReturn(d,layers,items[0..n])
+    var area = clip(items[0].item.bounds,t.bounds)
+    if whole || o.busy || changed || n>1 || !valid(area) { area = t.bounds }
+    *repaired = area
+    area = blurDamage(layers,area,t.bounds,fx)
+    compose(d,t,layers,area,fx)
+    XSetWindowBackgroundPixmap(d,o.floor,t.buffer)
+    for k in 0..n { clearFloor(d,o,items[k].item.bounds) }
+    wide(d,t,o.lid,t.buffer)
     var cover = Rectangle { x:area.x as i16,y:area.y as i16,width:(area.right-area.x) as u16,height:(area.bottom-area.y) as u16 }
     limitCover(d,o.lid,&cover,1)
-    XMapWindow(d,o.lid)
-    holes(d,t,o,false)
-    var front = t.front
-    // What another program has in the overlay stays. It covers this change.
-    if o.busy { XUnmapWindow(d,o.lid) }
-    else { front = wholePicture(d,t.overlay,t.blurFmt) }
-    XRenderComposite(d,1,t.back,0,front,area.x,area.y,0,0,area.x,area.y,(area.right-area.x) as u32,(area.bottom-area.y) as u32)
-    if !o.busy { XRenderFreePicture(d,front) XUnmapWindow(d,o.lid) }
-    if left==0 { XUnmapWindow(d,o.floor) }
-    XUngrabServer(d)
-    XSync(d,0)
+    o.count = left
+    closeHoles(d,t,o,items[0..n])
+    if left==0 { releaseFloor(d,o) }
+    else { XSetWindowBackgroundPixmap(d,o.floor,o.floorPixmap) }
+    // Let the completed background show when the lid unmaps. The normal
+    // front picture clips against children even if a locker just arrived.
+    XSetWindowBackgroundPixmap(d,t.overlay,t.buffer)
+    XUnmapWindow(d,o.lid)
+    XSetWindowBackgroundPixmap(d,t.overlay,0)
+    showBack(d,t,area)
+    // Only after the ungrab. Retire the checked requests together.
+    XFree(answer(XGetXCBConnection(d),markRequests(d),0))
+    for k in 0..n {
+        let a = &items[k]
+        allocated(XGetXCBConnection(d),&a.source,a.manual,a.item.window)
+        if a.automatic { allocated(XGetXCBConnection(d),&a.source,a.undo,a.item.window) }
+    }
     return changed
 }

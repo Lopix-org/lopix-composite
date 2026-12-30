@@ -21,11 +21,21 @@ fn answer(c:*void,cookie:u32,w:Xid) -> *u8 {
     return reply
 }
 
+fn staleChild(e:*const ReplyError,cookie:u32,w:Xid) -> bool {
+    if w==0 || e.serial!=cookie { return false }
+    let name = e.major as i32==compositeOpcode && e.minor==6
+    let redirect = e.major as i32==compositeOpcode && (e.minor==1 || e.minor==3)
+    // An unmapped child can no longer be named. BadMatch need not
+    // include the window as its resource, so match the exact cookie.
+    if name && e.code==8 { return true }
+    if e.resource as Xid!=w { return false }
+    let shape = e.major as i32==shapeOpcode && (e.minor==5 || e.minor==6 || e.minor==8)
+    return (e.code==3 && (e.major==2 || e.major==3 || e.major==20 || name || redirect || shape)) || (e.code==9 && e.major==14)
+}
 fn checkError(error:*ReplyError,cookie:u32,w:Xid) {
     if error!=null {
         defer XFree(error as *u8)
-        if w!=0 && error.resource as Xid==w && error.serial==cookie &&
-           ((error.code==3 && (error.major==3 || error.major==20)) || (error.code==9 && error.major==14)) {
+        if staleChild(error,cookie,w) {
             staleWindows += 1
         } else {
             var e = Error { resource:error.resource as Xid,serial:error.serial as u64,code:error.code,request:error.major,minor:error.minor as u8 }
@@ -61,18 +71,14 @@ fn passed(c:*void,cookie:u32) -> bool {
 const CHILD_BATCH = 64
 const BLUR_WORDS = 32
 struct ChildQuery {
-    window:Xid, prior:i64, attributes:u32, geometry:u32, properties:bool, opacity:u32, blur:u32,
+    window:Xid, prior:i64, attributes:u32, geometry:u32, opacity:u32, blur:u32,
     viewable:bool, visual:Xid, override:bool, x:i32, y:i32, width:i32, height:i32, border:i32,
     alpha:u16, words:[BLUR_WORDS]u64, count:i64,
 }
-fn askChild(c:*void,q:*ChildQuery,opacity:Xid,blur:Xid) {
+fn askChild(c:*void,q:*ChildQuery) {
     let w = q.window as u32
     q.attributes = xcb_get_window_attributes(c,w)
     q.geometry = xcb_get_geometry(c,w)
-    if q.properties {
-        q.opacity = xcb_get_property(c,0,w,opacity as u32,6,0,1)
-        q.blur = xcb_get_property(c,0,w,blur as u32,6,0,BLUR_WORDS as u32)
-    }
 }
 
 // Like XGetWindowProperty, widen CARDINALs to native words. An absent,
@@ -94,14 +100,6 @@ fn finishChild(c:*void,q:*ChildQuery) {
     defer XFree(a as *u8)
     defer XFree(g as *u8)
     // Drain both even when the child disappeared or is no longer viewable.
-    if q.properties {
-        var value:u64
-        let n = cardinals(c,q.opacity,q.window,&value,1)
-        q.count = cardinals(c,q.blur,q.window,&q.words[0],BLUR_WORDS as u32)
-        if n<0 || q.count<0 { return }
-        q.alpha = 65535
-        if n==1 { q.alpha = ((value+32768)/65537) as u16 }
-    }
     if a==null || g==null || a.mapped!=2 || a.kind!=1 { return }
     q.viewable = true
     q.visual = a.visual as Xid

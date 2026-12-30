@@ -2,6 +2,7 @@ import x11.api
 import x11.manager
 import x11.queries
 import x11.regions
+import x11.imports
 import scene.damage
 import scene.revision
 import scene.through
@@ -73,7 +74,6 @@ fn dropPixels(d:Display,l:*Layer) {
     XRenderFreePicture(d,l.picture)
     if l.glx!=0 { glXDestroyPixmap(d,l.glx); l.glx = 0 }
     XFreePixmap(d,l.pixmap)
-    l.damage = 0
     l.picture = 0
     l.pixmap = 0
 }
@@ -184,10 +184,6 @@ fn readWord(d:Display,w:Xid,atom:Xid,kind:Xid) -> i64 {
     return ((data as *u64)[0] & 0xffffffff) as i64
 }
 
-// _NET_WM_BYPASS_COMPOSITOR = 1: no effects. Whether it is composited at all is
-// decided in scene/through.fsc.
-fn asksPlain(d:Display,w:Xid,atom:Xid) -> bool { return readWord(d,w,atom,6)==1 }
-
 fn syncMask(d:Display,l:*Layer) {
     let eff = effectiveAlpha(*l)
     if l.maskAlpha==eff { return }
@@ -209,7 +205,6 @@ fn updateMask(d:Display,l:*Layer,alpha:u16) {
 fn slot(w:Xid) -> i64 { return ((w ^ (w>>13) ^ (w>>20)) % 8192) as i64 }
 
 // Malformed or out of range is the same as no style.
-const STYLE_WORDS = 10
 fn readStyle(d:Display,w:Xid,atom:Xid,l:*Layer) {
     l.styled = false
     l.style = Style {}
@@ -223,10 +218,13 @@ fn readStyle(d:Display,w:Xid,atom:Xid,l:*Layer) {
     if data==null { return }
     defer XFree(data)
     if status!=0 || actual!=6 || format!=32 || count!=STYLE_WORDS as u64 || left!=0 { return }
+    setStyle(l,data as *u64)
+}
+fn setStyle(l:*Layer,data:*const u64) {
     let most = [96u64,48,0xffffff,0xffffff,48,160,255,48,160,255]
     var v:[STYLE_WORDS]i32
     for i in 0..STYLE_WORDS {
-        let n = (data as *u64)[i] & 0xffffffff
+        let n = data[i] & 0xffffffff
         if n>most[i] { return }
         v[i] = n as i32
     }
@@ -240,8 +238,7 @@ fn sameStyle(a:*const Style,b:*const Style) -> bool {
         a.y2==b.y2 && a.blur2==b.blur2 && a.alpha2==b.alpha2
 }
 
-// Serialize geometry changes. Disconnects can still retire a child mid-query.
-// Ungrab before painting. Named pixmaps then live independently of their windows.
+// Named pixmaps live independently of their windows.
 var importUs:i64 = 0
 fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     var actual:Xid
@@ -291,7 +288,7 @@ fn setBlurRegion(l:*Layer,words:*const u64,count:i64) -> bool {
 
 // Keep indices in the raw tree, including helpers and unmapped children.
 // A reused layer still needs current properties even when their notifications
-// are in a later batch. New pictures have their own reads after naming.
+// are in a later batch. All metadata follows the geometry plan.
 fn planChildren(children:[]const Xid,overlay:Xid,floor:Xid,prior:*const i64,layers:*const Stack,queries:*ChildQuery) -> i64 {
     var n:i64 = 0
     for i,w in children {
@@ -300,7 +297,7 @@ fn planChildren(children:[]const Xid,overlay:Xid,floor:Xid,prior:*const i64,laye
         var k = slot(w)
         while prior[k]!=0 && layers.data[prior[k]-1].window!=w { k = (k+1)%8192 }
         let index = prior[k]-1
-        queries[i] = ChildQuery { window:w,prior:index,properties:index>=0 && !layers.data[index].stale }
+        queries[i] = ChildQuery { window:w,prior:index }
         n += 1
     }
     return n
@@ -322,7 +319,7 @@ fn leaveOut(c:*void,children:[]const Xid,overlay:Xid,floor:Xid) -> i64 {
             for j in 0..CHILD_BATCH {
                 if i+j==children.len { break }
                 let w = children[i+j]
-                if w!=overlay && w!=floor { queries[j].window = w; askChild(c,&queries[j],0,0) }
+                if w!=overlay && w!=floor { queries[j].window = w; askChild(c,&queries[j]) }
             }
             for j in 0..CHILD_BATCH {
                 if queries[j].window==0 { continue }
@@ -338,11 +335,49 @@ fn leaveOut(c:*void,children:[]const Xid,overlay:Xid,floor:Xid) -> i64 {
     return rest
 }
 
+// Decide only after geometry is known. Select before reading properties
+// and SHAPE so changes during import are delivered in the next batch.
+fn planImport(a:*ChildQuery,layers:*const Stack) -> Import {
+    if a.prior>=0 {
+        let old = &layers.data[a.prior]
+        if !old.stale && old.wide==a.width+2*a.border && old.high==a.height+2*a.border &&
+           old.border==a.border && old.visualId==a.visual {
+            return Import { readStyle:old.pendingStyle,readGlass:old.pendingGlass }
+        }
+    }
+    return Import { replace:true,readStyle:true,readGlass:true,through:a.prior>=0 && layers.data[a.prior].through }
+}
+
+fn readGroup(d:Display,c:*void,queries:[]ChildQuery,imports:*Import,layers:*const Stack,left:*i64,atoms:ImportAtoms,v:*Revision) {
+    for j in 0..queries.len { if queries[j].window!=0 { askChild(c,&queries[j]) } }
+    var room = LIMIT-reading.len
+    for j in 0..queries.len {
+        let a = &queries[j]
+        if a.window==0 { continue }
+        finishChild(c,a)
+        if !a.viewable { continue }
+        if *left>0 { *left -= 1; a.viewable = false; continue }
+        if room==0 { a.viewable = false; continue }
+        room -= 1
+        let u = &imports[j]
+        *u = planImport(a,layers)
+        if u.replace {
+            u.format = formatFor(d,a.visual) as *PictureFormat
+            if u.format==null { a.viewable = false; v.whole = true }
+        }
+    }
+    for j in 0..queries.len { if queries[j].viewable { askImport(c,&queries[j],&imports[j],atoms) } }
+    for j in 0..queries.len { if queries[j].viewable { finishName(c,&queries[j],&imports[j]) } }
+    for j in 0..queries.len {
+        if queries[j].viewable && imports[j].replace { askPicture(c,&queries[j],&imports[j],atoms.blur) }
+    }
+}
+
 // The scene that is being read. It is too large to be made anew each time, so its
 // places are written before they are read, and only the first len of them count.
 var reading:Stack
 fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool,v:*Revision) -> bool {
-    // All that needs no answer comes first: nobody else is served after the grab.
+    // Root SubstructureNotify was selected before the first tree query.
     reading.len = 0
     defer { releaseShapes(&reading) reading.len = 0 }
     var ghosts:[MOST_KEPT]Layer
@@ -358,9 +393,9 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         prior[k] = i+1
     }
     var queries:[CHILD_BATCH]ChildQuery
+    var imports:[CHILD_BATCH]Import
+    let atoms = ImportAtoms { opacity:opacity,blur:blurAtom,plain:plainAtom,style:styleAtom,glass:glassAtom }
     let c = XGetXCBConnection(d)
-    XGrabServer(d)
-    defer { XUngrabServer(d) XFlush(d) }
     var parent:Xid
     var screen:Xid
     var children:*Xid
@@ -373,84 +408,59 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             var end = i+CHILD_BATCH
             if end>count as i64 { end = count as i64 }
             if planChildren(children[i..end],overlay,floor,&prior[0],layers,&queries[0])>0 {
-                for j in 0..end-i { if queries[j].window!=0 { askChild(c,&queries[j],opacity,blurAtom) } }
-                for j in 0..end-i { if queries[j].window!=0 { finishChild(c,&queries[j]) } }
+                let start = os_clock_ns()
+                readGroup(d,c,queries[0..end-i],&imports[0],layers,&left,atoms,v)
+                importUs += (os_clock_ns()-start)/1000
             }
         }
         let a = &queries[i%CHILD_BATCH]
         if !a.viewable { continue }
-        if left>0 { left -= 1; continue }
-        if reading.len==LIMIT { break }
+        let u = &imports[i%CHILD_BATCH]
         let w = a.window
-        beginImport(d,w)
-        defer endImport()
         let r = Rect { x:a.x,y:a.y,right:a.x+a.width+2*a.border,bottom:a.y+a.height+2*a.border }
         var layer:Layer
         let known = a.prior
         var old:*Layer
         if known>=0 { old = &layers.data[known] }
-        let reuse = a.properties && old.wide==r.right-r.x && old.high==r.bottom-r.y &&
-            old.border==a.border && old.visualId==a.visual
-        matchWindow(v,w,known,old,r,reuse)
-        if reuse {
+        matchWindow(v,w,known,old,r,!u.replace)
+        var countRects:i32
+        let rects = finishPicture(c,a,u,&countRects)
+        var style:[STYLE_WORDS]u64
+        var words:i64 = 0
+        if u.readStyle { words = cardinals(c,u.style,w,&style[0],STYLE_WORDS as u32) }
+        var glass:u64
+        var n:i64 = 0
+        if u.readGlass { n = cardinals(c,u.glass,w,&glass,1) }
+        if words<0 || n<0 { u.gone = true }
+        if !u.replace {
             layer = *old
             *old = Layer {}
-        }
-        var fmt:*u8
-        if layer.window==0 {
-            fmt = formatFor(d,a.visual)
-            if fmt==null { v.whole = true continue }
-            XSelectInput(d,w,4194304)
+        } else {
             layer.window = w
             layer.border = a.border
             layer.override = a.override
-            // It has no pixmap before it is redirected again.
-            layer.through = known>=0 && layers.data[known].through
-            let format = fmt as *PictureFormat
-            layer.hasAlpha = format.kind==1 && format.direct[7]!=0
+            layer.through = u.through
+            layer.hasAlpha = u.format.kind==1 && u.format.direct[7]!=0
             layer.visualId = a.visual
-            if shapeOpcode>0 {
-                XShapeSelectInput(d,w,1)
-                let rectangular = readShape(d,&layer)
-                layer.rectangularRGB = rectangular && format.kind==1 && format.direct[7]==0
-                if vanished { releaseLayer(d,layer) continue }
-            }
-            let ti0 = os_clock_ns()
-            if !layer.through { layer.pixmap = XCompositeNameWindowPixmap(d,w) }
-            let dtImp = (os_clock_ns() - ti0) / 1000
-            if dtImp > 0 { importUs += dtImp }
-            layer.alpha = 65535
+            layer.shaped = u.shaped
+            layer.rectangles = rects
+            layer.count = countRects
+            layer.rectangularRGB = shapeOpcode>0 && !u.shaped && u.format.kind==1 && u.format.direct[7]==0
+            layer.pixmap = u.pixmap
+            layer.damage = u.damage
+            layer.picture = u.picture
             layer.maskAlpha = 65535
-            layer.plain = asksPlain(d,w,plainAtom)
-            layer.pendingStyle = true
-            layer.pendingGlass = true
+            layer.plain = u.bare
             layer.pendingSolid = layer.hasAlpha
             layer.glass = 65535
             layer.wide = r.right-r.x
             layer.high = r.bottom-r.y
             layer.animAlpha = 65535
             layer.shade = 65535
-            // The reply after naming is the barrier for all requests that
-            // reference the new pixmap. Keep the old layer intact until
-            // its replacement (including Damage and picture) has succeeded.
-            layer.alpha = readAlpha(d,w,opacity)
-            if nameFailed { layer.pixmap = 0 }
-            if !vanished && layer.pixmap!=0 {
-                let ti1 = os_clock_ns()
-                layer.damage = XDamageCreate(d,layer.pixmap,3)
-                layer.picture = XRenderCreatePicture(d,layer.pixmap,fmt,0,null)
-                let dtImp1 = (os_clock_ns() - ti1) / 1000
-                if dtImp1 > 0 { importUs += dtImp1 }
-            }
-            if !vanished { readBlurRegion(d,w,blurAtom,&layer) }
-            if damageFailed { layer.damage = 0 }
-            if pictureFailed { layer.picture = 0 }
-            if vanished || (!layer.through && (layer.damage==0 || layer.picture==0)) {
+            if u.failed || u.gone {
                 releaseLayer(d,layer)
                 v.whole = true
-                // A vanished child is gone. On an allocation failure keep
-                // the last valid picture until the next structural retry.
-                if !vanished && old!=null && old.picture!=0 && !old.reparented {
+                if !u.gone && old!=null && old.picture!=0 && !old.reparented {
                     old.stale = true
                     old.below = 0
                     if i>0 { old.below = children[i-1] }
@@ -478,10 +488,10 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
                     g.ghost = false
                 }
             }
-        } else {
-            if setBlurRegion(&layer,&a.words[0],a.count) || layer.alpha!=a.alpha { v.whole = true }
-            layer.alpha = a.alpha
         }
+        let blurChanged = setBlurRegion(&layer,&a.words[0],a.count)
+        if !u.replace && (blurChanged || layer.alpha!=a.alpha || u.gone) { v.whole = true }
+        layer.alpha = a.alpha
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
         layer.below = 0
@@ -490,9 +500,16 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         layer.home = r
         if layer.change==Change.None && !layer.moving { layer.bounds = r }
         syncMask(d,&layer)
-        if layer.pendingStyle { readStyle(d,w,styleAtom,&layer) }
+        if u.readStyle {
+            layer.styled = false
+            layer.style = Style {}
+            if words==STYLE_WORDS { setStyle(&layer,&style[0]) }
+        }
         layer.pendingStyle = false
-        if layer.pendingGlass { layer.glassAsked = readGlass(d,w,glassAtom) }
+        if u.readGlass {
+            layer.glassAsked = 65535
+            if n==1 && glass>=1 && glass<=255 { layer.glassAsked = (glass*257) as u16 }
+        }
         layer.pendingGlass = false
         setGlass(d,&layer,glassOn)
         layer.pendingAlpha = false
@@ -568,23 +585,6 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
     from.glx = 0
     from.pixmap = 0
     from.picture = 0
-}
-
-fn readShape(d:Display,l:*Layer) -> bool {
-    var bounding:i32
-    var clipped:i32
-    var x:i32
-    var y:i32
-    var width:u32
-    var height:u32
-    if XShapeQueryExtents(d,l.window,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)==0 { return false }
-    if bounding==0 { return true }
-    // A zero-length bounding region hides every pixel, including borders.
-    l.shaped = true
-    var order:i32
-    l.rectangles = XShapeGetRectangles(d,l.window,0,&l.count,&order)
-    if l.rectangles==null { l.count = 0 }
-    return false
 }
 
 fn opaque(l:Layer) -> bool { return (l.rectangularRGB || l.solid) && effectiveAlpha(l)==65535 }

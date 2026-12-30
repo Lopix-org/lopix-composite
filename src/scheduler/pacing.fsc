@@ -482,6 +482,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     if drawsStyles { publishStyles(d,out) }
     // Only what is copied anyway can be let through.
     var past = Through { able:activeBackend==0 && canLetGo(d,out.owner) }
+    defer releaseFloor(d,&past)
     let atoms = askAtoms(d,plainAtom)
     var m:Moves
     readMoves(d,root,&m)
@@ -684,7 +685,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx)
             rebuilds += 1
             filled = markFull(&layers,&pacer)
-            structural = false
+            // Even a ConfigureNotify that now looks like a pure move
+            // can have replaced the pixmap during the unlocked import.
+            // Force a fresh tree on the next turn. Events stay in order.
+            structural = sceneNews(d,base,root,past.floor)
             if errors+staleWindows!=failed { revision.whole = true }
             repairRevision(&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
@@ -697,7 +701,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             if comeBack(d,&target,&past,&layers,p.fx,everything || outputs || reloaded,&repaired) { structural = true }
             noteClosed(&past,nowNs)
             if !structural { look(d,&past,&layers,&atoms,p.fx,false,nowNs) }
-            // The handoff completed synchronously. Preserve unrelated damage
+            // The handoff has its own repair. Preserve unrelated damage
             // and any existing deadline on the other output.
             pollFrames(d,&pacer)
             removeRepaired(&dirty,repaired)

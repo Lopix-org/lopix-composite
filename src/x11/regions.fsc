@@ -28,7 +28,8 @@ fn sendChecked(c:*void,ext:*Extension,minor:u8,noReply:u8,bytes:*u8,n:u64) -> u3
 
 // The server snapshots parts before the next Subtract overwrites it.
 fn askRegion(c:*void,damage:Xid,parts:Xid) -> RegionCookies {
-    if damageExt.name==null { damageExt.name = "DAMAGE"; fixesExt.name = "XFIXES" }
+    damageExt.name = "DAMAGE"
+    fixesExt.name = "XFIXES"
     var a = Subtract { damage:damage as u32,parts:parts as u32 }
     var b = Fetch { region:parts as u32 }
     let first = sendChecked(c,&damageExt,3,1,&a as *u8,16)

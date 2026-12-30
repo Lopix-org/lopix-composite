@@ -21,7 +21,7 @@ struct Opening { window:Xid, bounds:Rect, close:bool }
 struct Through {
     able:bool,
     // Ours, see render/switch.fsc. One lies below all windows, one in the overlay.
-    floor:Xid, lid:Xid,
+    floor:Xid, lid:Xid, floorPixmap:Xid, floorPicture:Xid,
     // Another program shows something in the overlay, as a lock screen does.
     busy:bool,
     items:[MOST_OPEN]Opening, count:i64,
@@ -100,12 +100,12 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
     l.asked = true
     l.followed = follow
     l.client = 0
+    beginImport(d,l.window)
     l.asks = readWord(d,l.window,a.bypass,6)
     var at = l.window
     // A window manager may not have said yet that it has this one. The program's
     // own window has a class, and frames and menus have none.
     var likely:Xid = 0
-    beginImport(d,at)
     if readWord(d,at,a.managed,0)>=0 { l.client = at }
     for depth in 0..3 {
         if l.client!=0 || at==0 { break }

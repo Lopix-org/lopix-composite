@@ -494,6 +494,42 @@ fn sameWhileMoving(d:Display) -> bool {
     return true
 }
 
+extern "libX11.so.6" fn XRaiseWindow(d:Display,w:Xid) -> i32
+
+// Cross several event and child batches. Replace pictures, reverse the
+// survivors and remove children while the compositor imports them. Compare
+// every pixel with a new compositor reading the final, stationary tree.
+fn churning(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let a = solid(d,15,20,219,155,PLAIN_ROSE)
+    let b = solid(d,100,50,240,260,PLAIN_LIME)
+    if !idle(d) { return false }
+    for turn in 0..8 {
+        var windows:[80]Xid
+        for j in 0..80 { windows[j] = solid(d,(j*7) as i32,30,53,217,0x225599) }
+        XFlush(d)
+        for j in 0..80 {
+            XResizeWindow(d,a,(205+j%31) as u32,(160+j%17) as u32)
+            if j%2==0 { XRaiseWindow(d,a) } else { XRaiseWindow(d,b) }
+            XDestroyWindow(d,windows[j])
+        }
+        XSync(d,0)
+    }
+    XMoveResizeWindow(d,b,130,80,251,201)
+    XRaiseWindow(d,a)
+    XClearWindow(d,a)
+    XClearWindow(d,b)
+    if !idle(d) || !later(d,100) || !after(d,100) || value(" errors=")!=0 ||
+       !place32(150,100,PLAIN_ROSE,"last restack") || !place32(380,280,PLAIN_LIME,"last resize") { return false }
+    for i in 0..W*H { firstTime[i] = shot[i] }
+    if !stop() || !start(d,NONE[..],"xrender",true) || !drawn(d) { return false }
+    for i in 0..W*H { if firstTime[i]!=shot[i] { return timedFail("churn differs from fresh import") } }
+    XDestroyWindow(d,a)
+    XDestroyWindow(d,b)
+    XSync(d,0)
+    return stop()
+}
+
 // Each rebuild of the scene once cleared a second one of 2.4 MB, on the stack.
 fn smallStack(d:Display) -> bool {
     if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
@@ -604,7 +640,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     }
     output = "screen"
     if lopix { output = "Lopix-0" }
-    if !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
+    if !churning(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
        !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
     io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions, round corners below movements and a small stack")

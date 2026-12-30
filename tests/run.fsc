@@ -1,4 +1,5 @@
 import x11.api
+import x11.manager
 import x11.queries
 import x11.regions
 import x11.passing as passing
@@ -130,10 +131,26 @@ fn checkChildReads() -> bool {
     children[34] = 101
     var queries:[CHILD_BATCH]ChildQuery
     if planChildren(children[..],99,101,&prior[0],&layers,&queries[0])!=33 { return false }
-    var properties:i64 = 0
-    for i in 0..35 { if queries[i].properties { properties += 2 } }
-    if properties!=62 || queries[10].properties || queries[32].window!=0 ||
-       queries[33].prior>=0 || queries[34].window!=0 { return false }
+    // No property requests in the geometry plan. Select first, and
+    // reread opacity and blur for every viewable child after that.
+    for i in 0..35 { if queries[i].opacity!=0 || queries[i].blur!=0 { return false } }
+    if !planImport(&queries[10],&layers).replace || queries[32].window!=0 ||
+       queries[33].prior>=0 || queries[34].window!=0 || planImport(&queries[9],&layers).replace { return false }
+    queries[9].width = 9
+    if !planImport(&queries[9],&layers).replace { return false }
+    for kind in [17i32,18,19,21,22,26] {
+        var news = passing.News { root:1,floor:10,base:91 }
+        var e = Event { kind:kind,window:1,detail:9 }
+        if passing.checkNews(null,&e,&news as *u8)!=0 || !news.found { return false }
+        news.found = false
+        e.detail = 10
+        if passing.checkNews(null,&e,&news as *u8)!=0 || news.found { return false }
+    }
+    var error = ReplyError { code:8,major:135,minor:6,serial:240 }
+    let saved = compositeOpcode
+    compositeOpcode = 135
+    defer { compositeOpcode = saved }
+    if !staleChild(&error,240,9) || staleChild(&error,239,9) || staleChild(&error,240,0) { return false }
     var l:Layer
     let region = [1u64,2,3,4]
     return setBlurRegion(&l,&region[0],4) && l.blurCount==1 && l.blurRects[0].bottom==6 &&

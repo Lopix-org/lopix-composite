@@ -1,0 +1,136 @@
+// Import one group on Xlib's connection. A checked request is consumed
+// only after a following reply, so all children share each round trip.
+// A child may go away between any two requests. Only the failed request's
+// own cookie can cancel its resource or report a vanished child.
+import x11.api
+import x11.manager
+import x11.queries
+import x11.regions
+
+extern "libxcb.so.1" fn xcb_generate_id(c:*void) -> u32
+extern "libxcb.so.1" fn xcb_change_window_attributes_checked(c:*void,w:u32,mask:u32,values:*u32) -> u32
+extern "libc.so.6" fn memmove(to:*u8,from:*const u8,n:u64) -> *u8
+
+var shapeExt:Extension
+var compositeExt:Extension
+var renderExt:Extension
+struct Import {
+    replace:bool, through:bool, failed:bool, gone:bool, format:*PictureFormat,
+    select:u32, listen:u32, shape:u32, shaped:bool, rects:u32,
+    name:u32, pixmap:Xid, watch:u32, damage:Xid, create:u32, picture:Xid,
+    plain:u32, bare:bool, style:u32, glass:u32, readStyle:bool, readGlass:bool,
+}
+struct ImportAtoms { opacity:Xid, blur:Xid, plain:Xid, style:Xid, glass:Xid }
+const STYLE_WORDS = 10
+
+// The caller first obtains geometry, then chooses all the reads together.
+fn askImport(c:*void,q:*ChildQuery,u:*Import,a:ImportAtoms) {
+    let w = q.window as u32
+    if u.replace {
+        var prop = 4194304u32
+        u.select = xcb_change_window_attributes_checked(c,w,2048,&prop)
+        if shapeOpcode>0 {
+            shapeExt.name = "SHAPE"
+            var listen = [0u32,w,1]
+            u.listen = sendChecked(c,&shapeExt,6,1,&listen[0] as *u8,12)
+            u.shape = sendChecked(c,&shapeExt,5,0,&listen[0] as *u8,8)
+        }
+        if !u.through { askName(c,w,u) }
+        u.plain = xcb_get_property(c,0,w,a.plain as u32,6,0,1)
+    }
+    // The opacity reply is also the barrier for SelectInput and naming.
+    q.opacity = xcb_get_property(c,0,w,a.opacity as u32,6,0,1)
+    if !u.replace { q.blur = xcb_get_property(c,0,w,a.blur as u32,6,0,BLUR_WORDS as u32) }
+    if u.readStyle { u.style = xcb_get_property(c,0,w,a.style as u32,6,0,STYLE_WORDS as u32) }
+    if u.readGlass { u.glass = xcb_get_property(c,0,w,a.glass as u32,6,0,1) }
+}
+
+fn askName(c:*void,w:u32,u:*Import) {
+    compositeExt.name = "Composite"
+    u.pixmap = xcb_generate_id(c) as Xid
+    var name = [0u32,w,u.pixmap as u32]
+    u.name = sendChecked(c,&compositeExt,6,1,&name[0] as *u8,12)
+}
+
+fn askRedirect(c:*void,w:Xid,minor:u8,manual:u32) -> u32 {
+    compositeExt.name = "Composite"
+    var req = [0u32,w as u32,manual]
+    return sendChecked(c,&compositeExt,minor,1,&req[0] as *u8,12)
+}
+
+fn allocated(c:*void,u:*Import,cookie:u32,w:Xid) -> bool {
+    let e = xcb_request_check(c,cookie)
+    if e==null { return true }
+    u.failed = true
+    if staleChild(e,cookie,w) { u.gone = true }
+    checkError(e,cookie,w)
+    return false
+}
+
+fn finishName(c:*void,q:*ChildQuery,u:*Import) {
+    let w = q.window
+    var value:u64
+    let n = cardinals(c,q.opacity,w,&value,1)
+    if n<0 { u.gone = true }
+    q.alpha = 65535
+    if n==1 { q.alpha = ((value+32768)/65537) as u16 }
+    if !u.replace { return }
+    allocated(c,u,u.select,w)
+    if shapeOpcode>0 {
+        allocated(c,u,u.listen,w)
+        let reply = answer(c,u.shape,w)
+        if reply==null { u.gone = true }
+        else { u.shaped = reply[8]!=0; XFree(reply) }
+    }
+    if !u.through && !allocated(c,u,u.name,w) { u.pixmap = 0 }
+    let count = cardinals(c,u.plain,w,&value,1)
+    if count<0 { u.gone = true }
+    u.bare = count==1 && value==1
+}
+
+fn askPixels(c:*void,u:*Import) {
+    damageExt.name = "DAMAGE"
+    renderExt.name = "RENDER"
+    u.damage = xcb_generate_id(c) as Xid
+    u.picture = xcb_generate_id(c) as Xid
+    var watch = [0u32,u.damage as u32,u.pixmap as u32,3] // NonEmpty
+    var picture = [0u32,u.picture as u32,u.pixmap as u32,u.format.id as u32,0]
+    u.watch = sendChecked(c,&damageExt,1,1,&watch[0] as *u8,16)
+    u.create = sendChecked(c,&renderExt,4,1,&picture[0] as *u8,20)
+}
+
+fn askPicture(c:*void,q:*ChildQuery,u:*Import,blur:Xid) {
+    if !u.failed && !u.gone {
+        if u.shaped {
+            var get = [0u32,q.window as u32,0]
+            u.rects = sendChecked(c,&shapeExt,8,0,&get[0] as *u8,12)
+        }
+        if u.pixmap!=0 { askPixels(c,u) }
+    }
+    q.blur = xcb_get_property(c,0,q.window as u32,blur as u32,6,0,BLUR_WORDS as u32)
+}
+
+fn finishPixels(c:*void,u:*Import) {
+    if !allocated(c,u,u.watch,0) { u.damage = 0 }
+    if !allocated(c,u,u.create,0) { u.picture = 0 }
+}
+
+fn finishPicture(c:*void,q:*ChildQuery,u:*Import,count:*i32) -> *Rectangle {
+    q.count = cardinals(c,q.blur,q.window,&q.words[0],BLUR_WORDS as u32)
+    let shapeSent = u.replace && u.shaped && !u.failed && !u.gone
+    if u.damage!=0 { finishPixels(c,u) }
+    if q.count<0 { u.gone = true }
+    if !shapeSent { return null }
+    let r = answer(c,u.rects,q.window)
+    if r==null { u.gone = true return null }
+    let words = r as *u32
+    if words[2]>0x7fffffff || words[1]!=2*words[2] {
+        XFree(r)
+        u.failed = true
+        return null
+    }
+    *count = words[2] as i32
+    // The layer owns this allocation at its base, as for XShapeGetRectangles.
+    memmove(r,r+32,words[2] as u64*8)
+    return r as *Rectangle
+}

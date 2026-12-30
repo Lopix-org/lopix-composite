@@ -6,14 +6,17 @@ extern "libX11.so.6" fn XCheckIfEvent(d:Display,e:*Event,predicate:fn(Display,*E
 
 // Inspect without consuming, sorting or putting events back. Damage to
 // an existing picture cannot put a new window above the opening.
-struct News { base:i32, found:bool }
+struct News { base:i32, found:bool, root:Xid, floor:Xid }
 fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     let news = data as *News
-    if e.synthetic==0 && e.kind!=news.base { news.found = true }
+    if e.synthetic!=0 || e.kind==news.base { return 0 }
+    let tree = (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26
+    if tree && e.detail==news.floor && news.floor!=0 { return 0 }
+    if news.root==0 || (tree && e.window==news.root) { news.found = true }
     return 0
 }
-fn sceneNews(d:Display,base:i32) -> bool {
-    var news = News { base:base }
+fn sceneNews(d:Display,base:i32,root:Xid,floor:Xid) -> bool {
+    var news = News { base:base,root:root,floor:floor }
     var e:Event
     XCheckIfEvent(d,&e,checkNews,&news as *u8)
     return news.found
@@ -35,11 +38,6 @@ struct WindowSettings {
     gravity:i32, winGravity:i32, backing:i32, planes:u64, pixel:u64,
     save:i32, events:i64, propagate:i64, bypass:i32, colormap:Xid, cursor:Xid,
 }
-struct PictureSettings {
-    repeat:i32, alphaMap:Xid, alphaX:i32, alphaY:i32, clipX:i32, clipY:i32, clip:Xid,
-    exposures:i32, inferiors:i32, edge:i32, mode:i32, dither:Xid, component:i32,
-}
-
 // Whether a client that redirects all children can let a single one go. The
 // extension does not say so, thus it is tried with a window of its own that is
 // never mapped.
@@ -64,12 +62,6 @@ fn helper(d:Display,parent:Xid) -> Xid {
     XFixesSetWindowShapeRegion(d,w,2,0,0,empty)
     XFixesDestroyRegion(d,empty)
     return w
-}
-
-// A picture of a window with everything in it.
-fn wholePicture(d:Display,w:Xid,fmt:*u8) -> Xid {
-    var a = PictureSettings { inferiors:1 }
-    return XRenderCreatePicture(d,w,fmt,256,&a as *u8)
 }
 
 // Keep the temporary cover aligned to the root pixmap but only expose
