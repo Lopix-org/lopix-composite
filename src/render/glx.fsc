@@ -5,7 +5,7 @@ import scene.damage
 import render.xrender
 import std.os
 
-// Optional GLX_EXT_texture_from_pixmap rendering backend .
+// Optional GLX_EXT_texture_from_pixmap rendering backend.
 // Keeps scene ownership, scheduling and XRender fallback separate.
 // Any missing extension, FBConfig, context or drawable error returns false
 // so --backend auto can fall back cleanly to XRender software composition.
