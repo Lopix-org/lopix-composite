@@ -1,5 +1,7 @@
 import x11.api
 import x11.queries
+import x11.regions
+import x11.passing as passing
 import process
 import control.profile
 import scene.stack
@@ -164,24 +166,38 @@ fn checkSwaps() -> bool {
 fn checkDamageBatch() -> bool {
     let all = Rect { right:640,bottom:480 }
     var layers = Stack { len:3 }
-    var batch:DamageBatch
+    var p = Repairs { screen:all }
     for i in 0..3 {
         let l = &layers.data[i]
         l.bounds = Rect { x:(i*100) as i32,right:(i*100+80) as i32,bottom:80 }
         l.wide = 80
         l.high = 80
         if i==1 { l.wide = 120 }
-        if needRegion(&batch,l,i,l.bounds)!=(i!=1) { return false }
+        l.damaged = true
+        if needRegion(l)!=(i!=1) { return false }
     }
-    if batch.len!=2 || batch.items[0].index!=0 || batch.items[1].index!=2 { return false }
-    var p = Repairs { screen:all }
-    for j in 0..batch.len {
-        let item = batch.items[j]
-        let rect = Rectangle { x:j as i16,y:2,width:4,height:5 }
-        repairParts(null,&layers,item.index,item.visible,&p,&rect,1)
-    }
-    return p.len==2 && size(p.items[0])+size(p.items[1])==40 && p.items[1].x==201
+    // Another notification while this picture already has a question
+    // outstanding belongs to the next snapshot. Moving it changes the
+    // origin of both snapshots, not which drawable owns them.
+    let first = &layers.data[0]
+    first.damage = 1
+    first.pixmap = 2
+    var later = Event { detail:1,window:2 }
+    noteDamage(null,&layers,&later,all)
+    if needRegion(first) || !first.damaged || !first.fetching { return false }
+    first.bounds.x += 5
+    first.bounds.right += 5
+    var packet = Patch { reply:RegionReply { length:2 },rect:Rectangle { y:2,width:8,height:8 } }
+    finishDamage(null,&layers,0,&p,&packet.reply)
+    if !first.damaged || !needRegion(first) || first.damaged { return false }
+    packet.rect.x = 60
+    finishDamage(null,&layers,0,&p,&packet.reply)
+    if p.len!=2 || size(p.items[0])+size(p.items[1])!=128 || p.items[0].x!=5 || p.items[1].x!=65 { return false }
+    packet.rect.x = 1
+    finishDamage(null,&layers,2,&p,&packet.reply)
+    return p.len==3 && p.items[2].x==201 && !layers.data[2].fetching
 }
+struct Patch { reply:RegionReply, rect:Rectangle }
 
 fn checkSeam() -> bool {
     let all = Rect { right:640,bottom:480 }
@@ -746,6 +762,13 @@ fn checkThrough() -> bool {
     o.waiting = 1
     var wake:i64
     if nextDue(&o,&layers,fx,1000+STEADY_NS-1,&wake)!=-1 || wake!=1000+STEADY_NS || nextDue(&o,&layers,fx,wake,&wake)!=0 { return false }
+    var news = passing.News { base:91 }
+    var event = Event { kind:91 }
+    if passing.checkNews(null,&event,&news as *u8)!=0 || news.found { return false }
+    event.kind = 19
+    if passing.checkNews(null,&event,&news as *u8)!=0 || !news.found { return false }
+    o.retryNs = 1000+STEADY_NS+20000000
+    if nextDue(&o,&layers,fx,o.retryNs-1,&wake)!=-1 || wake!=o.retryNs || nextDue(&o,&layers,fx,wake,&wake)!=0 { return false }
     // It moved away while it waited, and another one is above it now.
     l.full = false
     if nextDue(&o,&layers,fx,9*STEADY_NS,&wake)!=-1 || wake!=0 || l.fitNs!=0 || o.waiting!=0 { return false }
@@ -984,6 +1007,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkRefresh() { io_println("refresh regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }
     if !checkSpanning() { io_println("spanning window pacing regression") return 1 }
+    if argc==2 && strcmp(argv[1],"quick")==0 { return 0 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
     if (argc<=2 || (argc==3 && strcmp(argv[1],"panel")==0)) && access(server,1)!=0 {

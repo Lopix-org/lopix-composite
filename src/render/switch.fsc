@@ -64,16 +64,16 @@ fn placeNow(d:Display,w:Xid,a:*Attr,r:*Rect) -> bool {
 // Changed: the window is another one now, and its event is on the way. News: the
 // scene is no longer sure, as when a new window lies above. That comes first.
 enum Passage { Open, Changed, News }
-fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects) -> i64 {
+fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects,base:i32) -> i64 {
     let l = &layers.data[index]
     let area = clip(l.bounds,t.bounds)
     XGrabServer(d)
-    defer { XUngrabServer(d) XSync(d,0) }
+    defer { XUngrabServer(d) XFlush(d) }
     var a:Attr
     var r:Rect
     if !placeNow(d,l.window,&a,&r) || !sameRect(r,l.bounds) { return Passage.Changed }
     // All that happened before the grab has arrived with the answer.
-    if XPending(d)>0 { return Passage.News }
+    if sceneNews(d,base) { return Passage.News }
     fitPicture(d,l)
     // The floor has the same picture as the window, then the hole opens, then
     // the window is there. In this order Xorg keeps what is in it.

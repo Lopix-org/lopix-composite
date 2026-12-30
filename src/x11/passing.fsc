@@ -2,6 +2,23 @@
 import x11.api
 import x11.manager
 
+extern "libX11.so.6" fn XCheckIfEvent(d:Display,e:*Event,predicate:fn(Display,*Event,*u8)->i32,data:*u8) -> i32
+
+// Inspect without consuming, sorting or putting events back. Damage to
+// an existing picture cannot put a new window above the opening.
+struct News { base:i32, found:bool }
+fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
+    let news = data as *News
+    if e.synthetic==0 && e.kind!=news.base { news.found = true }
+    return 0
+}
+fn sceneNews(d:Display,base:i32) -> bool {
+    var news = News { base:base }
+    var e:Event
+    XCheckIfEvent(d,&e,checkNews,&news as *u8)
+    return news.found
+}
+
 extern "libXcomposite.so.1" fn XCompositeRedirectWindow(d:Display,w:Xid,mode:i32)
 extern "libXcomposite.so.1" fn XCompositeUnredirectWindow(d:Display,w:Xid,mode:i32)
 extern "libXfixes.so.3" fn XFixesSubtractRegion(d:Display,out:Xid,a:Xid,b:Xid)

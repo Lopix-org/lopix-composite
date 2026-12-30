@@ -500,9 +500,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     loop {
         var timeout:i64 = -1
         // Xlib and XCB can each queue work for the other while reading.
+        var dirty = Repairs { screen:target.bounds }
         let queued = XPending(d)>0
         let waiting = pollFrames(d,&pacer)
-        if structural || queued || XPending(d)>0 { timeout = 0 }
+        var received = false
+        let fetching = drainDamage(d,&layers,&dirty,&received)
+        if structural || queued || received || XPending(d)>0 { timeout = 0 }
         else {
             let at = clockNs()
             timeout = pacerTimeout(&pacer,at)
@@ -511,7 +514,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 if timeout<0 || step<timeout { timeout = step }
             }
             // A reply already read into XCB will not wake ppoll.
-            if waiting && (timeout<0 || timeout>4000000) { timeout = 4000000 }
+            if (waiting || fetching) && (timeout<0 || timeout>4000000) { timeout = 4000000 }
             if wakeNs!=0 && timeout!=0 {
                 var left = wakeNs-at
                 if left<0 { left = 0 }
@@ -523,11 +526,11 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if timeout<0 { limit = null }
         if ppoll(&fds[0],2,limit,null)<0 { return 1 }
         if waiting { pollFrames(d,&pacer) }
+        if fetching { drainDamage(d,&layers,&dirty,null) }
         let nowNs = clockNs()
         m.nowNs = nowNs
         m.fx = p.fx
         takeRefresh(&refresh,&pacer)
-        var dirty = Repairs { screen:target.bounds }
         var reloaded = false
         if fds[1].ready!=0 {
             var info:[32]u32
@@ -705,20 +708,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             pacerMarkPresented(&pacer,repaired,nowNs)
             frames += 1
         }
-        // What was drawn is taken when a frame can show it, and everything since the
-        // last one together. A fast program then costs one question each refresh.
-        var batchDamage:DamageBatch
-        for i in 0..layers.len {
-            let part = damagedPart(&layers,i,target.bounds)
-            if !valid(part) { continue }
-            if frames==0 || pacerShouldPresent(&pacer,part,nowNs) { takeDamage(d,&layers,i,part,&dirty,parts,&batchDamage) }
-            else if pacer.count>1 {
-                // A neighbouring output may sample this window before
-                // its own refresh is due and the exact parts are known.
-                touchBackdrops(d,i,part)
-            }
-        }
-        drainDamage(d,&layers,&dirty,parts,&batchDamage)
+        // Send all visible snapshots together, even for an output that is
+        // still busy. Exact replies go through the normal per-output queues.
+        requestDamage(d,&layers,&dirty,parts)
         if frames==0 {
             // Announce readiness only after the whole initial scene is valid.
             if activeBackend==1 { paintGlx(d,&glxTarget,&layers,p.fx,&dirty) }
@@ -757,10 +749,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if past.waiting==0 { wakeNs = 0 continue }
         let due = nextDue(&past,&layers,p.fx,nowNs,&wakeNs)
         if due>=0 && !structural {
-            let went = letThrough(d,&target,&past,&layers,due,p.fx)
+            let went = letThrough(d,&target,&past,&layers,due,p.fx,base)
             if went==Passage.Open { past.waiting -= 1; noteOpened(&past,nowNs) }
             else if went==Passage.Changed { layers.data[due].fitNs = nowNs }
-            wakeNs = nowNs
+            else { past.retryNs = clockNs()+20000000 }
+            // Process queued news now, but never grab again on this turn.
+            if nextDue(&past,&layers,p.fx,nowNs,&wakeNs)>=0 { wakeNs = nowNs }
         }
     }
     if stats { report(&past,&layers,frames,events,damages,rebuilds,p.fx) }

@@ -27,7 +27,7 @@ struct Through {
     items:[MOST_OPEN]Opening, count:i64,
     outputs:[MOST_OPEN]Rect, outputCount:i64,
     // Windows that only have to wait.
-    waiting:i64,
+    waiting:i64, retryNs:i64,
     damp:i64, openedNs:i64, opened:i64, closed:i64,
 }
 struct AskAtoms { bypass:Xid, managed:Xid, kind:Xid, desktop:Xid,
@@ -190,7 +190,7 @@ fn nextDue(o:*Through,layers:*Stack,fx:Effects,nowNs:i64,wake:*i64) -> i64 {
         let l = &layers.data[i]
         if l.through || l.fitNs==0 { continue }
         if !fits(o,layers,i,fx) { l.fitNs = 0; o.waiting -= 1; continue }
-        let due = l.fitNs+waitNs(o,l)
+        let due = if_larger(l.fitNs+waitNs(o,l),o.retryNs)
         if due<=nowNs { return i }
         if wake[0]==0 || due<wake[0] { wake[0] = due }
     }

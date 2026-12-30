@@ -1,6 +1,7 @@
 import x11.api
 import x11.manager
 import x11.queries
+import x11.regions
 import scene.damage
 import scene.revision
 import scene.through
@@ -19,7 +20,7 @@ struct Style {
 struct Layer {
     style:Style, styled:bool, pendingStyle:bool,
     // Drawn on since its damage was taken the last time.
-    damaged:bool,
+    damaged:bool, fetching:bool, region:RegionCookies,
     window:Xid, below:Xid, stale:bool, pixmap:Xid, glx:Xid, picture:Xid, damage:Xid, bounds:Rect,
     mask:Xid, alpha:u16, maskAlpha:u16, border:i32, rectangularRGB:bool, pendingAlpha:bool, destination:Rect,
     // Its owner asks for it as it is, at once: no fade, no shadow, no move.
@@ -68,7 +69,7 @@ fn releaseShapes(layers:*Stack) {
 
 // Its content only. What is known about the window stays.
 fn dropPixels(d:Display,l:*Layer) {
-    XDamageDestroy(d,l.damage)
+    forgetDamage(d,l)
     XRenderFreePicture(d,l.picture)
     if l.glx!=0 { glXDestroyPixmap(d,l.glx); l.glx = 0 }
     XFreePixmap(d,l.pixmap)
@@ -97,6 +98,7 @@ fn removeLayer(d:Display,layers:*Stack,index:i64) {
 
 fn releaseLayer(d:Display,layer:Layer) {
     if layer.rectangles!=null { XFree(layer.rectangles as *u8) }
+    if layer.fetching { discardRegion(d,layer.region) }
     if layer.damage!=0 { XDamageDestroy(d,layer.damage) }
     if layer.mask!=0 { XRenderFreePicture(d,layer.mask) }
     if layer.picture!=0 { XRenderFreePicture(d,layer.picture) }
@@ -513,9 +515,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
             l.was = l.window
             l.window = 0
             l.change = Change.Left
-            l.damaged = false
-            XDamageDestroy(d,l.damage)
-            l.damage = 0
+            forgetDamage(d,l)
             l.destination = Rect {}
         }
         // Above everything that was below it.

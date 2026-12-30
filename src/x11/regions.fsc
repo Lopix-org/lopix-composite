@@ -36,8 +36,19 @@ fn askRegion(c:*void,damage:Xid,parts:Xid) -> RegionCookies {
     return RegionCookies { subtract:first,fetch:second }
 }
 
-fn regionReply(c:*void,cookies:RegionCookies) -> *RegionReply {
-    let reply = answer(c,cookies.fetch,0) as *RegionReply
+fn discardRegion(d:Display,q:RegionCookies) {
+    let c = XGetXCBConnection(d)
+    xcb_discard_reply(c,q.fetch)
+    xcb_discard_reply(c,q.subtract)
+}
+
+// False leaves both cookies owned by the picture. A ready null reply
+// requests the same conservative repair as a malformed region.
+fn regionReply(c:*void,cookies:RegionCookies,out:**RegionReply) -> bool {
+    var reply:*u8
+    var failed:*ReplyError
+    if xcb_poll_for_reply(c,cookies.fetch,&reply,&failed)==0 { return false }
+    checkError(failed,cookies.fetch,0)
     // Check the void request after the following reply, without another
     // round trip. A failed Subtract must never reuse the preceding region.
     let error = xcb_request_check(c,cookies.subtract)
@@ -45,8 +56,9 @@ fn regionReply(c:*void,cookies:RegionCookies) -> *RegionReply {
         defer XFree(error as *u8)
         var e = Error { resource:error.resource as Xid,serial:error.serial as u64,code:error.code,request:error.major,minor:error.minor as u8 }
         recordError(null,&e)
-        XFree(reply as *u8)
-        return null
+        XFree(reply)
+        reply = null
     }
-    return reply
+    *out = reply as *RegionReply
+    return true
 }
