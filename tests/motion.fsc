@@ -203,7 +203,8 @@ const OFF = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=0 move_ms=0 red
 const LESS = "v2 backdrop=slate shadow=10 shadow_alpha=77 fade_ms=160 move_ms=160 reduced_motion=1"
 
 // Check the transmitted half-mask and its reflection on both servers.
-// Exercise odd, even and tiled widths, with the two shadows overlapping.
+// Exercise both axes, including odd, even and tiled masks. Returning to
+// the original size must reproduce every pixel of the cold drawing.
 fn resizeShade(d:Display) -> bool {
     let w = XCreateSimpleWindow(d,XRootWindow(d,0),150,110,48,160,0,0,0xffffff)
     var style = [8u64,1,0xff0000,0,12,36,153,2,8,102]
@@ -211,11 +212,22 @@ fn resizeShade(d:Display) -> bool {
     XMapWindow(d,w)
     XSync(d,0)
     if !start(d,OFF[..],"xrender",true) { return false }
-    for width in [48i64,49,121,157,158] {
-        XResizeWindow(d,w,width as u32,160)
+    let widths = [48i64,49,121,157,158,158,49,48,48]
+    let heights = [160i64,160,160,160,160,67,67,68,160]
+    let names = ["shade-a" as Arg,"shade-b","shade-c","shade-d","shade-e","shade-f","shade-g","shade-h","shade-i"]
+    var first:[W*H]u32
+    for i,width in widths {
+        let height = heights[i]
+        XResizeWindow(d,w,width as u32,height as u32)
         if !after(d,100) { return false }
-        if light(px(146,200))>=light(BACK) || px(149,200)!=0xff0000 { return fail("no shadow or ring") }
-        for y in 51..329 { for x in 0..(58+width/2) {
+        if !keep(names[i]) { return false }
+        if i==0 { first = shot }
+        if i==widths[..].len-1 {
+            for k in 0..W*H { if first[k]!=shot[k] { return fail("shadow differs after resize") } }
+        }
+        let center = 110+height/2
+        if light(px(146,center))>=light(BACK) || px(149,center)!=0xff0000 { return fail("no shadow or ring") }
+        for y in 51..(169+height) { for x in 0..(58+width/2) {
             if px(92+x,y)!=px(207+width-x,y) { return fail("asymmetric resized shadow") }
         } }
     }

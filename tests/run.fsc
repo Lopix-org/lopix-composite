@@ -730,7 +730,7 @@ fn checkShade(w:i64,h:i64,radius:i32,y:i32,blur:i32) -> bool {
     let width = w+2*out as i64
     let height = h+2*out as i64
     for j in 0..height { for i in 0..((width+1)/2) { level[j*HALF_SIDE+i] = 1.0 } }
-    cast(width,height,r,radius,y,blur,255)
+    cast(Rect { right:((width+1)/2) as i32,bottom:height as i32 },r,radius,y,blur,255)
     let shadow = Rect { x:r.x,y:r.y+y,right:r.right,bottom:r.bottom+y }
     for j in 0..height { for i in 0..width {
         field[j*SIDE+i] = coverage(i as i32,j as i32,shadow,radius) as f32
@@ -749,13 +749,106 @@ fn checkShade(w:i64,h:i64,radius:i32,y:i32,blur:i32) -> bool {
     } }
     return true
 }
+// Model the A8 pixmap as retained storage, including holes between the
+// ends. Only submitted strips change. Check every visible byte against
+// the former full half-mask assembly, including the two-shadow rounding.
+var sheet:[HALF_SIDE*SIDE]u8
+fn checkResizedShade(a:Style,widths:[]const i32,heights:[]const i32) -> bool {
+    let out = styleReach(&a)-a.ring
+    let edge = out+a.radius
+    let span = 2*(edge+out)+1
+    var s = Skin { style:a }
+    for i in 0..sheet[..].len { sheet[i] = 171 }
+    for step in 0..widths.len {
+        let w = smaller(widths[step],2*edge+1)
+        let h = smaller(heights[step],2*edge+1)
+        let half = out+(w+1)/2
+        let height = h+2*out
+        let r = Rect { x:out,y:out,right:out+w,bottom:out+h }
+        let u = shadeUpdate(&s,w,h)
+        if u.count>8 || (w==s.width && h==s.height && u.count!=0) { return false }
+        for i in 0..u.count {
+            let p = u.strips[i]
+            let b = p.area
+            if !valid(b) || b.x<0 || b.y<0 || b.right>half || b.bottom>height ||
+               p.shift<0 || b.bottom+p.shift>span { return false }
+            shadeBytes(&a,r,b)
+            for y in (b.y as i64)..(b.bottom as i64) { for x in (b.x as i64)..(b.right as i64) {
+                sheet[(y+p.shift as i64)*HALF_SIDE+x] = bytes[y*SIDE+x]
+            } }
+        }
+        shadeBytes(&a,r,Rect { right:half,bottom:height })
+        for y in 0..(height as i64) {
+            var row = y
+            if y>=((height+1)/2) as i64 { row += (span-height) as i64 }
+            for x in 0..(half as i64) {
+                if x>=edge as i64 && y>=edge as i64 && y<(height-edge) as i64 { continue }
+                if sheet[row*HALF_SIDE+x]!=bytes[y*SIDE+x] {
+                    io_print("wrong retained A8 at step ") io_print_i64(step)
+                    io_print(" x=") io_print_i64(x) io_print(" y=") io_print_i64(y) io_println("")
+                    return false
+                }
+            }
+        }
+        s.width = w; s.height = h
+    }
+    return true
+}
+
 fn checkShadeCache() -> bool {
     let before = skinBlurs
     for i in 0..20 {
         let r = Rect { x:57,y:57,right:103+i as i32,bottom:127 }
-        cast(160+i,184,r,8,12,36,153)
+        cast(Rect { right:((161+i)/2) as i32,bottom:184 },r,8,12,36,153)
     }
     if skinBlurs-before!=1 { return false }
+    let a = Style { radius:8,ring:1,y1:12,blur1:36,alpha1:153,y2:2,blur2:8,alpha2:102 }
+    // Twenty adjacent widths used to evict twenty complete masks.
+    // Count the same strips that are rasterized and sent to XPutImage.
+    skins[0] = Skin { style:a,owner:19,used:1,width:46,height:70 }
+    var pixelsSent:i64 = 0
+    var whole:i64 = 0
+    for i in 0..20 {
+        let w = 47+i as i32
+        let slot = skinSlot(&a,19,w,70)
+        if slot!=&skins[0] { return false }
+        let change = shadeUpdate(slot,w,70)
+        for j in 0..change.count { pixelsSent += size(change.strips[j].area) }
+        whole += 184*((w as i64+115)/2)
+        slot.width = w
+    }
+    skins[0] = Skin {}
+    if pixelsSent==0 || pixelsSent*2>=whole { return false }
+    if !checkResizedShade(a,[18i32,19,20,48,49,121,131,180,170,64,64,21,20,18][..],
+                            [18i32,18,19,19,41,41,130,131,178,174,94,80,19,18][..]) ||
+       !checkResizedShade(Style { y1:4,blur1:19,alpha1:90 },[1i32,2,3,33,61,95,20][..],
+                            [1i32,2,37,37,90,8,9][..]) ||
+       !checkResizedShade(Style { radius:16,ring:2,y1:43,blur1:129,alpha1:255,y2:7,blur2:28,alpha2:109 },
+                            [302i32,303,303,450,440,36][..],[510i32,510,393,394,443,37][..]) { return false }
+    // The two ends keep their addresses in a fixed-size pixmap as the
+    // visible length changes. A8 Reflect doubles the last texel on x.
+    for length in [18i32,19,128,129,130,131,132,213] {
+        var pieces:[3]Span
+        for axis in 0..2 {
+            var n = spans(length,131,length>131,&pieces[0])
+            if axis==0 { n = reflectedSpans(length,131,length>131,&pieces[0]) }
+            var at:i32 = 0
+            for i in 0..n {
+                let part = pieces[i]
+                if part.from!=at { return false }
+                while at<part.to {
+                    var sample = part.at+at-part.from
+                    if part.stretched { sample = 65 }
+                    if axis==0 && sample>=66 { sample = 131-sample }
+                    var want = smaller(smaller(at,length-1-at),65)
+                    if axis==1 && at>=(length+1)/2 { want = 130-want }
+                    if sample!=want { return false }
+                    at += 1
+                }
+            }
+            if at!=length { return false }
+        }
+    }
     for w in [16i32,17,64,65,115,137,232] {
         let mask = smaller(w,131)
         let half = (mask+1)/2

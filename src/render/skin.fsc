@@ -1,6 +1,6 @@
 // Draws what a window style asks for: round corners, a ring and up to two
-// shadows around a window. The masks are made once per style and size class,
-// then every frame only composites strips and corners of them.
+// shadows around a window. On resize the mask keeps its outer edges and
+// only changes where the opposite edge can affect the result.
 import x11.api
 import control.profile
 import scene.stack
@@ -24,7 +24,7 @@ var bytes:[SIDE*SIDE]u8
 
 struct Mask { pixmap:Xid, picture:Xid }
 struct Skin {
-    style:Style, width:i32, height:i32, used:i64,
+    style:Style, width:i32, height:i32, used:i64, owner:Xid,
     // The shadow of a small window with these masks for its middle parts.
     shade:Mask, column:Mask, row:Mask, stretchX:bool, stretchY:bool,
     corner:Mask, faded:Mask, disc:Mask, ring:Mask,
@@ -105,6 +105,7 @@ struct Quarter {
 }
 var quarters:[4]Quarter
 var quarterClock:i64 = 0
+fn padding(blur:i32) -> i32 { return 3*((larger(blur,1)+1)/2) }
 fn quarter(radius:i32,blur:i32) -> *Quarter {
     quarterClock += 1
     var q = &quarters[0]
@@ -116,7 +117,7 @@ fn quarter(radius:i32,blur:i32) -> *Quarter {
         }
         if item.used<q.used { q = item }
     }
-    let pad = 3*((larger(blur,1) as i64+1)/2)
+    let pad = padding(blur) as i64
     let end = 2*pad+radius as i64
     let n = end+pad+1
     q.used = quarterClock
@@ -143,21 +144,20 @@ fn sampleAt(q:*const Quarter,distance:i64) -> i64 {
 
 // The shadow is symmetric horizontally. Its lower edge is displaced,
 // so the vertical samples must use both distances independently.
-fn cast(w:i64,h:i64,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
+fn cast(area:Rect,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
     if alpha<=0 { return }
     let q = quarter(radius,blur)
-    let half = (w+1)/2
     var left:[SIDE]i64
     var right:[SIDE]i64
-    for i in 0..half {
+    for i in (area.x as i64)..(area.right as i64) {
         left[i] = sampleAt(q,i-r.x as i64)
         right[i] = sampleAt(q,r.right as i64-1-i)
     }
     let a = alpha as f64/255.0
-    for j in 0..h {
+    for j in (area.y as i64)..(area.bottom as i64) {
         let t = CORNER_GRID*sampleAt(q,j-(r.y+y) as i64)
         let b = CORNER_GRID*sampleAt(q,(r.bottom+y) as i64-1-j)
-        for i in 0..half {
+        for i in (area.x as i64)..(area.right as i64) {
             let near = q.values[t+left[i]] as f64 + q.values[b+left[i]] as f64
             let far = q.values[t+right[i]] as f64 + q.values[b+right[i]] as f64
             let k = j*HALF_SIDE+i
@@ -166,21 +166,27 @@ fn cast(w:i64,h:i64,r:Rect,radius:i32,y:i32,blur:i32,alpha:i32) {
     }
 }
 
-fn upload(d:Display,overlay:Xid,x:i32,y:i32,w:i32,h:i32,repeat:u64) -> Mask {
+fn newMask(d:Display,overlay:Xid,w:i32,h:i32,repeat:u64) -> Mask {
     var m:Mask
     m.pixmap = XCreatePixmap(d,overlay,w as u32,h as u32,8)
-    let gc = XCreateGC(d,m.pixmap,0,null)
-    let image = XCreateImage(d,null,8,2,0,&bytes[0],SIDE as u32,SIDE as u32,8,SIDE as i32)
-    if image!=null {
-        XPutImage(d,m.pixmap,gc,image,x,y,0,0,w as u32,h as u32)
-        XFree(image) // The bytes stay ours.
-    }
-    XFreeGC(d,gc)
     var attributes:[12]u64
     var mask:u64 = 0
     if repeat!=0 { attributes[0] = repeat; mask = 1 }
     m.picture = XRenderCreatePicture(d,m.pixmap,XRenderFindStandardFormat(d,2),mask,&attributes[0] as *u8)
     return m
+}
+struct Strip { area:Rect, shift:i32 }
+fn sendStrips(d:Display,m:Mask,strips:[]const Strip) {
+    if strips.len==0 { return }
+    let image = XCreateImage(d,null,8,2,0,&bytes[0],SIDE as u32,SIDE as u32,8,SIDE as i32)
+    if image==null { return }
+    defer XFree(image) // The bytes stay ours.
+    let gc = XCreateGC(d,m.pixmap,0,null)
+    for s in strips {
+        let r = s.area
+        XPutImage(d,m.pixmap,gc,image,r.x,r.y,r.x,r.y+s.shift,(r.right-r.x) as u32,(r.bottom-r.y) as u32)
+    }
+    XFreeGC(d,gc)
 }
 fn dropMask(d:Display,m:*Mask) {
     if m.picture!=0 { XRenderFreePicture(d,m.picture) }
@@ -219,53 +225,107 @@ fn plate(d:Display,overlay:Xid,side:i32,radius:i32,ring:i32,inner:i32) -> Mask {
         if c<0.0 { c = 0.0 }
         bytes[j*SIDE+i] = (c*255.0+0.5) as u8
     } }
-    return upload(d,overlay,0,0,2*side,2*side,0)
+    let m = newMask(d,overlay,2*side,2*side,0)
+    sendStrips(d,m,[Strip { area:r }][..])
+    return m
 }
 
-// width and height are those of the ring's outside.
-fn findSkin(d:Display,overlay:Xid,style:*const Style,width:i32,height:i32) -> *Skin {
-    let out = styleReach(style)-style.ring
-    let deep = style.radius+out
-    var w = width
-    var h = height
-    if w>2*deep+1 { w = 2*deep+1 }
-    if h>2*deep+1 { h = 2*deep+1 }
-    let wide = width>w
-    let tall = height>h
-    skinClock += 1
-    var oldest:i64 = 0
-    for i in 0..SKINS {
-        let s = &skins[i]
-        if s.used!=0 && sameStyle(&s.style,style) && s.width==w && s.height==h && s.stretchX==wide && s.stretchY==tall {
-            s.used = skinClock
-            return s
+// Both ends stay anchored in a pixmap sized for the largest mask. From
+// either end we need the outer band and the side beside the window.
+// Removing the unchanged corner splits each into at most two rectangles.
+struct ShadeUpdate { strips:[8]Strip, count:i64 }
+fn endStrips(u:*ShadeUpdate,half:i32,rows:i32,edge:i32,keepX:i32,keepY:i32,height:i32,shift:i32) {
+    let kept = Rect { right:keepX,bottom:keepY }
+    for band in [Rect { right:half,bottom:edge },Rect { y:edge,right:edge,bottom:rows }] {
+        if !valid(band) { continue }
+        var changed:[4]Rect
+        let n = without(band,clip(band,kept),&changed[0])
+        for i in 0..n {
+            var r = changed[i]
+            if height!=0 { r = Rect { x:r.x,y:height-r.bottom,right:r.right,bottom:height-r.y } }
+            u.strips[u.count] = Strip { area:r,shift:shift }
+            u.count += 1
         }
-        if s.used<skins[oldest].used { oldest = i }
     }
-    let s = &skins[oldest]
-    dropSkin(d,s)
-    s.style = *style; s.width = w; s.height = h; s.used = skinClock
-    s.stretchX = wide; s.stretchY = tall
+}
+
+// sampleAt clamps the far quadrant at radius + pad. Up to this point
+// every input to cast and coverage is identical at BOTH sizes. Count
+// rows separately at the two ends because the shadows are displaced.
+fn retained(old:i32,now:i32,out:i32,reach:i32,round:i32) -> i32 {
+    if old==0 { return 0 }
+    let n = smaller(old,now)
+    let half = out+(n+round)/2
+    if old==now { return half }
+    return smaller(half,larger(0,out+n-reach))
+}
+fn shadeUpdate(s:*const Skin,w:i32,h:i32) -> ShadeUpdate {
+    let a = &s.style
+    let out = styleReach(a)-a.ring
+    let edge = out+a.radius
+    let height = h+2*out
+    let half = out+(w+1)/2
+    let first = (height+1)/2
+    var x:i32 = 0
+    var top:i32 = 0
+    var bottom:i32 = 0
+    if a.alpha1>0 {
+        x = padding(a.blur1)
+        top = larger(0,x-a.y1)
+        bottom = x+a.y1
+    }
+    if a.alpha2>0 {
+        let pad = padding(a.blur2)
+        x = larger(x,pad)
+        top = larger(top,pad-a.y2)
+        bottom = larger(bottom,pad+a.y2)
+    }
+    let keepX = retained(s.width,w,out,a.radius+x,1)
+    let keepTop = retained(s.height,h,out,a.radius+top,1)
+    let keepBottom = retained(s.height,h,out,a.radius+bottom,0)
+    var u:ShadeUpdate
+    endStrips(&u,half,first,edge,keepX,keepTop,0,0)
+    endStrips(&u,half,height-first,edge,keepX,keepBottom,height,2*edge+1-h)
+    return u
+}
+
+fn shadeBytes(a:*const Style,r:Rect,area:Rect) {
+    for j in (area.y as i64)..(area.bottom as i64) { for i in (area.x as i64)..(area.right as i64) {
+        level[j*HALF_SIDE+i] = 1.0
+    } }
+    cast(area,r,a.radius,a.y1,a.blur1,a.alpha1)
+    cast(area,r,a.radius,a.y2,a.blur2,a.alpha2)
+    // Nothing below the window itself, which may be translucent.
+    for j in (area.y as i64)..(area.bottom as i64) { for i in (area.x as i64)..(area.right as i64) {
+        let strength = (1.0-level[j*HALF_SIDE+i] as f64)*(1.0-coverage(i as i32,j as i32,r,a.radius))
+        bytes[j*SIDE+i] = (strength*255.0+0.5) as u8
+    } }
+}
+
+fn resizeShade(d:Display,overlay:Xid,s:*Skin,w:i32,h:i32,wide:bool,tall:bool) {
+    let out = styleReach(&s.style)-s.style.ring
+    let span = 2*(s.style.radius+2*out)+1
+    let half = (span+1)/2
+    if s.shade.picture==0 { s.shade = newMask(d,overlay,half,span,3) }
+    let u = shadeUpdate(s,w,h)
+    let r = Rect { x:out,y:out,right:out+w,bottom:out+h }
+    for i in 0..u.count { shadeBytes(&s.style,r,u.strips[i].area) }
+    sendStrips(d,s.shade,u.strips[..u.count])
+    // Repeat the middle samples directly from the same A8 pixmap.
+    if wide && (!s.stretchX || s.height!=h) {
+        if s.column.picture==0 { s.column = newMask(d,overlay,1,span,1) }
+        XRenderComposite(d,1,s.shade.picture,0,s.column.picture,half-1,0,0,0,0,0,1,span as u32)
+    }
+    if tall && (!s.stretchY || s.width!=w) {
+        if s.row.picture==0 { s.row = newMask(d,overlay,half,1,3) }
+        XRenderComposite(d,1,s.shade.picture,0,s.row.picture,0,half-1,0,0,0,0,half as u32,1)
+    }
+}
+
+fn startSkin(d:Display,overlay:Xid,s:*Skin,style:*const Style) {
+    s.style = *style
     s.shadowInk = ink(d,style.shadow,65535)
     s.ringInk = ink(d,style.color,65535)
-    if casts(style) {
-        let fw = w+2*out
-        let fh = h+2*out
-        let r = Rect { x:out,y:out,right:out+w,bottom:out+h }
-        let half = (fw+1)/2
-        for j in 0..(fh as i64) { for i in 0..(half as i64) { level[j*HALF_SIDE+i] = 1.0 } }
-        cast(fw as i64,fh as i64,r,style.radius,style.y1,style.blur1,style.alpha1)
-        cast(fw as i64,fh as i64,r,style.radius,style.y2,style.blur2,style.alpha2)
-        // Nothing below the window itself, which may be translucent.
-        for j in 0..(fh as i64) { for i in 0..(half as i64) {
-            let a = (1.0-level[j*HALF_SIDE+i] as f64)*(1.0-coverage(i as i32,j as i32,r,style.radius))
-            bytes[j*SIDE+i] = (a*255.0+0.5) as u8
-        } }
-        // RENDER 0.10 RepeatReflect supplies the other half of each row.
-        s.shade = upload(d,overlay,0,0,half,fh,3)
-        if wide { s.column = upload(d,overlay,out+deep,0,1,fh,1) }
-        if tall { s.row = upload(d,overlay,0,out+deep,half,1,3) }
-    }
     let side = cornerSide(style)
     let inner = innerRadius(style)
     if style.ring>0 {
@@ -275,6 +335,46 @@ fn findSkin(d:Display,overlay:Xid,style:*const Style,width:i32,height:i32) -> *S
     if inner>0 {
         s.corner = plate(d,overlay,inner,inner,0,-1)
         s.faded = plate(d,overlay,inner,inner,0,-1)
+    }
+}
+
+// A window ID is only a hint for choosing a slot to overwrite. The
+// style and the two dimensions determine every byte, even on ID reuse.
+fn skinSlot(style:*const Style,window:Xid,w:i32,h:i32) -> *Skin {
+    var oldest = &skins[0]
+    var own:*Skin
+    for i in 0..SKINS {
+        let s = &skins[i]
+        if s.used!=0 && sameStyle(&s.style,style) {
+            if s.width==w && s.height==h { return s }
+            if window!=0 && s.owner==window { own = s }
+        }
+        if s.used<oldest.used { oldest = s }
+    }
+    if own!=null { return own }
+    return oldest
+}
+
+// Width and height are those of the ring's outside.
+fn findSkin(d:Display,overlay:Xid,style:*const Style,window:Xid,width:i32,height:i32) -> *Skin {
+    let limit = 2*(style.radius+styleReach(style)-style.ring)+1
+    let w = smaller(width,limit)
+    let h = smaller(height,limit)
+    let s = skinSlot(style,window,w,h)
+    if s.used==0 || !sameStyle(&s.style,style) {
+        dropSkin(d,s)
+        startSkin(d,overlay,s,style)
+        s.owner = window
+    } else if s.width==w && s.height==h && s.owner!=window {
+        // Keep a shared size for the other windows using it.
+        s.owner = 0
+    } else { s.owner = window }
+    skinClock += 1
+    s.used = skinClock
+    if s.width!=w || s.height!=h {
+        if casts(style) { resizeShade(d,overlay,s,w,h,w==limit,h==limit) }
+        s.width = w; s.height = h
+        s.stretchX = w==limit; s.stretchY = h==limit
     }
     return s
 }
@@ -289,7 +389,13 @@ fn stamp(d:Display,back:Xid,source:Xid,mask:Xid,area:Rect,r:Rect,mx:i32,my:i32) 
 struct Span { from:i32, to:i32, at:i32, stretched:bool }
 // The parts of one direction: start, repeated middle and end.
 fn spans(length:i32,mask:i32,stretched:bool,out:*Span) -> i64 {
-    if !stretched { out[0] = Span { to:length }; return 1 }
+    if !stretched {
+        if length==mask { out[0] = Span { to:length }; return 1 }
+        let first = (length+1)/2
+        out[0] = Span { to:first }
+        out[1] = Span { from:first,to:length,at:mask-length/2 }
+        return 2
+    }
     let half = (mask-1)/2
     out[0] = Span { to:half }
     out[1] = Span { from:half,to:length-half,stretched:true }
@@ -305,10 +411,10 @@ fn reflectedSpans(length:i32,mask:i32,stretched:bool,out:*Span) -> i64 {
         out[2].at += 1
         return n
     }
-    if mask%2==0 { return spans(length,mask,false,out) }
-    let half = (mask+1)/2
+    if length==mask && mask%2==0 { return spans(length,mask,false,out) }
+    let half = (length+1)/2
     out[0] = Span { to:half }
-    out[1] = Span { from:half,to:length,at:half+1 }
+    out[1] = Span { from:half,to:length,at:2*((mask+1)/2)-length/2 }
     return 2
 }
 
@@ -323,8 +429,9 @@ fn drawShade(d:Display,back:Xid,s:*const Skin,outer:Rect,r:Rect,source:Xid) {
         Rect { x:larger(all.right-edge,all.x+edge),y:all.y+edge,right:all.right,bottom:all.bottom-edge }]
     var columns:[3]Span
     var rows:[3]Span
-    let nx = reflectedSpans(all.right-all.x,s.width+2*out,s.stretchX,&columns[0])
-    let ny = spans(all.bottom-all.y,s.height+2*out,s.stretchY,&rows[0])
+    let span = 2*(edge+out)+1
+    let nx = reflectedSpans(all.right-all.x,span,s.stretchX,&columns[0])
+    let ny = spans(all.bottom-all.y,span,s.stretchY,&rows[0])
     for band in bands {
         let area = clip(band,r)
         if !valid(area) { continue }
@@ -353,7 +460,7 @@ fn drawAround(d:Display,overlay:Xid,back:Xid,layer:*const Layer,fx:Effects,r:Rec
     let b = layer.bounds
     let outer = expandRect(b,style.ring)
     let t0 = os_clock_ns()
-    let s = findSkin(d,overlay,&style,outer.right-outer.x,outer.bottom-outer.y)
+    let s = findSkin(d,overlay,&style,layer.window,outer.right-outer.x,outer.bottom-outer.y)
     let alpha = effectiveAlpha(*layer)
     if casts(&style) {
         var source = s.shadowInk
