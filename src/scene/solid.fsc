@@ -8,6 +8,7 @@ import control.profile
 import scene.stack
 import scene.damage
 import scene.through
+import scene.motion
 
 const MOST_CLAIMS = 32 // Rectangles. A region with more is not looked at.
 
@@ -41,13 +42,14 @@ fn within(n:i64,most:i32) -> i32 {
     return n as i32
 }
 
-fn claims(d:Display,w:Xid,atom:Xid,wide:i32,high:i32) -> bool {
+fn claims(d:Display,w:Xid,atom:Xid,wide:i32,high:i32,absent:*bool) -> bool {
     var actual:Xid
     var format:i32
     var count:u64
     var left:u64
     var data:*u8
     let status = XGetWindowProperty(d,w,atom,0,4*MOST_CLAIMS,0,6,&actual,&format,&count,&left,&data)
+    *absent = status==0 && actual==0
     if data==null { return false }
     defer XFree(data)
     if status!=0 || actual!=6 || format!=32 || left!=0 || count==0 || count>(4*MOST_CLAIMS) as u64 { return false }
@@ -103,20 +105,40 @@ fn fillsFrame(d:Display,l:*const Layer,w:Xid) -> bool {
     return false
 }
 
+// Require both standard hints on the same client. A partial, empty or
+// malformed opaque region explicitly rules out the hint-only path.
+fn requestsFullscreen(d:Display,w:Xid,atoms:*const AskAtoms) -> bool {
+    if readWord(d,w,atoms.bypass,6)!=1 { return false }
+    var v:[32]u64
+    let n = readWords(d,w,atoms.states,4,&v[0],32)
+    for i in 0..n { if v[i]==atoms.fullscreen { return true } }
+    return false
+}
+
 fn readSolid(d:Display,l:*Layer,atom:Xid,atoms:*const AskAtoms) -> bool {
+    l.fullscreenWish = false
     if atom==0 || !l.hasAlpha || l.shaped || l.border!=0 || shapeOpcode<=0 { return false }
     beginImport(d,l.window)
     defer endImport()
-    if claims(d,l.window,atom,l.wide,l.high) { return !vanished }
+    var absent = false
+    if claims(d,l.window,atom,l.wide,l.high,&absent) { return !vanished }
     if vanished { return false }
     if !l.asked || l.client==0 { ask(d,l,atoms,l.followed) }
     let client = l.client
-    if client==0 || client==l.window { return false }
+    if client==0 || client==l.window {
+        beginImport(d,l.window)
+        l.fullscreenWish = absent && !l.override && l.asks==1 && requestsFullscreen(d,l.window,atoms) && !vanished
+        return false
+    }
     beginImport(d,client)
     XSelectInput(d,client,4194304)
     l.minded = true
-    if !claims(d,client,atom,l.wide,l.high) || vanished { return false }
-    return fillsFrame(d,l,client) && !vanished
+    var clientAbsent = false
+    if claims(d,client,atom,l.wide,l.high,&clientAbsent) && !vanished { return fillsFrame(d,l,client) && !vanished }
+    if !vanished && absent && clientAbsent && l.asks==1 && !l.barred && requestsFullscreen(d,client,atoms) {
+        l.fullscreenWish = fillsFrame(d,l,client) && !vanished
+    }
+    return false
 }
 
 // Looks again at every window with news. What it covers is painted again.
@@ -126,8 +148,9 @@ fn settleSolid(d:Display,layers:*Stack,atom:Xid,atoms:*const AskAtoms,p:*Repairs
         if !l.pendingSolid { continue }
         l.pendingSolid = false
         if l.ghost || l.window==0 { continue }
+        let wish = l.fullscreenWish
         let now = readSolid(d,l,atom,atoms)
-        if now==l.solid { continue }
+        if now==l.solid && wish==l.fullscreenWish { continue }
         l.solid = now
         // On a whole monitor its style comes or goes with that.
         var bare = *l

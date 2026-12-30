@@ -30,11 +30,12 @@ struct Through {
     waiting:i64, retryNs:i64,
     damp:i64, openedNs:i64, opened:i64, closed:i64,
 }
-struct AskAtoms { bypass:Xid, managed:Xid, kind:Xid, desktop:Xid,
+struct AskAtoms { bypass:Xid, states:Xid, fullscreen:Xid, managed:Xid, kind:Xid, desktop:Xid,
     // Types of windows that are there for a moment, and ones that never move.
     popups:[6]Xid, still:[2]Xid, normal:Xid, dialog:Xid }
 fn askAtoms(d:Display,bypass:Xid) -> AskAtoms {
-    return AskAtoms { bypass:bypass,managed:XInternAtom(d,"WM_STATE",0),
+    return AskAtoms { bypass:bypass,states:XInternAtom(d,"_NET_WM_STATE",0),
+        fullscreen:XInternAtom(d,"_NET_WM_STATE_FULLSCREEN",0),managed:XInternAtom(d,"WM_STATE",0),
         kind:XInternAtom(d,"_NET_WM_WINDOW_TYPE",0),desktop:XInternAtom(d,"_NET_WM_WINDOW_TYPE_DESKTOP",0),
         popups:[XInternAtom(d,"_NET_WM_WINDOW_TYPE_MENU",0),XInternAtom(d,"_NET_WM_WINDOW_TYPE_POPUP_MENU",0),
             XInternAtom(d,"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",0),XInternAtom(d,"_NET_WM_WINDOW_TYPE_TOOLTIP",0),
@@ -66,7 +67,10 @@ fn layerOf(layers:*const Stack,w:Xid) -> i64 {
 fn fits(o:*const Through,layers:*const Stack,index:i64,fx:Effects) -> bool {
     let l = &layers.data[index]
     if o.busy || !l.full || l.barred || l.asks==2 || l.border!=0 || l.moving ||
-       valid(l.destination) || !opaque(*l) { return false }
+       valid(l.destination) || l.shaped || effectiveAlpha(*l)!=65535 { return false }
+    // A fullscreen request is permission for this handoff only. It is
+    // never proof of opacity for culling or for an ordinary window.
+    if !opaque(*l) && !(l.hasAlpha && l.fullscreenWish && l.asks==1 && l.blurCount==0) { return false }
     // An output is given away as a whole or not at all.
     for i in 0..o.outputCount {
         if valid(clip(l.bounds,o.outputs[i])) && !contains(l.bounds,o.outputs[i]) { return false }
@@ -74,10 +78,16 @@ fn fits(o:*const Through,layers:*const Stack,index:i64,fx:Effects) -> bool {
     for i in index+1..layers.len {
         let a = &layers.data[i]
         if (effectiveAlpha(*a)==0 && !a.moving) || (a.shaped && a.count==0) { continue }
-        var area = layerBounds(a,fx)
-        // A blur reads what lies around it.
-        if a.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
-        if valid(clip(area,l.bounds)) { return false }
+        // A shadow alone may fall into the opening. Nothing changes
+        // in the renderer on any composited output. A real blur read
+        // across the seam still needs the game's current pixels.
+        if valid(clip(a.bounds,l.bounds)) { return false }
+        if blurEnabled(fx) && a.blurCount>0 {
+            for j in 0..a.blurCount {
+                let r = blurRectRoot(a,j)
+                if valid(r) && valid(clip(blurSamples(r,fx),l.bounds)) { return false }
+            }
+        }
     }
     return true
 }
@@ -136,7 +146,7 @@ fn ask(d:Display,l:*Layer,a:*const AskAtoms,follow:bool) {
     // A program that shows itself past the window manager is a lock screen, an
     // overview or an animation. It gains nothing, and it is gone in a moment.
     // Neither does the wallpaper.
-    l.barred = (l.override && l.client==0) || readWord(d,named,a.kind,4)==a.desktop as i64
+    l.barred = (l.override && (l.client==0 || l.client==l.window)) || readWord(d,named,a.kind,4)==a.desktop as i64
     if l.client==0 && likely!=0 { l.client = likely; named = likely; importing = named }
     l.sort = sortOf(d,named,l.override && l.client==0,a)
     endImport()

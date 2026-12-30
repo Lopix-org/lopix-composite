@@ -264,6 +264,26 @@ fn otherHead(d:Display) -> bool {
     return stop()
 }
 
+// Only the shadow reaches the game. Its other half remains visible,
+// and the whole shadow returns as soon as this output is composited.
+fn seamShadow(d:Display) -> bool {
+    let below = solid(d,0,0,1040,480,0xffffff)
+    one(d,below,"_NET_WM_BYPASS_COMPOSITOR",2)
+    let game = solid(d,0,0,640,480,0xffffff)
+    let side = solid(d,644,30,180,180,PLAIN_ROSE)
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,OFF[..],"xrender",true) || !idle(d) || !later(d,300) ||
+        !past(1,0,"shadow across seam") { return false }
+    let shade = pixel(d,642,100)
+    if shade<=0 || shade>=0xffffff || pixel(d,638,100)!=0xffffff { return timedFail("side shadow") }
+    one(d,game,"_NET_WM_BYPASS_COMPOSITOR",2)
+    if !idle(d) || !later(d,100) || !past(1,1,"seam composited") ||
+        pixel(d,642,100)!=shade || pixel(d,638,100)>=0xffffff { return timedFail("clipped shadow") }
+    for w in [side,game,below] { XDestroyWindow(d,w) }
+    XSync(d,0)
+    return stop()
+}
+
 // A 165 Hz game reaches into the glass panel on the 60 Hz output. A change
 // away from that strip must still appear while the game keeps drawing.
 fn besideGame(d:Display) -> bool {
@@ -327,6 +347,25 @@ fn goesPast(d:Display,n:i64,c:Xid,what:Arg) -> bool {
     return later(d,2100)
 }
 fn returns(d:Display,n:i64,what:Arg) -> bool { return idle(d) && past(n,n,what) && later(d,400) && later(d,400) && past(n,n,what) }
+fn bypassHints(d:Display) -> bool {
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
+    let w = deep(d,XRootWindow(d,0),0,0,W as u32,H as u32,0xff405060,0)
+    one(d,w,"_NET_WM_BYPASS_COMPOSITOR",1)
+    XMapWindow(d,w)
+    if !returns(d,0,"bypass without fullscreen") { return false }
+    var stateWord = XInternAtom(d,"_NET_WM_STATE_FULLSCREEN",0)
+    says(d,w,[0u64,0,639,480][..])
+    put(d,w,"_NET_WM_STATE",4,&stateWord,1)
+    if !returns(d,0,"partial opaque region vetoes bypass") { return false }
+    XDeleteProperty(d,w,XInternAtom(d,REGION,0))
+    if !goesPast(d,1,w,"explicit fullscreen bypass") { return false }
+    XDeleteProperty(d,w,XInternAtom(d,"_NET_WM_STATE",0))
+    if !returns(d,1,"fullscreen withdrawn") { return false }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return stop()
+}
+
 // What a program with an alpha channel says about itself, in a frame like its own.
 fn solidClaims(d:Display) -> bool {
     if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) { return false }
@@ -634,7 +673,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
     if heads {
-        if !newPlace(d) || !otherHead(d) || !besideGame(d) || !typing(d) { return false }
+        if !newPlace(d) || !otherHead(d) || !seamShadow(d) || !besideGame(d) || !typing(d) { return false }
         io_println("timed passed for output moves, fullscreen changes and a 60 Hz window beside a 165 Hz game")
         return true
     }
@@ -642,7 +681,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     if lopix { output = "Lopix-0" }
     if !churning(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
-       !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
+       !bypassHints(d) || !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
     io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions, round corners below movements and a small stack")
     return true
 }

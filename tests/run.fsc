@@ -745,7 +745,17 @@ fn checkThrough() -> bool {
     if !fits(&o,&layers,0,fx) { return false }
     // The shadow reaches 32 pixels to the left, and the blur of a glass window as well.
     layers.data[1].bounds = Rect { x:660,y:50,right:800,bottom:150 }
-    if fits(&o,&layers,0,fx) || !fits(&o,&layers,0,Effects { version:1 }) { return false }
+    let side = &layers.data[1]
+    if !fits(&o,&layers,0,fx) || !valid(clip(footprint(side,side.bounds,fx),screen)) { return false }
+    side.blurCount = 1
+    side.blurRects[0] = Rect { right:140,bottom:100 }
+    if !fits(&o,&layers,0,fx) { return false }
+    side.bounds.x = 640
+    if fits(&o,&layers,0,fx) { return false }
+    side.blurCount = 0
+    if !fits(&o,&layers,0,fx) { return false }
+    side.bounds.x = 639
+    if fits(&o,&layers,0,fx) { return false }
     // Invisible is not in the way, unless it is about to appear.
     layers.data[1].animAlpha = 0
     if !fits(&o,&layers,0,fx) { return false }
@@ -770,6 +780,19 @@ fn checkThrough() -> bool {
         }
         if fits(&o,&layers,0,fx) { return false }
     }
+    layers.data[0] = good
+    let alpha = &layers.data[0]
+    alpha.rectangularRGB = false
+    alpha.hasAlpha = true
+    alpha.asks = 1
+    if fits(&o,&layers,0,fx) { return false }
+    alpha.fullscreenWish = true
+    if !fits(&o,&layers,0,fx) || opaque(*alpha) { return false }
+    alpha.blurCount = 1
+    if fits(&o,&layers,0,fx) { return false }
+    alpha.blurCount = 0
+    alpha.barred = true
+    if fits(&o,&layers,0,fx) { return false }
     layers.data[0] = good
     o.busy = true
     if fits(&o,&layers,0,fx) { return false }
