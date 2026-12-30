@@ -1,6 +1,7 @@
-// What depends on a moment: the compositor goes by the clock of tests/motion.fsc,
-// so nothing here waits for real time to pass.
+// Use the clock of tests/motion.fsc for deterministic deadlines. The final
+// keyboard delivery probe uses a real monotonic clock and a second X client.
 import x11.api
+import x11.manager
 import process
 import motion
 import std.io
@@ -177,7 +178,10 @@ fn lateNews(d:Display) -> bool {
     if !idle(d) || !later(d,100) { return false }
     XGrabServer(d)
     XSync(d,0)
-    if !at(nowMs+150) || !asks() { return false }
+    // Confirm the compositor is listening before advancing the clock.
+    // A frame acknowledgement can wake it as soon as the clock changes.
+    // Once it has entered the handoff it needs the grab we hold here.
+    if !asks() || !at(nowMs+150) || kill(cm,10)!=0 { XUngrabServer(d) return false }
     os_sleep_ms(50)
     // The compositor waits for the server now.
     let new = solid(d,0,0,W as u32,H as u32,PLAIN_LIME)
@@ -238,6 +242,22 @@ fn otherHead(d:Display) -> bool {
     if !idle(d) || value("frames=")!=frames { return timedFail("the right one is still copied") }
     recolor(d,left,PLAIN_LIME)
     if !idle(d) || value("frames=")!=frames+1 { return timedFail("the left one is not copied") }
+    let before = value(" pixels=")
+    let note = solid(d,80,40,50,30,PLAIN_ROSE)
+    if !idle(d) || !later(d,40) || !past(1,0,"an unrelated popup took back the other output") ||
+       pixel(d,95,55)!=PLAIN_ROSE || value(" pixels=")-before>=640*480 { return timedFail("popup repainted the desktop") }
+    let opened = value(" pixels=")
+    let other = solid(d,680,40,50,30,PLAIN_LIME)
+    if !idle(d) || !later(d,40) || !past(1,1,"an overlay did not close the opening") { return false }
+    if pixel(d,695,55)!=PLAIN_LIME || pixel(d,800,100)!=PLAIN_ROSE || pixel(d,95,55)!=PLAIN_ROSE {
+        return timedFail("wrong pixels after closing one opening")
+    }
+    if value(" pixels=")-opened>=640*480 {
+        io_print("handoff pixels=") io_print_i64(value(" pixels=")-opened) io_println("")
+        return timedFail("handoff repainted another output")
+    }
+    XDestroyWindow(d,other)
+    XDestroyWindow(d,note)
     XDestroyWindow(d,left)
     XDestroyWindow(d,right)
     XSync(d,0)
@@ -497,6 +517,79 @@ fn smallStack(d:Display) -> bool {
     return stop()
 }
 
+extern "libXtst.so.6" fn XTestFakeKeyEvent(d:Display,code:u32,down:i32,delay:u64) -> i32
+extern "libX11.so.6" fn XSetInputFocus(d:Display,w:Xid,revert:i32,time:u64) -> i32
+
+fn gameLoop(game:Xid) {
+    let client = XOpenDisplay(":73")
+    if client==null { os_exit(2) }
+    for i in 0..2500 {
+        recolor(client,game,0x004080+(i%128) as u64)
+        XSync(client,0)
+        os_sleep_ms(3)
+    }
+    os_exit(3)
+}
+
+fn sample(times:[]i64,n:i64,ns:i64) {
+    var i = n
+    while i>0 && times[i-1]>ns { times[i] = times[i-1] i -= 1 }
+    times[i] = ns
+}
+
+// The private server still has the 165 Hz and 60 Hz modes from besideGame.
+// Keep two opposite corners covered so the game has to be composited.
+fn typing(d:Display) -> bool {
+    let game = solid(d,0,0,640,480,PLAIN_ROSE)
+    one(d,game,"_NET_WM_BYPASS_COMPOSITOR",2)
+    let first = solid(d,0,0,60,30,PLAIN_LIME)
+    let last = solid(d,580,450,60,30,PLAIN_LIME)
+    let app = solid(d,680,20,200,150,0)
+    XSelectInput(d,app,1)
+    XSetInputFocus(d,app,1,0)
+    XSync(d,0)
+    if !start(d,NONE[..],"xrender",false) || !drawn(d) { return false }
+    let copies = value(" direct_pixels=")
+    let total = value(" pixels=")
+    if copies<0 || total<0 { return false }
+    let pid = fork()
+    if pid==0 { gameLoop(game) }
+    if pid<=0 { return false }
+    defer {
+        var status:i32
+        kill(pid,15)
+        waitpid(pid,&status,0)
+    }
+    var keys:[40]i64
+    var visible:[40]i64
+    for i in 0..40 {
+        os_sleep_ms(7+(i*7)%12)
+        var event:Event
+        let begin = os_clock_ns()
+        if XTestFakeKeyEvent(d,38,1,0)==0 || XTestFakeKeyEvent(d,38,0,0)==0 { return false }
+        XWindowEvent(d,app,1,&event)
+        if event.kind!=2 || event.window!=app { return timedFail("misdirected key") }
+        sample(keys[..],i,os_clock_ns()-begin)
+        let color = 0x012300+i
+        recolor(d,app,color as u64)
+        while pixel(d,700,50)!=color {
+            if os_clock_ns()-begin>750000000 { return timedFail("no visible key feedback") }
+            os_sleep_ms(1)
+        }
+        sample(visible[..],i,os_clock_ns()-begin)
+    }
+    if !asks() { return false }
+    let direct = value(" direct_pixels=")-copies
+    let extra = value(" pixels=")-total-direct
+    io_print("typing beside fullscreen samples=40 event_p95_us=") io_print_i64(keys[37]/1000)
+    io_print(" visible_p95_us=") io_print_i64(visible[37]/1000)
+    io_print(" direct_pixels=") io_print_i64(direct) io_print(" scratch_pixels=") io_print_i64(extra) io_println("")
+    if keys[37]>40000000 || visible[37]>80000000 { return timedFail("slow key feedback") }
+    if direct<20*640*480 || extra<=0 || extra*9>direct || pixel(d,10,10)!=PLAIN_LIME ||
+       pixel(d,610,470)!=PLAIN_LIME || pixel(d,250,200)==PLAIN_ROSE { return timedFail("fullscreen work or overlay coverage") }
+    return stop()
+}
+
 fn moments(heads:bool,lopix:bool) -> bool {
     let d = XOpenDisplay(":73")
     if d==null { return false }
@@ -505,7 +598,7 @@ fn moments(heads:bool,lopix:bool) -> bool {
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
     if heads {
-        if !newPlace(d) || !otherHead(d) || !besideGame(d) { return false }
+        if !newPlace(d) || !otherHead(d) || !besideGame(d) || !typing(d) { return false }
         io_println("timed passed for output moves, fullscreen changes and a 60 Hz window beside a 165 Hz game")
         return true
     }

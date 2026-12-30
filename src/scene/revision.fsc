@@ -1,4 +1,4 @@
-// Only a single insertion, removal or replacement in an otherwise identical
+// Only a single insertion, removal, inversion or replacement in an otherwise identical
 // visible stack may use a local repair. Raw predecessors still come from the
 // entire root tree. Compare actual property replies as well as pending events.
 import x11.api
@@ -21,15 +21,22 @@ fn changedWindow(v:*Revision,w:Xid,old:*const Layer) {
 fn matchWindow(v:*Revision,w:Xid,index:i64,old:*const Layer,r:Rect,reused:bool) {
     if v.whole { return }
     if index>=0 {
-        if index+1<=v.previous { v.whole = true return }
-        v.previous = index+1
-        if reused && sameRect(old.home,r) { return }
+        // Every reversed pair includes a window below the running maximum.
+        // Its footprint covers the changed overlap. A second change still
+        // falls back to the whole scene.
+        if index+1>v.previous {
+            v.previous = index+1
+            if reused && sameRect(old.home,r) { return }
+        }
     }
     changedWindow(v,w,old)
 }
 
 fn uncertain(l:*const Layer) -> bool {
-    return l.ghost || l.moving || l.through || l.reparented || l.shaped || l.picture==0 ||
+    // An unchanged opening is painted by the server. Closing one always
+    // performs its own complete repair before it becomes visible again.
+    return l.ghost || l.moving || l.reparented || l.shaped ||
+        (l.through && (!l.full || l.stale)) || (!l.through && l.picture==0) ||
         l.pendingStyle || l.pendingGlass || l.pendingBlur || l.pendingAlpha || l.pendingSolid
 }
 

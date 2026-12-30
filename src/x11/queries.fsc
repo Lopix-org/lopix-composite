@@ -17,6 +17,11 @@ extern "libxcb.so.1" fn xcb_wait_for_reply(c:*void,cookie:u32,error:**ReplyError
 fn answer(c:*void,cookie:u32,w:Xid) -> *u8 {
     var error:*ReplyError
     let reply = xcb_wait_for_reply(c,cookie,&error)
+    checkError(error,cookie,w)
+    return reply
+}
+
+fn checkError(error:*ReplyError,cookie:u32,w:Xid) {
     if error!=null {
         defer XFree(error as *u8)
         if w!=0 && error.resource as Xid==w && error.serial==cookie &&
@@ -27,7 +32,30 @@ fn answer(c:*void,cookie:u32,w:Xid) -> *u8 {
             recordError(null,&e)
         }
     }
-    return reply
+}
+
+// An ordered reply on the same connection marks server progress. The reply's
+// contents are unused. This does not wait for scanout or GPU completion.
+extern "libxcb.so.1" fn xcb_get_input_focus(c:*void) -> u32
+extern "libxcb.so.1" fn xcb_poll_for_reply(c:*void,cookie:u32,reply:**u8,error:**ReplyError) -> i32
+extern "libxcb.so.1" fn xcb_discard_reply(c:*void,cookie:u32)
+extern "libxcb.so.1" fn xcb_flush(c:*void) -> i32
+
+fn markRequests(d:Display) -> u32 {
+    XFlush(d)
+    let c = XGetXCBConnection(d)
+    let cookie = xcb_get_input_focus(c)
+    xcb_flush(c)
+    return cookie
+}
+
+fn passed(c:*void,cookie:u32) -> bool {
+    var reply:*u8
+    var error:*ReplyError
+    if xcb_poll_for_reply(c,cookie,&reply,&error)==0 { return false }
+    checkError(error,cookie,0)
+    XFree(reply)
+    return true
 }
 
 const CHILD_BATCH = 64

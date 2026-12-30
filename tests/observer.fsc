@@ -954,7 +954,7 @@ fn split(d:Display,root:Xid) -> i64 {
         Scene { name:"a part below glass",w:640,h:480,over:Over.Glass,from:2,to:6,split:true },
         Scene { name:"a part below a pile",w:640,h:480,over:Over.Pile,from:3,to:9,split:true },
         Scene { name:"a shape with alpha",w:640,h:480,over:Over.Bars,to:99,split:true },
-        Scene { name:"two far apart",w:640,h:480,over:Over.Apart,to:99 },
+        Scene { name:"two far apart",w:640,h:480,over:Over.Apart,to:99,split:true },
         Scene { name:"over a window",x:21,y:19,w:601,h:441,over:Over.Note,to:99,split:true },
         Scene { name:"over its edge",x:21,y:19,w:601,h:441,over:Over.Outside,to:99,split:true },
         Scene { name:"round corners",x:21,y:19,w:601,h:441,edge:Edge.Round,over:Over.Note,to:99,split:true },

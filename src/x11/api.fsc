@@ -65,6 +65,8 @@ extern "libX11.so.6" fn XNextRequest(d:Display) -> u64
 extern "libXrender.so.1" fn XRenderCreateSolidFill(d:Display,color:*Color) -> Xid
 
 // LP64 XConfigureEvent and XRenderPictFormat (direct.alphaMask).
+struct Expose { kind:i32, serial:u64, synthetic:i32, display:Display, window:Xid,
+    x:i32, y:i32, width:i32, height:i32, count:i32 }
 struct Configure { kind:i32, serial:u64, synthetic:i32, display:Display, parent:Xid, window:Xid,
     x:i32, y:i32, width:i32, height:i32, border:i32, above:Xid, overrideRedirect:i32 }
 struct PictureFormat { id:Xid, kind:i32, depth:i32, direct:[8]i16, colormap:Xid }

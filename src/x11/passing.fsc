@@ -55,6 +55,14 @@ fn wholePicture(d:Display,w:Xid,fmt:*u8) -> Xid {
     return XRenderCreatePicture(d,w,fmt,256,&a as *u8)
 }
 
+// Keep the temporary cover aligned to the root pixmap but only expose
+// pixels that were freshly composed for this handoff.
+fn limitCover(d:Display,w:Xid,areas:*Rectangle,count:i64) {
+    let region = XFixesCreateRegion(d,areas as *u8,count as i32)
+    XFixesSetWindowShapeRegion(d,w,0,0,0,region)
+    XFixesDestroyRegion(d,region)
+}
+
 // Everything but the holes. Without holes it has no shape at all.
 fn cutHoles(d:Display,w:Xid,width:i32,height:i32,holes:*Rectangle,count:i64) {
     if count==0 { XFixesSetWindowShapeRegion(d,w,0,0,0,0) return }

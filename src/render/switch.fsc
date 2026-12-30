@@ -17,13 +17,21 @@ import render.behind
 import render.xrender
 import render.sized
 
-fn holes(d:Display,t:*Target,o:*Through) {
+fn holes(d:Display,t:*Target,o:*Through,opening:bool) {
     var list:[MOST_OPEN]Rectangle
     for k in 0..o.count {
         let r = clip(o.items[k].bounds,t.bounds)
         list[k] = Rectangle { x:r.x as i16,y:r.y as i16,width:(r.right-r.x) as u16,height:(r.bottom-r.y) as u16 }
     }
+    // The floor only occupies the holes. Unmapping a root-sized floor
+    // would otherwise expose the whole overlay on every monitor.
+    if opening {
+        limitCover(d,o.floor,&list[0],o.count)
+        if o.count==1 { XMapWindow(d,o.floor) }
+        shows(d,t,o.floor,o.items[o.count-1].bounds)
+    }
     cutHoles(d,t.overlay,t.bounds.right,t.bounds.bottom,&list[0],o.count)
+    if !opening && o.count>0 { limitCover(d,o.floor,&list[0],o.count) }
 }
 
 fn compose(d:Display,t:*Target,layers:*Stack,r:Rect,fx:Effects) {
@@ -71,11 +79,10 @@ fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects)
     // the window is there. In this order Xorg keeps what is in it.
     XRenderComposite(d,1,l.picture,0,t.back,area.x-l.bounds.x,area.y-l.bounds.y,0,0,area.x,area.y,
         (area.right-area.x) as u32,(area.bottom-area.y) as u32)
-    if o.count==0 { wide(d,t,o.floor) XMapWindow(d,o.floor) }
-    shows(d,t,o.floor,area)
+    if o.count==0 { wide(d,t,o.floor) }
     o.items[o.count] = Opening { window:l.window,bounds:l.bounds }
     o.count += 1
-    holes(d,t,o)
+    holes(d,t,o,true)
     XCompositeUnredirectWindow(d,l.window,1)
     // From here on the floor waits for the end of the window.
     let all = layers.len
@@ -90,14 +97,18 @@ fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects)
     return Passage.Open
 }
 
-// Takes back what look() has marked, and shows the whole screen as it is now.
+// Keep a single stable handoff local. Concurrent moves, topology changes
+// and multiple closures still use the complete scene.
 // True when a window is no longer as the scene has it.
-fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects) -> bool {
+fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects,whole:bool,repaired:*Rect) -> bool {
     var changed = false
+    var area:Rect
+    if whole || o.busy { area = t.bounds }
     var seen:[MOST_OPEN]Attr
     XGrabServer(d)
     for k in 0..o.count {
         if !o.items[k].close { continue }
+        if valid(area) { area = t.bounds } else { area = clip(o.items[k].bounds,t.bounds) }
         let a = &seen[k]
         var r:Rect
         let there = placeNow(d,o.items[k].window,a,&r)
@@ -106,15 +117,20 @@ fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects) -> bool {
         let l = &layers.data[i]
         if !there { removeLayer(d,layers,i) changed = true continue }
         if a.border!=0 || !sameRect(r,l.home) { changed = true }
+        if !sameRect(r,o.items[k].bounds) { area = t.bounds }
         // Redirected this way it has a pixmap again and is still on the screen.
         XCompositeRedirectWindow(d,l.window,0)
         l.pixmap = XCompositeNameWindowPixmap(d,l.window)
         l.damaged = false
         l.damage = XDamageCreate(d,l.pixmap,3)
         l.picture = XRenderCreatePicture(d,l.pixmap,XRenderFindVisualFormat(d,a.visual),0,null)
+        l.through = false
     }
-    compose(d,t,layers,t.bounds,fx)
-    shows(d,t,o.floor,t.bounds)
+    if changed || !valid(area) { area = t.bounds }
+    *repaired = area
+    area = blurDamage(layers,area,t.bounds,fx)
+    compose(d,t,layers,area,fx)
+    shows(d,t,o.floor,area)
     var left:i64 = 0
     for k in 0..o.count {
         let item = o.items[k]
@@ -126,18 +142,19 @@ fn comeBack(d:Display,t:*Target,o:*Through,layers:*Stack,fx:Effects) -> bool {
         if i<0 { continue }
         let l = &layers.data[i]
         XCompositeUnredirectWindow(d,item.window,0)
-        l.through = false
         l.fitNs = 0
     }
     o.count = left
     wide(d,t,o.lid)
+    var cover = Rectangle { x:area.x as i16,y:area.y as i16,width:(area.right-area.x) as u16,height:(area.bottom-area.y) as u16 }
+    limitCover(d,o.lid,&cover,1)
     XMapWindow(d,o.lid)
-    holes(d,t,o)
+    holes(d,t,o,false)
     var front = t.front
     // What another program has in the overlay stays. It covers this change.
     if o.busy { XUnmapWindow(d,o.lid) }
     else { front = wholePicture(d,t.overlay,t.blurFmt) }
-    XRenderComposite(d,1,t.back,0,front,0,0,0,0,0,0,t.bounds.right as u32,t.bounds.bottom as u32)
+    XRenderComposite(d,1,t.back,0,front,area.x,area.y,0,0,area.x,area.y,(area.right-area.x) as u32,(area.bottom-area.y) as u32)
     if !o.busy { XRenderFreePicture(d,front) XUnmapWindow(d,o.lid) }
     if left==0 { XUnmapWindow(d,o.floor) }
     XUngrabServer(d)

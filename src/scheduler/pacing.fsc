@@ -17,6 +17,7 @@ import render.glx
 import render.switch
 import x11.passing
 import scheduler.refresh
+import scheduler.output
 import std.io
 import std.os
 
@@ -62,8 +63,9 @@ extern "libXrandr.so.2" fn XRRSelectInput(d:Display,w:Xid,mask:i32)
 struct OutputSlot {
     bounds:Rect, refresh_millihz:i64, period_ns:i64, last_present_ns:i64,
     presented:i64, skipped:i64, pending:bool,
+    busy:bool, cookie:u32, sent_ns:i64, held:Repairs,
     // When the frame that waits is due, a refresh of this monitor, zero when it
-    // is not known, and what a frame costs the server.
+    // is not known, and what submitting a frame costs on this output.
     due_ns:i64, refresh_ns:i64, cost_ns:i64,
     // When the change came that waits, the one of the last frame, when a frame
     // was last shown early to get out of waiting, and when that did not help.
@@ -213,33 +215,31 @@ fn pacerShouldPresent(p:*OutputPacer, r:Rect, nowNs:i64) -> bool {
         let s = &p.slots[i]
         if !valid(clip(r,s.bounds)) { continue }
         touched = true
-        if pacerDue(s,nowNs)<=nowNs { return true }
+        if !s.busy && pacerDue(s,nowNs)<=nowNs { return true }
     }
     if !touched { return true }
     for i in 0..p.count {
         let s = &p.slots[i]
-        if valid(clip(r,s.bounds)) {
-            if !s.pending {
-                s.asked_ns = nowNs
-                if s.last_present_ns==s.early_ns { s.failed_ns = nowNs }
-            }
-            s.due_ns = pacerDue(s,nowNs)
-            s.pending = true
-            s.skipped += 1
-        }
+        if valid(clip(r,s.bounds)) { waitForOutput(s,nowNs) }
     }
-    pacedSkips += 1
     return false
 }
 
-// What painting r and the server together took. A slow frame counts for a while.
-fn pacerCost(p:*OutputPacer,r:Rect,ns:i64) {
-    for i in 0..p.count {
-        let s = &p.slots[i]
-        if !valid(clip(r,s.bounds)) { continue }
-        s.cost_ns -= s.cost_ns/16
-        if ns>s.cost_ns { s.cost_ns = ns }
+fn waitForOutput(s:*OutputSlot,nowNs:i64) {
+    if !s.pending {
+        s.asked_ns = nowNs
+        if s.last_present_ns==s.early_ns { s.failed_ns = nowNs }
+        s.due_ns = pacerDue(s,nowNs)
+        s.pending = true
     }
+    s.skipped += 1
+    pacedSkips += 1
+}
+
+// A slow frame counts for a while.
+fn noteCost(s:*OutputSlot,ns:i64) {
+    s.cost_ns -= s.cost_ns/16
+    if ns>s.cost_ns { s.cost_ns = ns }
 }
 
 fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
@@ -248,21 +248,23 @@ fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
         let s = &p.slots[i]
         // Another output may be ready for a repair that spans both.
         // Keep this output's deadline for changes still waiting on the server.
-        if s.pending && nowNs<s.due_ns { continue }
-        if valid(clip(r,s.bounds)) {
-            s.change_ns = nowNs
-            if s.pending { s.change_ns = s.asked_ns }
-            else if nowNs-s.last_present_ns<s.period_ns*3/4 { s.early_ns = nowNs }
-            s.last_present_ns = nowNs
-            s.presented += 1
-            s.pending = false
-        }
+        if s.busy || (s.pending && nowNs<s.due_ns) { continue }
+        if valid(clip(r,s.bounds)) { markOutput(s,nowNs) }
     }
+}
+
+fn markOutput(s:*OutputSlot,nowNs:i64) {
+    s.change_ns = nowNs
+    if s.pending { s.change_ns = s.asked_ns }
+    else if nowNs-s.last_present_ns<s.period_ns*3/4 { s.early_ns = nowNs }
+    s.last_present_ns = nowNs
+    s.presented += 1
+    s.pending = false
 }
 
 // The frame that waited had nothing to show after all.
 fn pacerSettle(p:*OutputPacer,nowNs:i64) {
-    for i in 0..p.count { if p.slots[i].due_ns<=nowNs { p.slots[i].pending = false } }
+    for i in 0..p.count { if !p.slots[i].busy && p.slots[i].due_ns<=nowNs { p.slots[i].pending = false } }
 }
 
 fn pacerHasPending(p:*const OutputPacer) -> bool {
@@ -279,7 +281,7 @@ fn pacerTimeout(p:*const OutputPacer, nowNs:i64) -> i64 {
     var best:i64 = -1
     for i in 0..p.count {
         let s = &p.slots[i]
-        if !s.pending { continue }
+        if !s.pending || s.busy { continue }
         var rem = s.due_ns-nowNs
         if rem<=0 { return 0 }
         if rem>50000000 { rem = 50000000 }
@@ -482,6 +484,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var structural = true
     var resized = true
     var pacer:OutputPacer
+    defer discardFrames(d,&pacer)
     var refresh:Refresh
     openRefresh(d,out.owner,&refresh)
     // Before the outputs are read the first time, so nothing is missed.
@@ -496,11 +499,19 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var rebuilds:i64 = 0
     loop {
         var timeout:i64 = -1
-        if structural || XPending(d)>0 { timeout = 0 }
+        // Xlib and XCB can each queue work for the other while reading.
+        let queued = XPending(d)>0
+        let waiting = pollFrames(d,&pacer)
+        if structural || queued || XPending(d)>0 { timeout = 0 }
         else {
             let at = clockNs()
-            if pacerHasPending(&pacer) { timeout = pacerTimeout(&pacer,at) }
-            else if hasActiveAnim(&layers) { timeout = stepTimeout(&pacer,stepNs,at) }
+            timeout = pacerTimeout(&pacer,at)
+            if hasActiveAnim(&layers) {
+                let step = stepTimeout(&pacer,stepNs,at)
+                if timeout<0 || step<timeout { timeout = step }
+            }
+            // A reply already read into XCB will not wake ppoll.
+            if waiting && (timeout<0 || timeout>4000000) { timeout = 4000000 }
             if wakeNs!=0 && timeout!=0 {
                 var left = wakeNs-at
                 if left<0 { left = 0 }
@@ -511,6 +522,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var limit = &wait
         if timeout<0 { limit = null }
         if ppoll(&fds[0],2,limit,null)<0 { return 1 }
+        if waiting { pollFrames(d,&pacer) }
         let nowNs = clockNs()
         m.nowNs = nowNs
         m.fx = p.fx
@@ -597,7 +609,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else if outputBase>0 && (e.kind==outputBase || e.kind==outputBase+1) {
                 outputs = true
             } else if e.kind==12 {
-                add(&dirty,target.bounds)
+                // Uncovering a temporary lid can expose just one output.
+                let a = &e as *Expose
+                add(&dirty,Rect { x:a.x,y:a.y,right:a.x+a.width,bottom:a.y+a.height })
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
                 if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure) {
                     incremental = true
@@ -615,7 +629,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         if lost { break }
         // Damage alone says what changed. After anything else blurs start again.
-        let changed = structural || incremental || resized || reloaded || hasActiveAnim(&layers)
+        // A frame reply or another client's damage must not keep moving
+        // the animation deadline or invalidating blur caches between steps.
+        let changed = structural || incremental || resized || reloaded ||
+            (hasActiveAnim(&layers) && stepTimeout(&pacer,stepNs,nowNs)==0)
         let everything = resized
         if changed { dropBackdrops(d) }
         if resized {
@@ -625,6 +642,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else {
                 if !resize(d,overlay,&target) { return 1 }
             }
+            discardFrames(d,&pacer)
             refreshOutputs(d,root,target.bounds,&pacer)
             watchOutputs(d,&refresh,&pacer)
             tellOutputs(&pacer,&past,&m)
@@ -639,6 +657,13 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             let moved = !samePlaces(&before,&pacer)
             if !moved && sameRates(&before,&pacer) { pacer = before }
             else {
+                discardFrames(d,&before)
+                if !moved {
+                    for i in 0..before.count {
+                        let held = &before.slots[i].held
+                        for j in 0..held.len { add(&dirty,held.items[j]) }
+                    }
+                }
                 watchOutputs(d,&refresh,&pacer)
                 tellOutputs(&pacer,&past,&m)
                 filled = markFull(&layers,&pacer)
@@ -652,7 +677,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // another painter, and must not let through what is below.
             dirty.screen = target.bounds
             var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded || incremental ||
-                otherwise || other || past.count!=0 || past.busy || frames==0 }
+                otherwise || other || past.busy || frames==0 }
             let failed = errors+staleWindows
             if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx),&revision) { return 1 }
             settleMoves(d,&layers,&atoms,rebuilds==0,&m)
@@ -664,17 +689,20 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             repairRevision(&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
-        let steps = hasActiveAnim(&layers)
+        let steps = changed && hasActiveAnim(&layers)
         if steps { advanceAnims(d,&layers,&dirty,p.fx,nowNs) stepNs = nowNs }
         if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
            look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
-            // All of it at once, whatever else was to be painted.
-            if comeBack(d,&target,&past,&layers,p.fx) { structural = true }
+            var repaired:Rect
+            if comeBack(d,&target,&past,&layers,p.fx,everything || outputs || reloaded,&repaired) { structural = true }
             noteClosed(&past,nowNs)
             if !structural { look(d,&past,&layers,&atoms,p.fx,false,nowNs) }
-            dirty = Repairs { screen:target.bounds }
-            deferred = Repairs { screen:target.bounds }
-            pacerMarkPresented(&pacer,target.bounds,nowNs)
+            // The handoff completed synchronously. Preserve unrelated damage
+            // and any existing deadline on the other output.
+            pollFrames(d,&pacer)
+            removeRepaired(&dirty,repaired)
+            for i in 0..pacer.count { removeRepaired(&pacer.slots[i].held,repaired) }
+            pacerMarkPresented(&pacer,repaired,nowNs)
             frames += 1
         }
         // What was drawn is taken when a frame can show it, and everything since the
@@ -691,46 +719,38 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
         drainDamage(d,&layers,&dirty,parts,&batchDamage)
-        // Keep raw damage until its turn. A change of outputs, profile or
-        // stacking while deferred can change which glass panels it reaches.
-        for i in 0..deferred.len { add(&dirty,deferred.items[i]) }
-        deferred = Repairs { screen:target.bounds }
-        var due = Repairs { screen:target.bounds }
-        for i in 0..dirty.len {
-            let area = dirty.items[i]
-            if frames==0 || pacerShouldPresent(&pacer,area,nowNs) { add(&due,area) }
-            else { add(&deferred,area) }
-        }
-        if due.len>0 {
-            // Pace the original damage. A blur or a joined repair can reach
-            // into a neighbouring output without showing its waiting windows.
-            var ready = Repairs { screen:target.bounds }
-            for i in 0..due.len {
-                pacerMarkPresented(&pacer,due.items[i],nowNs)
-                add(&ready,blurDamage(&layers,due.items[i],target.bounds,p.fx))
+        if frames==0 {
+            // Announce readiness only after the whole initial scene is valid.
+            if activeBackend==1 { paintGlx(d,&glxTarget,&layers,p.fx,&dirty) }
+            else { paint(d,&target,&layers,target.bounds,p.fx) }
+            XSync(d,0)
+            if errors!=0 { return 1 }
+            pacerMarkPresented(&pacer,target.bounds,nowNs)
+            frames += 1
+            io_println("ready")
+        } else if activeBackend==1 {
+            // One GLX swap covers the drawable, including its buffer history.
+            for i in 0..deferred.len { add(&dirty,deferred.items[i]) }
+            deferred = Repairs { screen:target.bounds }
+            var due = Repairs { screen:target.bounds }
+            for i in 0..dirty.len {
+                let area = dirty.items[i]
+                if pacerShouldPresent(&pacer,area,nowNs) { add(&due,area) }
+                else { add(&deferred,area) }
             }
-            if activeBackend==1 {
+            if due.len>0 {
+                var ready = Repairs { screen:target.bounds }
+                for i in 0..due.len {
+                    pacerMarkPresented(&pacer,due.items[i],nowNs)
+                    add(&ready,blurDamage(&layers,due.items[i],target.bounds,p.fx))
+                }
                 let t0 = os_clock_ns()
                 paintGlx(d,&glxTarget,&layers,p.fx,&ready)
                 if steps { noteStep(os_clock_ns()-t0) }
                 frames += 1
-            } else {
-                join(&ready,&layers,p.fx)
-                let t0 = os_clock_ns()
-                for i in 0..ready.len { paint(d,&target,&layers,ready.items[i],p.fx) }
-                let tSync0 = os_clock_ns()
-                XSync(d,0)
-                let dtSync = (os_clock_ns() - tSync0) / 1000
-                if dtSync > 0 { presentUs += dtSync }
-                let cost = os_clock_ns()-t0
-                if steps { noteStep(cost) }
-                for i in 0..due.len { pacerCost(&pacer,due.items[i],cost) }
-                frames += 1
             }
-            if frames==1 {
-                if errors!=0 { return 1 }
-                io_println("ready")
-            }
+        } else if (dirty.len>0 || pacerHasPending(&pacer)) && paintOutputs(d,&target,&layers,p.fx,&pacer,&dirty,nowNs,steps) {
+            frames += 1
         }
         pacerSettle(&pacer,nowNs)
         if pacerHasPending(&pacer) { askRefresh(&refresh,&pacer,nowNs) }

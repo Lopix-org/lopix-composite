@@ -1,0 +1,88 @@
+// A single X connection preserves ordering of shared pictures and scratch
+// storage. Limit each output to one unacknowledged batch on that connection.
+import x11.api
+import x11.queries
+import scene.stack
+import scene.damage
+import scheduler.pacing
+import control.profile
+import render.xrender
+import std.os
+
+fn discardFrames(d:Display,p:*const OutputPacer) {
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if s.busy { xcb_discard_reply(XGetXCBConnection(d),s.cookie) }
+    }
+}
+
+fn pollFrames(d:Display,p:*OutputPacer) -> bool {
+    var waiting = false
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        if !s.busy { continue }
+        if !passed(XGetXCBConnection(d),s.cookie) { waiting = true continue }
+        s.busy = false
+        // This includes time queued behind other clients and outputs. Never
+        // feed that delay back into the next frame's rendering budget.
+        presentUs += (os_clock_ns()-s.sent_ns)/1000
+    }
+    return waiting
+}
+
+struct OutputWork { ready:Repairs, pixels:i64 }
+
+// Keep deferred repairs in root coordinates, before blur expansion. Even
+// damage from a single spanning window can have two different deadlines.
+fn splitOutputs(p:*OutputPacer,dirty:*const Repairs,jobs:*OutputWork,now:i64) {
+    for i in 0..p.count {
+        let s = &p.slots[i]
+        let job = &jobs[i]
+        // Keep each backlog local. Repartitioning it on every wake would
+        // send damage back and forth between overlapping or mirrored heads.
+        s.held.screen = s.bounds
+        for j in 0..dirty.len { add(&s.held,dirty.items[j]) }
+        if s.held.len==0 { continue }
+        if s.busy || pacerDue(s,now)>now {
+            if !s.pending || dirty.len>0 { waitForOutput(s,now) }
+            continue
+        }
+        job.ready = s.held
+        s.held = Repairs { screen:s.bounds }
+        for j in 0..job.ready.len { job.pixels += size(job.ready.items[j]) }
+    }
+}
+
+// Send small repairs first. A busy fullscreen client cannot put a new large
+// batch in front of a ready text update on every iteration.
+fn paintOutputs(d:Display,t:*Target,layers:*Stack,fx:Effects,p:*OutputPacer,dirty:*const Repairs,now:i64,steps:bool) -> bool {
+    var jobs:[MAX_OUTPUTS]OutputWork
+    splitOutputs(p,dirty,&jobs[0],now)
+    var drew = false
+    loop {
+        var next:i64 = -1
+        for i in 0..p.count {
+            if jobs[i].pixels>0 && (next<0 || jobs[i].pixels<jobs[next].pixels) { next = i }
+        }
+        if next<0 { break }
+        let s = &p.slots[next]
+        let job = &jobs[next]
+        job.pixels = 0
+        // A blur sampling across the seam belongs to the source repair.
+        // It must not advance the neighbouring output's clock.
+        let start = os_clock_ns()
+        var ready = Repairs { screen:t.bounds }
+        for i in 0..job.ready.len { add(&ready,blurDamage(layers,job.ready.items[i],t.bounds,fx)) }
+        join(&ready,layers,fx)
+        for i in 0..ready.len { paint(d,t,layers,ready.items[i],fx) }
+        markOutput(s,now)
+        s.sent_ns = os_clock_ns()
+        s.cookie = markRequests(d)
+        s.busy = true
+        let cost = os_clock_ns()-start
+        noteCost(s,cost)
+        if steps { noteStep(cost) }
+        drew = true
+    }
+    return drew
+}

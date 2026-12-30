@@ -213,6 +213,17 @@ fn add(p:*Repairs,area:Rect) {
     p.len += 1
 }
 
+fn removeRepaired(p:*Repairs,area:Rect) {
+    var rest = Repairs { screen:p.screen }
+    for i in 0..p.len {
+        let r = p.items[i]
+        var parts:[4]Rect
+        let n = without(r,clip(r,area),&parts[0])
+        for j in 0..n { add(&rest,parts[j]) }
+    }
+    *p = rest
+}
+
 fn around(a:Rect,b:Rect) -> Rect {
     return Rect { x:smaller(a.x,b.x),y:smaller(a.y,b.y),right:larger(a.right,b.right),bottom:larger(a.bottom,b.bottom) }
 }
@@ -278,7 +289,8 @@ fn canCover(l:*const Layer) -> bool {
 // Put together what lies above the opaque interior, its rounded corners,
 // and up to four strips outside it. A panel can extend the visible damage
 // sideways as well as down, or contribute damage of its own in this batch.
-const MOST_PLACES = 1+4+4
+const MOST_OVERLAYS = 16
+const MOST_PLACES = MOST_OVERLAYS+4+4
 struct Above { cover:i64, places:[MOST_PLACES]Rect, count:i64, parts:[MOST_PARTS]Rect, partCount:i64 }
 const WORTH_PIXELS = 16384
 fn smallAbove(layers:*const Stack,shown:Rect,fx:Effects) -> Above {
@@ -288,7 +300,8 @@ fn smallAbove(layers:*const Stack,shown:Rect,fx:Effects) -> Above {
         let l = &layers.data[i]
         let inner = clip(shown,l.bounds)
         if !valid(inner) || size(inner)*2<size(shown) || !canCover(l) { continue }
-        var place:Rect
+        var places:[MOST_PLACES]Rect
+        var n:i64 = 0
         for j in i+1..layers.len {
             let higher = &layers.data[j]
             if effectiveAlpha(*higher)==0 { continue }
@@ -296,11 +309,11 @@ fn smallAbove(layers:*const Stack,shown:Rect,fx:Effects) -> Above {
             if !valid(clip(area,inner)) { continue }
             if higher.blurCount>0 { area = expandRect(area,2*blurReach(fx)) }
             area = clip(area,inner)
-            if valid(place) { place = around(place,area) } else { place = area }
+            // Only coalesce regions whose filter reads interfere (in unite).
+            if n==MOST_OVERLAYS { return out }
+            places[n] = area
+            n += 1
         }
-        var places:[MOST_PLACES]Rect
-        var n:i64 = 0
-        if valid(place) { places[0] = place n = 1 }
         let corners = cornersIn(l,inner,&places[n])
         if corners<0 { break }
         n += corners

@@ -12,6 +12,7 @@ import render.blur
 import render.skin
 import render.glx
 import scheduler.pacing
+import scheduler.output
 import std.io
 
 extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
@@ -246,6 +247,8 @@ fn checkRevision() -> bool {
     var reversed:Revision
     matchWindow(&reversed,7,1,l,next,true)
     matchWindow(&reversed,8,0,l,next,true)
+    if reversed.whole || reversed.changed!=8 || !sameRect(reversed.old,next) { return false }
+    changedWindow(&reversed,9,null)
     if !reversed.whole { return false }
     var q = Repairs { screen:screen }
     l.moving = true
@@ -461,19 +464,27 @@ fn checkAbove() -> bool {
     layers.data[1] = note
     let left = Rect { right:380,bottom:480 }
     if smallAbove(&layers,left,fx).places[0].right!=380 || valid(smallAbove(&layers,Rect { right:300,bottom:480 },fx).places[0]) { return false }
-    // Around all of them. What cannot be seen is not in the way.
+    // Disjoint notes stay separate. Invisible ones contribute nothing.
     layers.len = 3
     layers.data[2] = note
     layers.data[2].plain = true
     layers.data[2].bounds = Rect { x:300,y:200,right:320,bottom:220 }
     a = smallAbove(&layers,screen,fx)
-    if a.places[0].x!=300 || a.places[0].bottom!=220 || a.places[0].right<500 { return false }
+    if a.count!=2 || a.places[0].x!=369 || !sameRect(a.places[1],layers.data[2].bounds) { return false }
     layers.data[2].animAlpha = 0
     if smallAbove(&layers,screen,fx).places[0].x!=369 { return false }
     // Too large, too little left, and covers that are none.
     layers.data[2].animAlpha = 65535
     layers.data[2].bounds = Rect { x:0,y:400,right:20,bottom:420 }
-    if valid(smallAbove(&layers,screen,fx).places[0]) { return false }
+    a = smallAbove(&layers,screen,fx)
+    if a.cover!=0 || a.count!=2 || a.partCount==0 { return false }
+    var area:i64 = 0
+    for i in 0..a.count { area += size(a.places[i]) }
+    for i in 0..a.partCount { area += size(a.parts[i]) }
+    if area!=size(screen) { return false }
+    layers.len = MOST_OVERLAYS+2
+    for i in 3..layers.len { layers.data[i] = note }
+    if smallAbove(&layers,screen,fx).cover>=0 { return false }
     layers.len = 2
     layers.data[1].plain = true
     if valid(smallAbove(&layers,Rect { x:390,y:40,right:510,bottom:140 },fx).places[0]) || !valid(smallAbove(&layers,screen,fx).places[0]) { return false }
@@ -852,7 +863,27 @@ fn checkSpanning() -> bool {
     }
     if !pacerShouldPresent(&p,app,due) { return false }
     pacerMarkPresented(&p,app,due)
-    return !pacerHasPending(&p) && p.slots[1].presented==3 && p.slots[0].presented==2
+    if pacerHasPending(&p) || p.slots[1].presented!=3 || p.slots[0].presented!=2 { return false }
+    // One long-running frame must neither stall the other output nor allow
+    // an expired deadline to spin while waiting for the acknowledgement.
+    let screen = Rect { right:4480,bottom:1440 }
+    var dirty = Repairs { screen:screen }
+    var jobs:[MAX_OUTPUTS]OutputWork
+    add(&dirty,screen)
+    let now = start+50000000
+    p.slots[1].busy = true
+    splitOutputs(&p,&dirty,&jobs[0],now)
+    let later = &p.slots[1].held
+    pacerSettle(&p,now)
+    noteCost(&p.slots[1],22000000)
+    if jobs[0].pixels!=size(slow) || jobs[1].pixels!=0 || p.slots[0].cost_ns!=0 ||
+       later.len!=1 || !sameRect(later.items[0],fast) || !pacerHasPending(&p) || pacerTimeout(&p,now)!=-1 { return false }
+    p.slots[1].busy = false
+    if pacerTimeout(&p,now)!=0 || !pacerShouldPresent(&p,fast,now) { return false }
+    var next:[MAX_OUTPUTS]OutputWork
+    dirty.len = 0
+    splitOutputs(&p,&dirty,&next[0],now)
+    return next[0].pixels==0 && next[1].pixels==size(fast) && later.len==0
 }
 
 // Known refreshes: one frame for each, shortly before it, however fast a program
@@ -905,9 +936,9 @@ fn checkRefresh() -> bool {
         if waited>20 { return false }
     }
     // A slow frame begins earlier, but never more than half a refresh.
-    pacerCost(&p,all,2*ms)
+    noteCost(s,2*ms)
     let slow = leadNs(s)
-    pacerCost(&p,all,50*ms)
+    noteCost(s,50*ms)
     if slow<=1600000 || leadNs(s)!=period/2 { return false }
     // An old answer is not used, and a frame without anything to show ends.
     s.last_present_ns = s.refresh_ns+20000*ms
