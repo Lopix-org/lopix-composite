@@ -5,6 +5,17 @@ transparency, shadows, blur and window animations on x86-64 Linux.
 It runs independently of the window manager. Lopix Desktop normally
 starts it for you.
 
+## Install
+
+On Arch Linux and CachyOS:
+
+```sh
+curl -fsSL https://lopix.org/install.sh | sh -s -- composite
+```
+
+This installs only the compositor, for any X11 session on any X11 server.
+Turn off other compositors first.
+
 ## Check a running desktop
 
 ```sh
