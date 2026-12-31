@@ -17,7 +17,7 @@ extern "libX11.so.6" fn XQueryPointer(d:Display,w:Xid,root:*Xid,child:*Xid,rx:*i
 
 enum Sort { Unknown, Window, Popup, Still }
 enum Change { None, Appeared, Placed, Left }
-enum Way { None, Open, Close, Rise, Sink, Minimize, Return, Place, Slide }
+enum Way { None, Open, Close, Rise, Sink, Minimize, Return, Place, Slide, Hold }
 
 const FULL = 65535u16
 // Pictures of what is gone or had another size. No more than this many, and no
@@ -31,6 +31,8 @@ const SLIDE_PART = 6 // This part of a monitor is the way to another desktop.
 const HAND_NS = 100000000i64
 // A program that moves its window all the time does it in steps of its own.
 const STREAM_NS = 60000000i64
+// The window manager ends a hold by itself. This is for one that has gone.
+const HOLD_NS = 400000000i64
 // News of another desktop belong to windows that came or went so long ago.
 const TURN_NS = 250000000i64
 
@@ -265,6 +267,39 @@ fn endWay(d:Display,l:*Layer) {
     l.animAlpha = FULL
     syncMask(d,l)
 }
+// Between its new size and the first picture in that size a window is partly or
+// wholly empty. It stays as it was, place and all, until the window manager says
+// that the program has drawn.
+fn holds(l:*const Layer,from:Rect) -> bool {
+    if l.way==Way.Hold { return l.shot.picture!=0 }
+    return l.awaited && !l.moving && l.shot.picture!=0 && !l.plain && !l.full && !l.shaped &&
+        from.right-from.x==l.shot.wide && from.bottom-from.y==l.shot.high
+}
+fn startHold(l:*Layer,from:Rect,m:*const Moves) {
+    if l.way==Way.Hold { return }
+    startWay(l,Way.Hold,from,from,l.animAlpha,FULL,HOLD_NS,m)
+    l.shotAlpha = FULL
+    // Nothing changes meanwhile, so no steps.
+    l.stepAt = m.nowNs+HOLD_NS
+}
+// _LOPIX_RESIZING_V1 is on a window from before its new size until it is drawn.
+fn noteAwaited(d:Display,layers:*Stack,w:Xid,on:bool,dirty:*Repairs,fx:Effects) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        if l.window!=w || w==0 { continue }
+        l.awaited = on
+        if on || l.way!=Way.Hold { return }
+        // At once: the next size can be in the same batch, and holds this picture.
+        let old = layerBounds(l,fx)
+        touchBackdrops(d,i-1,old)
+        endWay(d,l)
+        let next = layerBounds(l,fx)
+        touchBackdrops(d,i-1,next)
+        add(dirty,next)
+        exposeOld(dirty,old,next)
+        return
+    }
+}
 // Its new place at once. One that is just appearing goes on doing so there.
 fn placeNow(d:Display,l:*Layer,m:*const Moves) {
     if l.moving && (l.way==Way.Open || l.way==Way.Rise) {
@@ -476,7 +511,8 @@ fn settleMoves(d:Display,layers:*Stack,atoms:*const AskAtoms,first:bool,m:*Moves
             if first { endWay(d,l) } else { comes(d,layers,i,m) }
         } else if l.change==Change.Placed {
             let from = l.bounds
-            if glides(d,layers,i,l.before,l.home,m) { startWay(l,Way.Place,from,l.home,l.animAlpha,FULL,glideNs(m),m) }
+            if holds(l,from) { startHold(l,from,m) }
+            else if glides(d,layers,i,l.before,l.home,m) { startWay(l,Way.Place,from,l.home,l.animAlpha,FULL,glideNs(m),m) }
             else { placeNow(d,l,m) }
         } else if l.change==Change.Left {
             l.dropped = l.dropped || l.sort==Sort.Still || l.sort==Sort.Unknown || fills(m,l.home) || standsAlone(layers,l.client) ||

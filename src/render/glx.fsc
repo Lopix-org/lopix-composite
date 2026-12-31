@@ -2,6 +2,7 @@ import x11.api
 import control.profile
 import scene.stack
 import scene.damage
+import scene.motion
 import render.xrender
 import std.os
 
@@ -536,6 +537,10 @@ fn drawGlxAreas(d:Display,t:*GlxTarget,layers:*Stack,fx:Effects,areas:*const Rep
             }
         }
         if clips.len==0 { continue }
+        if layer.way==Way.Hold && layer.shot.pixmap!=0 {
+            importNs += drawGlxPicture(d, t, &layer, layer.shot.pixmap, &layers.data[i].shot.glx, ea,&clips)
+            continue
+        }
         importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea,&clips)
         // How it was before, less and less of it.
         let old = times(ea, layer.shotAlpha)

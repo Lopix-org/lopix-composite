@@ -2,6 +2,7 @@ import x11.api
 import control.profile
 import scene.stack
 import scene.damage
+import scene.motion
 import render.skin
 import render.behind
 import render.blur
@@ -159,7 +160,13 @@ fn paintWhole(d:Display,t:*Target,layers:*Stack,shown:Rect,fx:Effects) {
         let count = without(area,hiddenPart(layers,i,area,fx),&parts[0])
         if count==0 { continue }
         fitPicture(d,l)
-        let layer = *l
+        var layer = *l
+        if layer.way==Way.Hold && layer.shot.picture!=0 {
+            layer.picture = layer.shot.picture
+            layer.wide = layer.shot.wide
+            layer.high = layer.shot.high
+            layer.shot = Shot {}
+        }
         var skin:*Skin = null
         if dressed(&layer,fx) {
             for j in 0..count { skin = drawAround(d,t.overlay,t.back,&layer,fx,parts[j]) }

@@ -36,6 +36,8 @@ struct Layer {
     // Bounds is where it is shown, home where the server has it, wide and high
     // the size of its picture. The rest is its movement, see scene/motion.fsc.
     home:Rect, before:Rect, wide:i32, high:i32,
+    // The window manager gave it another size, and its program has not drawn that yet.
+    awaited:bool,
     animAlpha:u16, shade:u16, moving:bool, way:i64, change:i64,
     stepAt:i64, fromPlace:Rect, toPlace:Rect, fromAlpha:u16, toAlpha:u16, startNs:i64, lastNs:i64,
     // How it looked in its last size, over the new picture while that grows.
@@ -565,6 +567,7 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
     to.animAlpha = from.animAlpha
     to.shade = from.shade
     to.moving = from.moving
+    to.awaited = from.awaited
     to.way = from.way
     to.fromPlace = from.fromPlace
     to.toPlace = from.toPlace
@@ -590,7 +593,9 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
         to.minded = from.minded
         to.sort = from.sort
     }
-    if !keep || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
+    // Its picture is not drawn yet either, so the one before stays.
+    if from.way==Way.Hold && from.shot.picture!=0 { to.shot = from.shot; from.shot = Shot {}; return }
+    if !(keep || from.awaited) || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
     to.shot = Shot { pixmap:from.pixmap,glx:from.glx,picture:from.picture,wide:from.wide,high:from.high }
     from.glx = 0
     from.pixmap = 0

@@ -481,6 +481,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let blurAtom = XInternAtom(d,"_LOPIX_BLUR_REGION_V1",0)
     let styleAtom = XInternAtom(d,"_LOPIX_WINDOW_STYLE_V1",0)
     let glassAtom = XInternAtom(d,"_LOPIX_GLASS_V1",0)
+    let resizing = XInternAtom(d,"_LOPIX_RESIZING_V1",0)
     let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
     let solidAtom = XInternAtom(d,"_NET_WM_OPAQUE_REGION",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
@@ -604,6 +605,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
+            } else if e.kind==28 && e.detail==resizing {
+                // XPropertyEvent: time, then state, which is 0 for a new value.
+                noteAwaited(d,&layers,e.window,(e.tail[1]&0xffffffff)==0,&dirty,p.fx)
             } else if e.kind==28 && (e.detail==solidAtom || e.detail==m.states) {
                 if e.detail==m.states { stateChanged(&layers,e.window) }
                 if noteClaim(&layers,e.window) { incremental = true }
