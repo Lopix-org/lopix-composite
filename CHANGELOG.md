@@ -1,6 +1,6 @@
 # Lopix Composite changes
 
-## Unreleased
+## 1.0.0-alpha.3
 
 Lopix Composite is now a package of its own, with its own releases, for any X11 session.
 
