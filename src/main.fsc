@@ -7,6 +7,8 @@ import scheduler.pacing
 import scheduler.clock
 import std.io
 
+const VERSION = @embed_bytes("../VERSION")
+
 fn main(argc:i64,argv:**u8) -> i64 {
     watch()
     var stats = false
@@ -45,7 +47,8 @@ fn main(argc:i64,argv:**u8) -> i64 {
             io_println("lopix-composite --query [--display DISPLAY] | --version | --help")
             return 0
         } else if strcmp(argv[i],"--version")==0 && argc==2 {
-            io_println("lopix-composite 0.1.0")
+            io_print("lopix-composite ")
+            let _ = io_write_all(1, VERSION.ptr, VERSION.len)
             return 0
         } else { io_println("Invalid arguments. Try --help.") return 2 }
         i += 1

@@ -8,7 +8,7 @@ compiler:
 	@$(FICSHC) --version 2>&1 | grep -E 'ficshc 26\.3\.(3\.1|4\.0|4\.1) '
 build:
 	mkdir -p build
-build/lopix-composite: $(SOURCES) Makefile | compiler build
+build/lopix-composite: $(SOURCES) VERSION Makefile | compiler build
 	$(FICSHC) $(FLAGS) src/main.fsc -o $@
 TESTS = observer session run
 TOOLS = $(addprefix build/,$(TESTS))
