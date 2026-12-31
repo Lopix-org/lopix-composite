@@ -334,10 +334,16 @@ fn drawTexturedPart(b:Rect, part:Rect, lw:f32, lh:f32, yInv:bool) {
 // One picture of a window over its place. Returns what naming it took.
 fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapper:*Xid, ea:u16,clips:*const Repairs) -> i64 {
     let b = layer.bounds
-    let lw = (b.right - b.x) as f32
-    let lh = (b.bottom - b.y) as f32
+    // What the texture covers. Around it its edge goes on.
+    var at = b
+    if layer.way==Way.Hold {
+        at = Rect { x:layer.home.x,y:layer.home.y,right:layer.home.x+layer.wide,bottom:layer.home.y+layer.high }
+        if layer.shot.pixmap!=0 { at = Rect { x:layer.shot.x,y:layer.shot.y,right:layer.shot.x+layer.shot.wide,bottom:layer.shot.y+layer.shot.high } }
+    }
+    let lw = (at.right - at.x) as f32
+    let lh = (at.bottom - at.y) as f32
     var filter = GL_NEAREST
-    if layer.moving { filter = GL_LINEAR }
+    if layer.moving && layer.way!=Way.Hold { filter = GL_LINEAR }
     var cfg = t.rgbCfg
     var texFmt = GLX_TEXTURE_FORMAT_RGB_EXT
     var yInv = t.rgbYInv
@@ -392,7 +398,7 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapp
         let area = clips.items[i]
         scissor(area,t.bounds)
         if !layer.shaped {
-            drawTexturedPart(b,clip(b,area),lw,lh,yInv)
+            drawTexturedPart(at,clip(b,area),lw,lh,yInv)
         } else {
             for j in 0..(layer.count as i64) {
                 let rc = layer.rectangles[j]
@@ -537,8 +543,9 @@ fn drawGlxAreas(d:Display,t:*GlxTarget,layers:*Stack,fx:Effects,areas:*const Rep
             }
         }
         if clips.len==0 { continue }
-        if layer.way==Way.Hold && layer.shot.pixmap!=0 {
-            importNs += drawGlxPicture(d, t, &layer, layer.shot.pixmap, &layers.data[i].shot.glx, ea,&clips)
+        if layer.way==Way.Hold {
+            if layer.shot.pixmap!=0 { importNs += drawGlxPicture(d, t, &layer, layer.shot.pixmap, &layers.data[i].shot.glx, ea,&clips) }
+            else { importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea,&clips) }
             continue
         }
         importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea,&clips)

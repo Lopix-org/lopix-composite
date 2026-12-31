@@ -584,6 +584,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             XNextEvent(d,&e)
             batch += 1
             events += 1
+            if e.kind==33 && e.detail==resizing { noteResize(d,&layers,&e,&dirty,&m); continue }
             if e.synthetic!=0 { continue }
             if e.kind==29 { lost = true break }
             if e.kind==base {
@@ -605,9 +606,6 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 for i in 0..layers.len {
                     if layers.data[i].window==e.window { layers.data[i].pendingGlass = true incremental = true break }
                 }
-            } else if e.kind==28 && e.detail==resizing {
-                // XPropertyEvent: time, then state, which is 0 for a new value.
-                noteAwaited(d,&layers,e.window,(e.tail[1]&0xffffffff)==0,&dirty,p.fx)
             } else if e.kind==28 && (e.detail==solidAtom || e.detail==m.states) {
                 if e.detail==m.states { stateChanged(&layers,e.window) }
                 if noteClaim(&layers,e.window) { incremental = true }

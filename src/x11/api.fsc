@@ -11,6 +11,8 @@ struct Event {
     kind:i32, serial:u64, synthetic:i32, display:Display, window:Xid,
     detail:Xid, tail:[18]u64,
 }
+// XRenderPictureAttributes, of which only the first is written here.
+struct PictureAttributes { repeat:i32, rest:[11]u64 }
 struct Error { kind:i32, display:Display, resource:Xid, serial:u64, code:u8, request:u8, minor:u8 }
 struct Color { red:u16, green:u16, blue:u16, alpha:u16 }
 extern "libX11.so.6" fn XOpenDisplay(name:*const u8) -> Display
@@ -55,6 +57,7 @@ extern "libXrender.so.1" fn XRenderQueryVersion(d:Display,major:*i32,minor:*i32)
 extern "libXrender.so.1" fn XRenderFindVisualFormat(d:Display,v:*u8) -> *u8
 extern "libXrender.so.1" fn XRenderCreatePicture(d:Display,p:Xid,fmt:*u8,mask:u64,a:*u8) -> Xid
 extern "libXrender.so.1" fn XRenderSetPictureClipRectangles(d:Display,p:Xid,x:i32,y:i32,rects:*const Rectangle,n:i32)
+extern "libXrender.so.1" fn XRenderChangePicture(d:Display,p:Xid,mask:u64,a:*const PictureAttributes)
 extern "libXrender.so.1" fn XRenderFreePicture(d:Display,p:Xid)
 extern "libXrender.so.1" fn XRenderFillRectangle(d:Display,op:i32,p:Xid,c:*Color,x:i32,y:i32,w:u32,h:u32)
 extern "libXrender.so.1" fn XRenderComposite(d:Display,op:i32,src:Xid,mask:Xid,dst:Xid,sx:i32,sy:i32,mx:i32,my:i32,x:i32,y:i32,w:u32,h:u32)
