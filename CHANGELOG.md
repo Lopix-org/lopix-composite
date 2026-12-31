@@ -1,6 +1,6 @@
 # Lopix Composite changes
 
-## Unreleased
+## 1.0.0-alpha.2
 
 Standalone X11 compositing with XRender, optional GLX acceleration, per-window opacity and damage tracking.
 
