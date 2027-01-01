@@ -9,11 +9,14 @@ Only one compositor can own a screen at a time.
 | Option | Use it when |
 | --- | --- |
 | `--backend xrender` | You want the default, including on software displays. |
-| `--backend auto` | You want to try GLX and fall back to XRender if GLX setup fails. |
-| `--backend glx` | You need to verify GLX support and want startup to fail if it is missing. |
+| `--backend auto` | You want XRender to take over if GLX setup, resizing or a pixmap import fails. |
+| `--backend glx` | You want to test GLX and see failures as a nonzero exit. |
 
 Every backend requires Composite 0.3 or newer, DAMAGE, RENDER 0.10 or
 newer and XFIXES 2 or newer. GLX also needs `GLX_EXT_texture_from_pixmap`.
+The GLX backend needs compatible RGB and RGBA pixmap configurations. In
+automatic mode the compositor logs a fallback and redraws the whole scene
+through XRender. Check the final `backend` field in `--stats` after shutdown.
 Use XRender first when diagnosing missing effects.
 
 ## Try a profile
