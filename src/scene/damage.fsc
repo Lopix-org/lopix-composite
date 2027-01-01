@@ -281,10 +281,13 @@ fn unite(places:*Rect,count:i64,layers:*const Stack,shown:Rect,fx:Effects) -> i6
     return n
 }
 
+fn pendingAppearance(l:*const Layer) -> bool {
+    return l.pendingStyle || l.pendingBlur || l.pendingGlass || l.pendingAlpha || l.pendingSolid
+}
 // Only a usable, stationary picture can prove that a layer below is hidden.
 fn canCover(l:*const Layer) -> bool {
     return l.picture!=0 && !l.shaped && !l.stale && !l.through && !l.moving && !l.ghost &&
-        !valid(l.destination) && !scaled(l) && opaque(*l)
+        !valid(l.destination) && !pendingAppearance(l) && !scaled(l) && opaque(*l)
 }
 
 // Put together what lies above the opaque interior, its rounded corners,
@@ -422,15 +425,15 @@ fn covered(layers:*Stack,start:i64,r:Rect) -> bool {
     return false
 }
 
-// Damage only. Do not change which animations run or which parts of
-// the backdrop a blur samples. After the single-cover test, try a bounded
-// union of stationary opaque interiors. A gap or overflow means repaint.
+// After the single-cover test, try a bounded union of stationary opaque
+// interiors. A gap or overflow means repaint.
 fn damageCovered(layers:*Stack,start:i64,r:Rect) -> bool {
+    if !valid(r) { return true }
     for i in start..layers.len {
         let l = &layers.data[i]
         if canCover(l) && hides(l,r) { return true }
         // A blur below a later cover can carry this damage past its edge.
-        if l.blurCount!=0 { return false }
+        if l.blurCount!=0 || l.pendingBlur { return false }
     }
     if layers.len-start<2 { return false }
     var holes:[MOST_PARTS]Rect
@@ -509,14 +512,16 @@ fn needRegion(l:*Layer) -> bool {
     return true
 }
 
-fn requestDamage(d:Display,layers:*Stack,p:*Repairs,parts:Xid) {
+// True when at least one exact region is still outstanding.
+fn requestDamage(d:Display,layers:*Stack,p:*Repairs,parts:Xid) -> bool {
     var c:*void
+    var waiting = false
     for i in 0..layers.len {
         let l = &layers.data[i]
-        if l.fetching || !valid(damagedPart(layers,i,p.screen)) { continue }
-        // A neighbour can sample these pixels before the reply arrives.
-        touchBackdrops(d,i,l.bounds)
+        if l.fetching { waiting = true; continue }
+        if !valid(damagedPart(layers,i,p.screen)) { continue }
         if !needRegion(l) {
+            touchBackdrops(d,i,l.bounds)
             l.damaged = false
             XDamageSubtract(d,l.damage,0,0)
             add(p,l.bounds)
@@ -526,20 +531,43 @@ fn requestDamage(d:Display,layers:*Stack,p:*Repairs,parts:Xid) {
         l.region = askRegion(c,l.damage,parts)
     }
     if c!=null { xcb_flush(c) }
+    return waiting || c!=null
+}
+
+// Usually the next turn has the exact damage. If another repair has to
+// draw first, it must not sample an old backdrop over an outstanding read.
+fn guardBackdrops(d:Display,layers:*Stack,screen:Rect) {
+    for i in 0..layers.len {
+        let l = &layers.data[i]
+        // A fullscreen handoff can also draw before requestDamage.
+        if l.fetching || valid(damagedPart(layers,i,screen)) { touchBackdrops(d,i,l.bounds) }
+    }
 }
 
 fn finishDamage(d:Display,layers:*Stack,i:i64,p:*Repairs,reply:*RegionReply) {
     let l = &layers.data[i]
     l.fetching = false
     // Transform and occlusion can have changed since Subtract.
-    if reply==null || reply.length>2*MAX_REPAIRS as u32 || reply.length%2!=0 || scaled(l) {
-        fallbacks += 1
-        touchBackdrops(d,i,l.bounds)
-        add(p,l.bounds)
-        return
+    if reply!=null && reply.length%2==0 && !scaled(l) {
+        let n = reply.length/2
+        let visible = clip(l.bounds,p.screen)
+        if n<=MAX_REPAIRS as u32 {
+            let rects = ((reply as *u8)+32) as *Rectangle
+            repairParts(d,layers,i,visible,p,rects,n)
+            return
+        }
+        // XFixes FetchRegion puts the extents at byte 8, in pixmap
+        // coordinates. The disjoint nonempty rectangles must fit there.
+        let box = &reply.rest[0] as *Rectangle
+        if box.x>=0 && box.y>=0 && box.x as i32+box.width as i32<=l.wide &&
+           box.y as i32+box.height as i32<=l.high && box.width as u32*box.height as u32>=n {
+            repairParts(d,layers,i,visible,p,box,1)
+            return
+        }
     }
-    let rects = ((reply as *u8)+32) as *Rectangle
-    repairParts(d,layers,i,clip(l.bounds,p.screen),p,rects,reply.length/2)
+    fallbacks += 1
+    touchBackdrops(d,i,l.bounds)
+    add(p,l.bounds)
 }
 
 fn pollDamage(d:Display,layers:*Stack,i:i64,p:*Repairs) -> bool {
@@ -587,19 +615,25 @@ fn applyChanges(d:Display,layers:*Stack,atom:Xid,blurAtom:Xid,styleAtom:Xid,glas
         let destination = current.destination
         // A change of geometry or decoration also changes the owner's
         // own blur. Ordinary content damage touches only layers above.
-        let changed = valid(destination) || current.pendingBlur || current.pendingStyle ||
-            current.pendingGlass || current.pendingAlpha || current.pendingSolid
+        let changed = valid(destination) || pendingAppearance(current)
         if changed { touchBackdrops(d,i-1,layerBounds(current,fx)) }
         defer { if changed { touchBackdrops(d,i-1,layerBounds(current,fx)) } }
         if valid(destination) {
-            let old = layerBounds(&layers.data[i],fx)
-            layers.data[i].bounds = destination
-            layers.data[i].home = destination
-            layers.data[i].destination = Rect {}
-            let destExp = layerBounds(&layers.data[i],fx)
+            let old = layerBounds(current,fx)
+            current.bounds = destination
+            current.home = destination
+            current.destination = Rect {}
+            let destExp = layerBounds(current,fx)
             if !contains(old,destExp) || !contains(destExp,old) {
-                add(p,destExp)
-                exposeOld(p,old,destExp)
+                // Keep both footprints (including shadows and blur reach)
+                // unless stationary opaque interiors hide both of them.
+                if !current.moving && !current.full && !current.stale && !current.through && !pendingAppearance(current) &&
+                   damageCovered(layers,i+1,clip(old,p.screen)) && damageCovered(layers,i+1,clip(destExp,p.screen)) {
+                    hidden += 1
+                } else {
+                    add(p,destExp)
+                    exposeOld(p,old,destExp)
+                }
             }
         }
         if layers.data[i].pendingBlur {

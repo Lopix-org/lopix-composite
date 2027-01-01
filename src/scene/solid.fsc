@@ -114,7 +114,8 @@ fn fillsFrame(d:Display,l:*const Layer,w:Xid) -> bool {
             var width:u32
             var height:u32
             XShapeSelectInput(d,at,1)
-            if XShapeQueryExtents(d,at,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)==0 || bounding!=0 { return false }
+            if XShapeQueryExtents(d,at,&bounding,&x,&y,&width,&height,&clipped,&x,&y,&width,&height)==0 ||
+               bounding!=0 || clipped!=0 { return false }
         }
         if !found { return false }
         if parent==l.window { return true }
@@ -189,15 +190,20 @@ fn noteClaim(layers:*Stack,w:Xid) -> bool {
 // Something changed in w, which is a frame or lies in one.
 fn noteInside(layers:*Stack,w:Xid) -> bool {
     if layerOf(layers,w)>=0 { return noteClaim(layers,w) }
+    return noteWrappers(layers)
+}
+// fillsFrame subscribes to each ancestor. A shape on a root child needs
+// a new picture, but an intermediate wrapper can change the proof without
+// changing that picture. Recheck all watched frames if its owner is unclear.
+fn noteInnerShape(layers:*Stack,w:Xid) -> bool {
+    if layerOf(layers,w)>=0 { return false }
+    return noteClaim(layers,w) || noteWrappers(layers)
+}
+fn noteWrappers(layers:*Stack) -> bool {
     var any = false
     for i in 0..layers.len {
         let l = &layers.data[i]
         if l.minded && !l.ghost { l.pendingSolid = true; any = true }
     }
     return any
-}
-// Whether w is a program inside one of the windows here.
-fn isInside(layers:*const Stack,w:Xid) -> bool {
-    for i in 0..layers.len { if layers.data[i].minded && layers.data[i].client==w && layers.data[i].window!=w { return true } }
-    return false
 }

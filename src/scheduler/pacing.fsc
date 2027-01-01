@@ -543,6 +543,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var filled = false
     var wakeNs:i64 = 0
     var structural = true
+    var verify = false
     var resized = true
     var pacer:OutputPacer
     defer discardFrames(d,&pacer)
@@ -600,7 +601,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         var lost = false
         var other = false
         var outputs = false
-        var uncertainTree = structural
+        var uncertainTree = structural && !verify
         while batch<256 && XPending(d)>0 {
             var e:Event
             XNextEvent(d,&e)
@@ -643,8 +644,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             } else if ((e.kind>=16 && e.kind<=22) || e.kind==26) && e.window!=root {
                 // Inside a frame, see scene/solid.fsc.
                 if noteInside(&layers,e.window) { incremental = true }
-            } else if e.kind==shapeBase && shapeOpcode>0 && isInside(&layers,e.window) {
-                if noteClaim(&layers,e.window) { incremental = true }
+            } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32!=2 && noteInnerShape(&layers,e.window) {
+                incremental = true
             } else if e.kind==shapeBase && shapeOpcode>0 && e.detail as i32==0 { // ShapeBounding
                 e.detail = e.window
                 invalidate(&layers,&e)
@@ -718,7 +719,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // What is open already does not appear: at a start it only gets
             // another painter, and must not let through what is below.
             dirty.screen = target.bounds
-            var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded ||
+            var revision = Revision { fx:p.fx,verify:verify,whole:uncertainTree || everything || outputs || reloaded ||
                 otherwise || other || past.busy || frames==0 }
             let failed = errors+staleWindows
             if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx),&revision) { return 1 }
@@ -731,6 +732,9 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // Force a fresh tree on the next turn. Events stay in order.
             structural = sceneNews(d,base,root,past.floor)
             if errors+staleWindows!=failed { revision.whole = true }
+            // DestroyNotify can trail an unmap that already removed the
+            // window. Only a clean, identical second import can skip repair.
+            verify = structural && !revision.whole
             repairRevision(d,&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
@@ -742,7 +746,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
            look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
             var repaired:Rect
-            if comeBack(d,&target,&past,&layers,p.fx,everything || outputs || reloaded,&repaired) { structural = true }
+            guardBackdrops(d,&layers,target.bounds)
+            if comeBack(d,&target,&past,&layers,p.fx,everything || outputs || reloaded,&repaired) { structural = true; verify = false }
             noteClosed(&past,nowNs)
             if !structural { look(d,&past,&layers,&atoms,p.fx,false,nowNs) }
             // The handoff has its own repair. Preserve unrelated damage
@@ -755,7 +760,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         // Send all visible snapshots together, even for an output that is
         // still busy. Exact replies go through the normal per-output queues.
-        requestDamage(d,&layers,&dirty,parts)
+        let fetching = requestDamage(d,&layers,&dirty,parts)
+        if fetching && blurEnabled(p.fx) && (dirty.len>0 || pacerHasPending(&pacer)) { guardBackdrops(d,&layers,target.bounds) }
         if frames==0 {
             // Announce readiness only after the whole initial scene is valid.
             if activeBackend==1 { paintGlx(d,&glxTarget,&layers,p.fx,&dirty) }
@@ -794,6 +800,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if past.waiting==0 { wakeNs = 0 continue }
         let due = nextDue(&past,&layers,p.fx,nowNs,&wakeNs)
         if due>=0 && !structural {
+            guardBackdrops(d,&layers,target.bounds)
             let went = letThrough(d,&target,&past,&layers,due,p.fx,base)
             if went==Passage.Open { past.waiting -= 1; noteOpened(&past,nowNs) }
             else if went==Passage.Changed {
