@@ -29,7 +29,7 @@ another compositor may still be running.
 
 ## Build and try it
 
-Use GNU Make and FicshScript 26.3.4.1. If necessary, set `FICSHC` to the
+Use GNU Make and FicshScript 26.3.4.2. If necessary, set `FICSHC` to the
 compiler executable. Install Xlib, Xlib-XCB, XCB, Xext, Xrender, Xdamage,
 Xcomposite, Xfixes, Xrandr and OpenGL client libraries.
 
