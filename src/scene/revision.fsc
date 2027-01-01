@@ -9,11 +9,13 @@ import control.profile
 import render.behind
 
 struct Changed { window:Xid, before:i64, old:Rect }
-struct Revision { whole:bool, previous:i64, items:[MAX_REPAIRS]Changed, count:i64, fx:Effects }
+struct Revision { whole:bool, verify:bool, previous:i64, items:[MAX_REPAIRS]Changed, count:i64, fx:Effects }
 
 fn changedWindow(v:*Revision,w:Xid,index:i64,old:*const Layer) {
     if v.whole { return }
-    if v.count==MAX_REPAIRS { v.whole = true return }
+    // A second import after news during the first may only prove the
+    // scene unchanged. Any difference still needs the whole repair.
+    if v.verify || v.count==MAX_REPAIRS { v.whole = true return }
     let item = &v.items[v.count]
     v.count += 1
     item.window = w
@@ -27,8 +29,7 @@ fn matchWindow(v:*Revision,w:Xid,index:i64,old:*const Layer,r:Rect,reused:bool) 
     if v.whole { return }
     if index>=0 && index+1>v.previous {
         v.previous = index+1
-        if reused && sameRect(old.home,r) && !old.pendingStyle && !old.pendingGlass &&
-           !old.pendingBlur && !old.pendingAlpha && !old.pendingSolid && !valid(old.destination) { return }
+        if reused && sameRect(old.home,r) && !pendingAppearance(old) && !valid(old.destination) { return }
     }
     changedWindow(v,w,index,old)
 }

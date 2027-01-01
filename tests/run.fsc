@@ -273,6 +273,43 @@ fn checkDamageBatch() -> bool {
 }
 struct Patch { reply:RegionReply, rect:Rectangle }
 
+// A snapshot over the repair budget may use only plausible pixmap-local
+// extents. A paint while the answer is pending still invalidates its inputs.
+fn checkDamageExtents() -> bool {
+    let screen = Rect { right:640,bottom:480 }
+    let bounds = Rect { x:20,y:30,right:320,bottom:230 }
+    var layers = Stack { len:2 }
+    let source = &layers.data[0]
+    *source = Layer { bounds:bounds,wide:300,high:200,fetching:true }
+    defer dropBackdrops(null)
+    backdrops[0] = Backdrop { window:9,layer:1,inputs:Rect { x:200,y:100,right:280,bottom:180 },quiet:1 }
+    backdrops[1] = Backdrop { window:10,layer:1,inputs:Rect { x:400,y:100,right:480,bottom:180 },quiet:1 }
+    guardBackdrops(null,&layers,screen)
+    if backdrops[0].window!=0 || backdrops[1].window!=10 { return false }
+    var reply = RegionReply { length:(2*(MAX_REPAIRS+1)) as u32 }
+    let box = &reply.rest[0] as *Rectangle
+    var good = Repairs { screen:screen }
+    *box = Rectangle { x:15,y:40,width:17,height:15 }
+    finishDamage(null,&layers,0,&good,&reply)
+    if good.len!=1 || !sameRect(good.items[0],Rect { x:35,y:70,right:52,bottom:85 }) { return false }
+    for i in 0..6 {
+        *box = Rectangle { x:15,y:40,width:17,height:15 }
+        match i {
+            0 => { box.x = -1 }
+            1 => { box.width = 286 }
+            2 => { box.height = 161 }
+            3 => { box.width = 1 }
+            4 => { source.wide = 301 }
+            _ => { source.wide = 300; reply.length += 1 }
+        }
+        var p = Repairs { screen:screen }
+        let before = fallbacks
+        finishDamage(null,&layers,0,&p,&reply)
+        if fallbacks!=before+1 || p.len!=1 || !sameRect(p.items[0],bounds) { return false }
+    }
+    return true
+}
+
 fn checkSeam() -> bool {
     let all = Rect { right:640,bottom:480 }
     var layers = Stack { len:3 }
@@ -290,7 +327,7 @@ fn checkSeam() -> bool {
     drawsStyles = true
     defer { drawsStyles = false }
     let tile = *right
-    for i in 0..7 {
+    for i in 0..12 {
         *right = tile
         match i {
             0 => { right.bounds.x += 1 }
@@ -299,6 +336,11 @@ fn checkSeam() -> bool {
             3 => { right.blurCount = 1 }
             4 => { right.shaped = true }
             5 => { right.wide = 300; right.high = 480 }
+            6 => { right.pendingSolid = true }
+            7 => { right.pendingAlpha = true }
+            8 => { right.pendingBlur = true }
+            9 => { right.pendingStyle = true }
+            10 => { right.pendingGlass = true }
             _ => { right.styled = true; right.style.radius = 4 }
         }
         if !sameRect(damagedPart(&layers,0,all),all) { return false }
@@ -378,6 +420,16 @@ fn checkRevision() -> bool {
     matchWindow(&same,7,0,l,old,true)
     repairRevision(null,&same,&layers,&p)
     if p.len!=0 { return false }
+    // Only a clean recheck is free. A change discovered by the extra
+    // import still gets the full repair, even for a tiny new layer.
+    var verify = Revision { verify:true }
+    matchWindow(&verify,7,0,l,old,true)
+    repairRevision(null,&verify,&layers,&p)
+    if p.len!=0 { return false }
+    matchWindow(&verify,8,-1,null,old,false)
+    repairRevision(null,&verify,&layers,&p)
+    if p.len!=1 || !sameRect(p.items[0],screen) { return false }
+    p = Repairs { screen:screen }
     let patch = Rect { x:400,y:400,right:401,bottom:401 }
     add(&p,patch)
     var resized:Revision
@@ -468,6 +520,42 @@ fn checkRepairs(damaged:bool) -> bool {
     if !found[0] || !found[1] || !found[2] { return false }
     if damaged { return area as i64==2*240*200+4*8 }
     return area as i64==241*200+4*8
+}
+
+// Either exposed shadow, a cover that is itself changing or a blur
+// between the two layers prevents suppression of the move.
+fn checkMoveCover() -> bool {
+    let fx = Effects { version:2,shadow:10,shadow_alpha:77,blur:4 }
+    let screen = Rect { right:640,bottom:480 }
+    let old = Rect { x:80,y:100,right:140,bottom:160 }
+    let next = Rect { x:220,y:100,right:280,bottom:160 }
+    let solid = Layer { picture:9,rectangularRGB:true,alpha:65535,animAlpha:65535,glass:65535 }
+    var layers = Stack { len:3 }
+    drawsStyles = true
+    defer { drawsStyles = false }
+    for i in 0..6 {
+        let source = &layers.data[0]
+        let cover = &layers.data[2]
+        *source = solid
+        source.bounds = old
+        source.destination = next
+        layers.data[1] = Layer {}
+        *cover = solid
+        cover.bounds = Rect { x:49,y:50,right:311,bottom:200 }
+        match i {
+            1 => { cover.bounds.x += 1 }
+            2 => { cover.bounds.right -= 1 }
+            3 => { cover.destination = Rect { x:350,right:600,bottom:200 } }
+            4 => { cover.pendingSolid = true }
+            5 => { layers.data[1].blurCount = 1 }
+        }
+        var p = Repairs { screen:screen }
+        let before = hidden
+        applyChanges(null,&layers,0,0,0,0,&p,fx)
+        if !sameRect(source.bounds,next) || !sameRect(source.home,next) || valid(source.destination) { return false }
+        if (p.len==0)!=(i==0) || (hidden>before)!=(i==0) { return false }
+    }
+    return true
 }
 
 // What a moved window leaves behind belongs to its new place. Far parts and
@@ -1506,6 +1594,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkShadeCache() { io_println("shadow cache regression") return 1 }
     if !checkSwaps() { io_println("GLX repair history regression") return 1 }
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
+    if !checkDamageExtents() { io_println("damage extents regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkAnimationOutput() { io_println("animation output regression") return 1 }
     if !checkStepClock() { io_println("animation phase regression") return 1 }
@@ -1514,6 +1603,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkResizePlan() { io_println("resize import regression") return 1 }
     if !checkCrowd() { io_println("crowded screen regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
+    if !checkMoveCover() { io_println("hidden move regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
     if !checkPanel() { io_println("panel repair regression") return 1 }
     if !checkAbove() { io_println("small windows above regression") return 1 }

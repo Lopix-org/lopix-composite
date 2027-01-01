@@ -8,6 +8,7 @@ import std.io
 import std.os
 
 extern "libX11.so.6" fn XClearWindow(d:Display,w:Xid) -> i32
+extern "libX11.so.6" fn XClearArea(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,expose:i32) -> i32
 extern "libX11.so.6" fn XSetWindowBackground(d:Display,w:Xid,pixel:u64) -> i32
 
 struct Visual32 { visual:*u8, id:Xid, screen:i32, depth:i32, kind:i32, masks:[3]u64, size:i32, bits:i32 }
@@ -685,6 +686,43 @@ fn solidClaims(d:Display) -> bool {
     return stop()
 }
 
+// The client's claim depends on the shape of every wrapper up to its
+// frame. Removing the middle of the wrapper must also close the opening.
+fn wrapperShape(d:Display) -> bool {
+    let below = solid(d,0,0,640,480,PLAIN_ROSE)
+    one(d,below,"_NET_WM_BYPASS_COMPOSITOR",2)
+    let frame = deep(d,XRootWindow(d,0),0,0,640,480,0,1)
+    let wrapper = deep(d,frame,0,0,640,480,0,0)
+    let client = deep(d,wrapper,0,0,640,480,0xff405060,0)
+    state(d,client,1)
+    says(d,client,[0u64,0,640,480][..])
+    for w in [client,wrapper,frame] { XMapWindow(d,w) }
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) || !goesPast(d,1,client,"nested claim") { return false }
+    var hole = Rectangle { x:300,y:200,width:80,height:80 }
+    XShapeCombineRectangles(d,wrapper,0,0,0,&hole,1,3,0)
+    XClearWindow(d,frame)
+    if !returns(d,1,"a hole in the wrapper") { return false }
+    recolor(d,below,PLAIN_LIME)
+    if !idle(d) || !after(d,50) || !place32(320,240,PLAIN_LIME,"inside the hole") ||
+       !place32(299,240,0x405060,"beside the hole") { return false }
+    for i in 0..W*H { firstTime[i] = shot[i] }
+    if !stop() || !start(d,NONE[..],"xrender",true) || !drawn(d) { return false }
+    for i in 0..W*H { if firstTime[i]!=shot[i] { return timedFail("wrapper differs from fresh composition") } }
+    XShapeCombineMask(d,wrapper,0,0,0,0,0)
+    XClearWindow(d,client)
+    if !goesPast(d,1,client,"wrapper restored") { return false }
+    XShapeCombineRectangles(d,wrapper,1,0,0,&hole,1,3,0)
+    if !returns(d,1,"clipped wrapper") { return false }
+    XShapeCombineMask(d,wrapper,1,0,0,0,0)
+    XClearWindow(d,client)
+    if !goesPast(d,2,client,"wrapper clip restored") { return false }
+    XDestroyWindow(d,frame)
+    XDestroyWindow(d,below)
+    XSync(d,0)
+    return stop()
+}
+
 // What moves and fades above a large window with round corners, while that draws.
 // The same moments three times: put together as a whole, because an invisible
 // window lies over all, then with a solid window, then with one that says so.
@@ -752,10 +790,29 @@ fn sameWhileMoving(d:Display) -> bool {
 
 extern "libX11.so.6" fn XRaiseWindow(d:Display,w:Xid) -> i32
 
+// Queue the unmap as the last event of a 256-event batch. The following
+// destroy will already be waiting when the compositor imports the tree.
+fn splitDestroy(d:Display,w:Xid) -> bool {
+    let root = XRootWindow(d,0)
+    let atom = XInternAtom(d,"_LOPIX_TEST_BATCH",0)
+    if cm<=0 || kill(cm,19)!=0 { return false }
+    defer kill(cm,18)
+    var status:i32
+    if waitpid(cm,&status,2)!=cm || (status&255)!=127 { return false }
+    for i in 0..255 {
+        var n = i as u64
+        XChangeProperty(d,root,atom,6,32,0,&n,1)
+    }
+    XUnmapWindow(d,w)
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return true
+}
+
 // The old two-blur context could miss the bottom input to the third
 // blur. Warm the cache first, then move and remove a source below all
 // three. Each local result must match a freshly rendered desktop.
-fn glassChain(d:Display) -> bool {
+fn glassChain(d:Display,split:bool) -> bool {
     let rules = "v2 backdrop=slate blur=4\n"[..]
     let source = solid(d,151,130,48,91,PLAIN_LIME)
     var panels:[3]Xid
@@ -772,15 +829,86 @@ fn glassChain(d:Display) -> bool {
         for i in 0..4 { XClearWindow(d,panels[2]) if !idle(d) || !later(d,50) { return false } }
         if value(" blur_kept=")<1 { return timedFail("no warm glass") }
         let before = value(" pixels=")
+        let rebuilds = value(" rebuilds=")
         if turn==0 { XMoveResizeWindow(d,source,205,144,36,72) }
+        else if split { if !splitDestroy(d,source) { return timedFail("queue split destroy") } }
         else { XDestroyWindow(d,source) }
         if !idle(d) || !later(d,50) || !after(d,50) { return false }
+        if turn==1 && split && value(" rebuilds=")-rebuilds<2 { return timedFail("no second import") }
         if value(" pixels=")-before>=W*H { return timedFail("unrelated pixels below three blurs") }
         for j in 0..W*H { firstTime[j] = shot[j] }
         if !stop() || !start(d,rules,"xrender",true) || !drawn(d) { return false }
         for j in 0..W*H { if firstTime[j]!=shot[j] { return timedFail("stale glass after structural repair") } }
     }
     for w in panels { XDestroyWindow(d,w) }
+    XSync(d,0)
+    return stop()
+}
+
+// Both sides of the repair limit, on a backing that extends under a
+// distant glass panel. A subsequent panel redraw must still use its cache.
+fn sparseMarks(d:Display) -> bool {
+    let source = solid(d,0,0,640,480,PLAIN_ROSE)
+    let panel = solid(d,420,310,160,110,0x101020)
+    var area = [0u64,0,160,110]
+    put(d,panel,"_LOPIX_BLUR_REGION_V1",6,&area[0],4)
+    one(d,panel,"_LOPIX_GLASS_V1",48)
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,"v2 backdrop=slate blur=4\n"[..],"xrender",true) { return false }
+    for i in 0..4 { XClearWindow(d,panel) if !idle(d) || !later(d,50) { return false } }
+    let ops = value(" blur_ops=")
+    if ops<=0 || value(" blur_kept=")<1 { return timedFail("cold panel") }
+    for count in [64i32,65] {
+        let before = value(" pixels=")
+        let kept = value(" blur_kept=")
+        let y = 10+(count-64)*30
+        XGrabServer(d)
+        XSetWindowBackground(d,source,PLAIN_LIME)
+        for i in 0..(count as i64) { XClearArea(d,source,10+2*(i as i32%9),y+2*(i as i32/9),1,1,0) }
+        XUngrabServer(d)
+        if !idle(d) || !after(d,50) { return false }
+        let cost = value(" pixels=")-before
+        if cost<count as i64 || cost>17*15 || value(" fallback=")!=0 || value(" blur_ops=")!=ops {
+            io_print_i64(count as i64) io_print(" marks, pixels=") io_print_i64(cost) io_print(". ")
+            return timedFail("oversized sparse damage")
+        }
+        for i in 0..(count as i64) {
+            if !place32(10+2*(i%9),y as i64+2*(i/9),PLAIN_LIME,"missing mark") { return false }
+        }
+        if !place32(11,y as i64,PLAIN_ROSE,"between marks") { return false }
+        XClearWindow(d,panel)
+        if !idle(d) || !later(d,50) || value(" blur_kept=")<=kept || value(" blur_ops=")!=ops {
+            return timedFail("distant marks discarded the panel blur")
+        }
+    }
+    let before = px(450,340)
+    XClearArea(d,source,430,320,40,40,0)
+    if !idle(d) || !after(d,50) || px(450,340)==before || value(" blur_ops=")<=ops { return timedFail("stale panel blur") }
+    XDestroyWindow(d,panel)
+    XDestroyWindow(d,source)
+    XSync(d,0)
+    return stop()
+}
+
+fn hiddenMoves(d:Display) -> bool {
+    let source = solid(d,120,130,48,50,PLAIN_ROSE)
+    let cover = solid(d,50,50,500,350,0x405060)
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,OFF[..],"xrender",true) || !later(d,100) || !later(d,100) { return false }
+    let frames = value("frames=")
+    let pixels = value(" pixels=")
+    let moves = value(" moves=")
+    for i in 1..9 {
+        XMoveWindow(d,source,120+30*i as i32,130)
+        if !idle(d) || !later(d,50) { return false }
+    }
+    recolor(d,source,PLAIN_LIME)
+    if !idle(d) || !later(d,50) || value(" moves=")-moves!=8 ||
+       value("frames=")!=frames || value(" pixels=")!=pixels { return timedFail("a hidden move presented") }
+    XDestroyWindow(d,cover)
+    if !idle(d) || !after(d,50) || !place32(380,150,PLAIN_LIME,"last hidden position") ||
+       !place32(140,150,BACK,"first hidden position") { return false }
+    XDestroyWindow(d,source)
     XSync(d,0)
     return stop()
 }
@@ -930,7 +1058,8 @@ fn moments(heads:bool,lopix:bool) -> bool {
     output = "screen"
     if lopix { output = "Lopix-0" }
     if !localResize(d) || !resizeReadiness(d) || !manyDepartures(d,40) || !manyDepartures(d,72) { return false }
-    if !churning(d) || !glassChain(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
+    if !churning(d) || !glassChain(d,false) || !glassChain(d,true) || !sparseMarks(d) || !hiddenMoves(d) ||
+       !wrapperShape(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
        !bypassHints(d) || !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }
     io_println("timed passed: a late last step, a new rate, old waits, a start, a new size, a veto,\n  solid regions, round corners below movements and a small stack")
