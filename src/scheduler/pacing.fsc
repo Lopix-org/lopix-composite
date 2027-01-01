@@ -491,6 +491,20 @@ fn stepTimes() -> StepTimes {
     return StepTimes { median:v[n/2],slowest:v[n-1] }
 }
 
+fn startXrender(d:Display,root:Xid,overlay:Xid,out:*Publisher,past:*Through) {
+    activeBackend = 0
+    drawsStyles = true
+    publishStyles(d,out)
+    past.able = canLetGo(d,out.owner)
+    if past.able {
+        past.floor = helper(d,root)
+        // Like every child of the root it is redirected, but this one is to be seen.
+        XCompositeUnredirectWindow(d,past.floor,1)
+        past.lid = helper(d,overlay)
+        past.busy = othersIn(d,overlay,past.lid)
+    }
+}
+
 fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i32,out:*Publisher,p:*Profile) -> i64 {
     var fds:[2]PollFd
     fds[0] = PollFd { fd:XConnectionNumber(d),events:1 }
@@ -514,6 +528,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     var glxTarget:GlxTarget
     defer releaseGlx(d,&glxTarget,&layers)
     activeBackend = 0
+    glxFailed = false
     if backendReq==1 || backendReq==2 {
         if initGlx(d,overlay,backdrop(p.id),&glxTarget) {
             activeBackend = 1
@@ -525,20 +540,12 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
     }
     drawsStyles = activeBackend==0
-    if drawsStyles { publishStyles(d,out) }
-    // Only what is copied anyway can be let through.
-    var past = Through { able:activeBackend==0 && canLetGo(d,out.owner) }
+    var past:Through
+    if drawsStyles { startXrender(d,root,overlay,out,&past) }
     defer releaseFloor(d,&past)
     let atoms = askAtoms(d,plainAtom)
     var m:Moves
     readMoves(d,root,&m)
-    if past.able {
-        past.floor = helper(d,root)
-        // Like every child of the root it is redirected, but this one is to be seen.
-        XCompositeUnredirectWindow(d,past.floor,1)
-        past.lid = helper(d,overlay)
-        past.busy = othersIn(d,overlay,past.lid)
-    }
     // Whether a window fills an output, and when the next one may go.
     var filled = false
     var wakeNs:i64 = 0
@@ -560,7 +567,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     loop {
         var timeout:i64 = -1
         var dirty = Repairs { screen:target.bounds }
-        if structural || XPending(d)>0 || replyReady(d,&pacer,&layers,&dirty) { timeout = 0 }
+        if structural || XPending(d)>0 || (activeBackend==1 && glxFailed) || replyReady(d,&pacer,&layers,&dirty) { timeout = 0 }
         else { timeout = nextWake(&pacer,&layers,clockNs(),wakeNs) }
         var wait = Wait { seconds:timeout/1000000000,nanos:timeout%1000000000 }
         var limit = &wait
@@ -671,6 +678,16 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             }
         }
         if lost { break }
+        if activeBackend==1 && (glxFailed || (resized && !resizeGlx(d,overlay,&glxTarget))) {
+            if backendReq!=2 { io_println("GLX drawable failed") return 1 }
+            io_println("glx drawable failed, falling back to xrender")
+            releaseGlx(d,&glxTarget,&layers)
+            startXrender(d,root,overlay,out,&past)
+            // Recreate the target and read the entire scene, including style
+            // and glass state. Damage queued for the old back buffer expires.
+            resized = true
+            structural = true
+        }
         // A frame reply or another client's damage must not keep moving
         // the animation deadline or invalidating blur caches between steps.
         let changed = structural || incremental || resized || reloaded ||
@@ -679,7 +696,6 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if resized || reloaded { dropBackdrops(d) }
         if resized {
             if activeBackend==1 {
-                if !resizeGlx(d,overlay,&glxTarget) { return 1 }
                 target.bounds = glxTarget.bounds
             } else {
                 if !resize(d,overlay,&target) { return 1 }
@@ -758,10 +774,13 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         requestDamage(d,&layers,&dirty,parts)
         if frames==0 {
             // Announce readiness only after the whole initial scene is valid.
-            if activeBackend==1 { paintGlx(d,&glxTarget,&layers,p.fx,&dirty) }
+            if activeBackend==1 {
+                if !paintGlx(d,&glxTarget,&layers,p.fx,&dirty) { glxFailed = true }
+            }
             else { paint(d,&target,&layers,target.bounds,p.fx) }
             XSync(d,0)
             if errors!=0 { return 1 }
+            if activeBackend==1 && glxFailed { continue }
             pacerMarkPresented(&pacer,target.bounds,nowNs)
             frames += 1
             io_println("ready")
@@ -782,7 +801,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                     add(&ready,blurDamage(&layers,due.items[i],target.bounds,p.fx))
                 }
                 let t0 = os_clock_ns()
-                paintGlx(d,&glxTarget,&layers,p.fx,&ready)
+                if !paintGlx(d,&glxTarget,&layers,p.fx,&ready) { glxFailed = true continue }
                 if steps { noteStep(os_clock_ns()-t0) }
                 frames += 1
             }

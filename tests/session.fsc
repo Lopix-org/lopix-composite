@@ -1055,7 +1055,19 @@ fn retainedBuffer() -> bool {
     XSync(d,0)
     var full = damage.Repairs { screen:t.bounds }
     damage.add(&full,t.bounds)
-    glx.drawGlxAreas(d,&t,&layers,fx,&full)
+    // Reject a missing matching config before binding either texture format.
+    let before = glx.glxBinds
+    let rgb = t.rgbCfg
+    let rgba = t.rgbaCfg
+    t.rgbCfg = null
+    if glx.drawGlxAreas(d,&t,&layers,fx,&full)>=0 { return false }
+    t.rgbCfg = rgb
+    layers.data[0].hasAlpha = true
+    t.rgbaCfg = null
+    if glx.drawGlxAreas(d,&t,&layers,fx,&full)>=0 || glx.glxBinds!=before { return false }
+    t.rgbaCfg = rgba
+    layers.data[0].hasAlpha = false
+    if glx.drawGlxAreas(d,&t,&layers,fx,&full)<0 { return false }
     color = Color { red:65535,alpha:65535 }
     XRenderFillRectangle(d,1,pic,&color,37,21,9,12)
     XRenderFillRectangle(d,1,pic,&color,109,71,6,7)

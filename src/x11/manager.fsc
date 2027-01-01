@@ -4,12 +4,17 @@ import x11.api
 import std.io
 
 var errors:i64 = 0
+// GLX replies arrive asynchronously. Only GLX errors allow an automatic
+// backend switch. Other errors must keep their normal handling.
+var glxOpcode:i32 = -1
+var glxFailed:bool = false
 var staleDamage:i64 = 0
 var damageError:i32 = -1
 // Set while canLetGo asks what the server can do.
 var probing:bool = false
 var refused:bool = false
 fn recordError(d:Display,e:*Error) -> i32 {
+    if e.request as i32==glxOpcode { glxFailed = true return 0 }
     if probing { refused = true return 0 }
     if importing!=0 && e.resource==importing && e.serial>=firstRequest {
         // Only requests against this root child during its synchronous import.

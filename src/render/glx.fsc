@@ -1,4 +1,5 @@
 import x11.api
+import x11.manager
 import control.profile
 import scene.stack
 import scene.damage
@@ -66,6 +67,9 @@ type GlxContext = *u8
 type BindTexFn = extern fn(Display, Xid, i32, *const i32)
 type ReleaseTexFn = extern fn(Display, Xid, i32)
 
+// Leading fields of the Xlib XVisualInfo returned for a framebuffer config.
+struct ConfigVisual { visual:*u8, id:Xid, screen:i32, depth:i32 }
+extern "libGL.so.1" fn glXGetVisualFromFBConfig(d:Display, cfg:FBConfig) -> *ConfigVisual
 extern "libGL.so.1" fn glXQueryExtension(d:Display, err:*i32, ev:*i32) -> i32
 extern "libGL.so.1" fn glXQueryExtensionsString(d:Display, screen:i32) -> *const u8
 extern "libGL.so.1" fn glXChooseFBConfig(d:Display, screen:i32, attribs:*const i32, nelem:*i32) -> *FBConfig
@@ -80,6 +84,7 @@ extern "libGL.so.1" fn glXQueryDrawable(d:Display,win:Xid,attribute:i32,value:*u
 extern "libGL.so.1" fn glScissor(x:i32,y:i32,w:i32,h:i32)
 extern "libGL.so.1" fn glXSwapBuffers(d:Display, draw:Xid)
 extern "libGL.so.1" fn glXWaitX()
+extern "libGL.so.1" fn glFlush()
 extern "libGL.so.1" fn glXGetProcAddressARB(name:*const u8) -> *u8
 
 extern "libGL.so.1" fn glViewport(x:i32, y:i32, w:i32, h:i32)
@@ -152,7 +157,7 @@ fn findOverlayConfig(d:Display, screen:i32, vid:u64) -> FBConfig {
             return list[i]
         }
     }
-    return list[0]
+    return null
 }
 
 fn findPixmapConfig(d:Display, screen:i32, wantAlpha:bool, wantVid:u64, yInv:*bool) -> FBConfig {
@@ -185,8 +190,16 @@ fn findPixmapConfig(d:Display, screen:i32, wantAlpha:bool, wantVid:u64, yInv:*bo
     for i in 0..(n as i64) {
         var cvid:i32 = 0
         if glXGetFBConfigAttrib(d, list[i], GLX_VISUAL_ID, &cvid)!=0 { continue }
-        if wantVid!=0 && (cvid as u64)==wantVid { chosen = list[i] break }
-        if chosen==null && cvid!=0 { chosen = list[i] }
+        if cvid==0 { continue }
+        // The buffer can have eight padding bits on a depth-24 visual.
+        // Match the X pixmap depth before choosing its texture format.
+        let info = glXGetVisualFromFBConfig(d,list[i])
+        if info==null { continue }
+        let depth = info.depth
+        XFree(info as *u8)
+        if depth!=bufSize { continue }
+        if wantVid==0 || (cvid as u64)==wantVid { chosen = list[i] break }
+        if chosen==null { chosen = list[i] }
     }
     if chosen==null { return null }
     var inv:i32 = 0
@@ -217,6 +230,7 @@ fn initGlx(d:Display, overlay:Xid, backdrop:Color, t:*GlxTarget) -> bool {
     *t = GlxTarget { backdrop: backdrop }
     var errBase:i32 = 0
     var evBase:i32 = 0
+    if XQueryExtension(d,"GLX",&glxOpcode,&evBase,&errBase)==0 { return false }
     if glXQueryExtension(d, &errBase, &evBase)==0 { return false }
     let screen = XDefaultScreen(d)
     let exts = glXQueryExtensionsString(d, screen)
@@ -233,7 +247,7 @@ fn initGlx(d:Display, overlay:Xid, backdrop:Color, t:*GlxTarget) -> bool {
     var rgbaY = false
     let rgbCfg = findPixmapConfig(d, screen, false, vid, &rgbY)
     let rgbaCfg = findPixmapConfig(d, screen, true, 0, &rgbaY)
-    if rgbCfg==null && rgbaCfg==null { return false }
+    if rgbCfg==null || rgbaCfg==null { return false }
     let ctx = glXCreateNewContext(d, winCfg, GLX_RGBA_TYPE, null, 1)
     if ctx==null { return false }
     let gwin = glXCreateWindow(d, winCfg, overlay, null)
@@ -347,16 +361,12 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapp
     var cfg = t.rgbCfg
     var texFmt = GLX_TEXTURE_FORMAT_RGB_EXT
     var yInv = t.rgbYInv
-    if layer.hasAlpha && t.rgbaCfg!=null {
-        cfg = t.rgbaCfg
-        texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
-        yInv = t.rgbaYInv
-    } else if cfg==null {
+    if layer.hasAlpha {
         cfg = t.rgbaCfg
         texFmt = GLX_TEXTURE_FORMAT_RGBA_EXT
         yInv = t.rgbaYInv
     }
-    if cfg==null { return 0 }
+    if cfg==null { return -1 }
 
     let ti0 = os_clock_ns()
     var pixAttribs:[5]i32 = [
@@ -366,7 +376,7 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapp
     ]
     if wrapper[0]==0 {
         wrapper[0] = glXCreatePixmap(d, cfg, pixmap, &pixAttribs[0])
-        if wrapper[0]==0 { return 0 }
+        if wrapper[0]==0 { return -1 }
         glxCreated += 1
     }
     // Bind anew even for a retained wrapper. The underlying pixmap may
@@ -409,6 +419,9 @@ fn drawGlxPicture(d:Display, t:*GlxTarget, layer:*const Layer, pixmap:Xid, wrapp
             }
         }
     }
+    // Submit the draws that sample this image before releasing it and
+    // reusing the same texture for the next layer. Do not wait for the GPU.
+    glFlush()
     let relFn = t.releaseTex
     relFn(d, glxPix, GLX_FRONT_LEFT_EXT)
     return importNs
@@ -459,17 +472,23 @@ fn glxHidden(layers:*const Stack,start:i64,r:Rect) -> bool {
     return false
 }
 
-fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects,ready:*const Repairs) {
-    if t==null || !t.active { return }
+fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects,ready:*const Repairs) -> bool {
+    if t==null || !t.active || glxFailed { return false }
     let w = t.bounds.right - t.bounds.x
     let h = t.bounds.bottom - t.bounds.y
-    if w<=0 || h<=0 { return }
+    if w<=0 || h<=0 { return false }
     repairs += 1
     let tCopy0 = os_clock_ns()
     var age:u32
     if t.bufferAge { glXQueryDrawable(d,t.win,0x20f4,&age) } // GLX_BACK_BUFFER_AGE_EXT
     let areas = glxAreas(&t.history,ready,age)
+    let created = glxCreated
     let importNs = drawGlxAreas(d,t,layers,fx,&areas)
+    if importNs<0 { return false }
+    // Check a whole batch of newly named drawables together. Retained
+    // pictures need no extra round trip on a normal frame.
+    if created!=glxCreated { XSync(d,0) }
+    if glxFailed { return false }
     let dtCopy = (os_clock_ns() - tCopy0 - importNs) / 1000
     if dtCopy > 0 { glxCopyUs += dtCopy }
     let dtImport = importNs / 1000
@@ -480,6 +499,7 @@ fn paintGlx(d:Display, t:*GlxTarget, layers:*Stack, fx:Effects,ready:*const Repa
     glXSwapBuffers(d, t.win)
     let dtPres = (os_clock_ns() - tPres0) / 1000
     if dtPres > 0 { glxPresentUs += dtPres }
+    return !glxFailed
 }
 
 fn scissor(area:Rect,screen:Rect) {
@@ -543,18 +563,23 @@ fn drawGlxAreas(d:Display,t:*GlxTarget,layers:*Stack,fx:Effects,areas:*const Rep
             }
         }
         if clips.len==0 { continue }
-        if layer.way==Way.Hold {
-            if layer.shot.pixmap!=0 { importNs += drawGlxPicture(d, t, &layer, layer.shot.pixmap, &layers.data[i].shot.glx, ea,&clips) }
-            else { importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea,&clips) }
-            continue
+        var elapsed:i64
+        if layer.way==Way.Hold && layer.shot.pixmap!=0 {
+            elapsed = drawGlxPicture(d,t,&layer,layer.shot.pixmap,&layers.data[i].shot.glx,ea,&clips)
+        } else {
+            elapsed = drawGlxPicture(d,t,&layer,layer.pixmap,&layers.data[i].glx,ea,&clips)
         }
-        importNs += drawGlxPicture(d, t, &layer, layer.pixmap, &layers.data[i].glx, ea,&clips)
+        if elapsed<0 { glDisable(GL_SCISSOR_TEST) return -1 }
+        importNs += elapsed
+        if layer.way==Way.Hold { continue }
         // How it was before, less and less of it.
         let old = times(ea, layer.shotAlpha)
         if layer.moving && layer.shot.pixmap!=0 && old!=0 {
             var before = layer
             before.shaped = false
-            importNs += drawGlxPicture(d, t, &before, layer.shot.pixmap, &layers.data[i].shot.glx, old,&clips)
+            let prior = drawGlxPicture(d,t,&before,layer.shot.pixmap,&layers.data[i].shot.glx,old,&clips)
+            if prior<0 { glDisable(GL_SCISSOR_TEST) return -1 }
+            importNs += prior
         }
     }
     glDisable(GL_SCISSOR_TEST)
