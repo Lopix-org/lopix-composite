@@ -10,7 +10,7 @@ import render.xrender
 import std.os
 
 fn discardFrames(d:Display,p:*const OutputPacer) {
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         let s = &p.slots[i]
         if s.busy { xcb_discard_reply(XGetXCBConnection(d),s.cookie) }
     }
@@ -25,7 +25,7 @@ fn pollFrame(d:Display,s:*OutputSlot) -> bool {
     return true
 }
 fn pollFrames(d:Display,p:*OutputPacer) {
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         let s = &p.slots[i]
         if s.busy { pollFrame(d,s) }
     }
@@ -39,7 +39,7 @@ fn pollFrames(d:Display,p:*OutputPacer) {
 struct NextReply { index:i64, cookie:u32, frame:bool }
 fn oldestReply(p:*const OutputPacer,layers:*const Stack) -> NextReply {
     var first = NextReply { index:-1 }
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         let s = &p.slots[i]
         if s.busy && (first.index<0 || (s.cookie-first.cookie) as i32<0) {
             first = NextReply { index:i,cookie:s.cookie,frame:true }
@@ -66,13 +66,19 @@ struct OutputWork { ready:Repairs, pixels:i64 }
 // Keep deferred repairs in root coordinates, before blur expansion. Even
 // damage from a single spanning window can have two different deadlines.
 fn splitOutputs(p:*OutputPacer,dirty:*const Repairs,jobs:*OutputWork,now:i64) {
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         let s = &p.slots[i]
+        if s.mirror { continue }
         let job = &jobs[i]
         // Keep each backlog local. Repartitioning it on every wake would
         // send damage back and forth between overlapping or mirrored heads.
         s.held.screen = s.bounds
-        for j in 0..dirty.len { add(&s.held,dirty.items[j]) }
+        for j in 0..dirty.len {
+            if i<p.count { add(&s.held,dirty.items[j]) }
+            else {
+                for k in 0..p.gapCount { add(&s.held,clip(dirty.items[j],p.gaps[k])) }
+            }
+        }
         if s.held.len==0 { continue }
         if s.busy || pacerDue(s,now)>now {
             if !s.pending || dirty.len>0 { waitForOutput(s,now) }
@@ -87,12 +93,12 @@ fn splitOutputs(p:*OutputPacer,dirty:*const Repairs,jobs:*OutputWork,now:i64) {
 // Send small repairs first. A busy fullscreen client cannot put a new large
 // batch in front of a ready text update on every iteration.
 fn paintOutputs(d:Display,t:*Target,layers:*Stack,fx:Effects,p:*OutputPacer,dirty:*const Repairs,now:i64,steps:bool) -> bool {
-    var jobs:[MAX_OUTPUTS]OutputWork
+    var jobs:[MAX_QUEUES]OutputWork
     splitOutputs(p,dirty,&jobs[0],now)
     var drew = false
     loop {
         var next:i64 = -1
-        for i in 0..p.count {
+        for i in 0..queueCount(p) {
             if jobs[i].pixels>0 && (next<0 || jobs[i].pixels<jobs[next].pixels) { next = i }
         }
         if next<0 { break }
@@ -106,7 +112,7 @@ fn paintOutputs(d:Display,t:*Target,layers:*Stack,fx:Effects,p:*OutputPacer,dirt
         for i in 0..job.ready.len { add(&ready,blurDamage(layers,job.ready.items[i],t.bounds,fx)) }
         join(&ready,layers,fx)
         for i in 0..ready.len { paint(d,t,layers,ready.items[i],fx) }
-        markOutput(s,now)
+        markGroup(p,next,now)
         s.sent_ns = os_clock_ns()
         s.cookie = markRequests(d)
         s.busy = true
