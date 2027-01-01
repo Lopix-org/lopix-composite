@@ -142,6 +142,189 @@ fn idle(d:Display) -> bool {
     return asks() && asks() && asks() && value(" errors=")==0
 }
 fn later(d:Display,ms:i64) -> bool { return at(nowMs+ms) && idle(d) }
+
+// Stop only this test's compositor. Queue the entire sequence on the server
+// before allowing a single event drain and a frame on the simulated clock.
+fn pauseBatch() -> bool {
+    var status:i32
+    return cm>0 && kill(cm,19)==0 && waitpid(cm,&status,2)==cm && (status&255)==127
+}
+fn finishBatch(d:Display) -> bool {
+    let skipped = value(" paced_skips=")
+    XSync(d,0)
+    if !at(nowMs+50) || kill(cm,18)!=0 || !drawn(d) { return false }
+    // Replies can straddle socket reads even after the round trip above.
+    // Allow a deferred frame its first presentation deadline.
+    return value(" paced_skips=")==skipped || after(d,25)
+}
+
+// In a stack of 128 windows, resize two (one back to its original
+// dimensions), move another and change a property on a fourth. The
+// original named pixmaps must not receive the next damage.
+fn localResize(d:Display) -> bool {
+    let a = solid(d,20,20,160,90,PLAIN_ROSE)
+    let b = solid(d,180,80,60,100,PLAIN_LIME)
+    let moved = solid(d,320,80,45,45,PLAIN_LIME)
+    let faded = solid(d,320,180,45,45,PLAIN_ROSE)
+    var rest:[124]Xid
+    for i in 0..124 { rest[i] = solid(d,500+(i%10) as i32*13,(i/10) as i32*30,8,8,0x103050) }
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,OFF[..],"xrender",true) || !idle(d) || !later(d,100) { return false }
+    let builds = value(" rebuilds=")
+    let queries = value(" child_queries=")
+    let before = value(" pixels=")
+    if !pauseBatch() { return false }
+    XResizeWindow(d,a,190,110)
+    XResizeWindow(d,b,70,120)
+    XMoveResizeWindow(d,a,10,40,230,120)
+    XResizeWindow(d,b,60,100)
+    XMoveWindow(d,moved,400,100)
+    one(d,faded,"_NET_WM_WINDOW_OPACITY",0)
+    recolor(d,a,PLAIN_LIME)
+    recolor(d,b,PLAIN_ROSE)
+    if !finishBatch(d) || !after(d,50) || value(" rebuilds=")!=builds || value(" resize_imports=")!=2 ||
+       value(" child_queries=")!=queries+2 || value(" moves=")!=1 || value(" pixels=")-before>=W*H {
+        return timedFail("resize queried or painted unrelated windows")
+    }
+    if !place32(210,48,PLAIN_LIME,"resized window") || !place32(200,90,PLAIN_ROSE,"original size with new pixels") ||
+       !place32(420,120,PLAIN_LIME,"concurrent move") || !place32(340,200,BACK,"concurrent opacity") { return false }
+    recolor(d,a,PLAIN_ROSE)
+    recolor(d,b,PLAIN_LIME)
+    if !idle(d) || !after(d,50) || value(" stale_damage=")!=0 || !place32(210,48,PLAIN_ROSE,"new watch") ||
+       !place32(200,90,PLAIN_LIME,"replaced watch at original size") { return false }
+    for j in 0..W*H { firstTime[j] = shot[j] }
+    if !stop() || !start(d,OFF[..],"xrender",true) || !drawn(d) { return false }
+    for j in 0..W*H { if firstTime[j]!=shot[j] { return timedFail("local resize differs from fresh composition") } }
+    // Override-redirect can change without another ConfigureNotify.
+    // Discover the mismatch after naming both windows and retire both
+    // staged imports. The tree read must install two working watches.
+    let started = value(" rebuilds=")
+    if !pauseBatch() { return false }
+    XResizeWindow(d,a,235,125)
+    XResizeWindow(d,b,75,115)
+    var attrs:[14]u64
+    attrs[11] = 1
+    XChangeWindowAttributes(d,b,512,&attrs[0])
+    if !finishBatch(d) || value(" rebuilds=")<=started || value(" resize_imports=")!=0 { return timedFail("unchecked resize import") }
+    recolor(d,a,0x123456)
+    recolor(d,b,0x654321)
+    if !idle(d) || !after(d,50) || value(" stale_damage=")!=0 ||
+       !place32(100,70,0x123456,"watch after rollback") || !place32(200,90,0x654321,"changed role after rollback") { return false }
+    // A later restack in the very same batch invalidates the resize plan.
+    let prior = value(" rebuilds=")
+    if !pauseBatch() { return false }
+    XResizeWindow(d,a,240,130)
+    XRaiseWindow(d,a)
+    recolor(d,a,PLAIN_ROSE)
+    if !finishBatch(d) || value(" rebuilds=")<=prior || value(" resize_imports=")!=0 ||
+       !place32(200,90,PLAIN_ROSE,"restack during resize") { return false }
+    for w in rest { XDestroyWindow(d,w) }
+    for w in [a,b,moved,faded] { XDestroyWindow(d,w) }
+    XSync(d,0)
+    return stop()
+}
+
+fn preview(d:Display,w:Xid,x:i32,y:i32,width:u32,height:u32,say:u64) {
+    let owner = XGetSelectionOwner(d,selection(d))
+    var e = Event { kind:33,window:w,detail:XInternAtom(d,"_LOPIX_RESIZING_V1",0) }
+    e.tail[0] = 32
+    e.tail[1] = x as u64
+    e.tail[2] = y as u64
+    e.tail[3] = width as u64
+    e.tail[4] = height as u64
+    e.tail[5] = say
+    XSendEvent(d,owner,0,0,&e)
+}
+
+// No ConfigureNotify or damage accompanies the preview. It alone must
+// bring the left output back, and releasing it must start a fresh dwell.
+fn previewAcrossSeam(d:Display) -> bool {
+    let game = solid(d,0,0,640,480,PLAIN_ROSE)
+    let side = solid(d,680,60,120,120,PLAIN_LIME)
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,NONE[..],"xrender",true) || !idle(d) || !later(d,300) ||
+       !past(1,0,"before the preview") { return false }
+    preview(d,side,600,60,200,120,2)
+    if !after(d,50) || !past(1,1,"the preview crossed the seam") ||
+       !place32(620,100,PLAIN_LIME,"preview over fullscreen") || !place32(590,100,PLAIN_ROSE,"beside the preview") { return false }
+    preview(d,side,600,60,200,120,0)
+    if !after(d,50) || !place32(620,100,PLAIN_ROSE,"released preview") ||
+       !later(d,500) || !past(2,1,"after the preview") { return false }
+    XDestroyWindow(d,side)
+    XDestroyWindow(d,game)
+    XSync(d,0)
+    return stop()
+}
+
+// The old picture belongs only to the outstanding wait. Check the first
+// frame, well before the 1.5 s watchdog, on both paths through import.
+fn resizeReadiness(d:Display) -> bool {
+    let w = solid(d,80,100,220,180,PLAIN_ROSE)
+    state(d,w,1)
+    XSync(d,0)
+    if !at(nowMs+1000) || !start(d,MOVING[..],"xrender",true) || !idle(d) || !later(d,50) || !pauseBatch() { return false }
+    preview(d,w,80,100,320,180,2)
+    XResizeWindow(d,w,320,180)
+    recolor(d,w,PLAIN_LIME)
+    preview(d,w,80,100,320,180,1)
+    if !finishBatch(d) || !place32(150,160,PLAIN_LIME,"ready in the same drain") ||
+       !place32(390,160,PLAIN_LIME,"new edge after readiness") { return false }
+
+    // A second wait spans several drains. The pointer runs ahead of the
+    // configured size and an old completion must not release the picture.
+    if !pauseBatch() { return false }
+    preview(d,w,80,100,340,180,2)
+    XResizeWindow(d,w,340,180)
+    recolor(d,w,PLAIN_ROSE)
+    preview(d,w,80,100,400,180,2)
+    if !finishBatch(d) || !place32(470,160,PLAIN_LIME,"held edge") { return false }
+    preview(d,w,80,100,320,180,1)
+    if !after(d,50) || !place32(150,160,PLAIN_LIME,"old completion") || !place32(470,160,PLAIN_LIME,"old place") { return false }
+    preview(d,w,80,100,400,180,1)
+    if !after(d,50) || !place32(150,160,PLAIN_ROSE,"split readiness") { return false }
+    preview(d,w,80,100,400,180,0)
+    if !after(d,50) || value(" moving=")!=0 || !place32(470,160,BACK,"end of preview") { return false }
+
+    // Interrupt a placement animation, and force a structural import by
+    // mapping another window between the resize and its completion.
+    XResizeWindow(d,w,300,180)
+    if !after(d,100) || value(" moving=")!=1 || !pauseBatch() { return false }
+    preview(d,w,80,100,260,180,2)
+    XResizeWindow(d,w,260,180)
+    recolor(d,w,PLAIN_LIME)
+    let other = solid(d,500,20,20,20,PLAIN_ROSE)
+    preview(d,w,80,100,260,180,1)
+    if !finishBatch(d) || !place32(150,160,PLAIN_LIME,"ready during a full import") || !after(d,200) || !pauseBatch() { return false }
+    preview(d,w,80,100,240,180,2)
+    XResizeWindow(d,w,240,180)
+    recolor(d,w,PLAIN_ROSE)
+    preview(d,w,80,100,240,180,0)
+    if !finishBatch(d) || value(" moving=")!=0 || !place32(150,160,PLAIN_ROSE,"cancelled wait") { return false }
+    XDestroyWindow(d,w)
+    XDestroyWindow(d,other)
+    XSync(d,0)
+    return stop()
+}
+
+// More than the ghost budget, then more than the revision budget.
+// Compare every pixel left by the fades with a fresh composition.
+fn manyDepartures(d:Display,count:i64) -> bool {
+    let stripe = solid(d,0,0,110,H as u32,PLAIN_LIME)
+    var windows:[72]Xid
+    for i in 0..count { windows[i] = solid(d,10+(i%9) as i32*68,10+(i/9) as i32*58,36,32,PLAIN_ROSE) }
+    XSync(d,0)
+    let rules = "v2 backdrop=basic fade_ms=140 move_ms=140\n"[..]
+    if !at(nowMs+1000) || !start(d,rules,"xrender",true) || !after(d,50) || !pauseBatch() { return false }
+    for i in 0..count { XUnmapWindow(d,windows[i]) }
+    if !finishBatch(d) || value(" kept=")!=32 || !after(d,250) || value(" kept=")!=0 { return timedFail("ghost budget") }
+    for j in 0..W*H { firstTime[j] = shot[j] }
+    if !stop() || !start(d,rules,"xrender",true) || !drawn(d) { return false }
+    for j in 0..W*H { if firstTime[j]!=shot[j] { return timedFail("stale pixels after simultaneous unmaps") } }
+    for i in 0..count { XDestroyWindow(d,windows[i]) }
+    XDestroyWindow(d,stripe)
+    XSync(d,0)
+    return stop()
+}
 // So many windows went past the compositor, and so many came back.
 fn past(open:i64,back:i64,what:Arg) -> bool {
     if value(" through=")==open && value(" back=")==back { return true }
@@ -740,12 +923,13 @@ fn moments(heads:bool,lopix:bool) -> bool {
     defer { os_close(clockFd) clockFd = -1 }
     backend = "xrender"
     if heads {
-        if !newPlace(d) || !otherHead(d) || !seamShadow(d) || !besideGame(d) || !typing(d) { return false }
+        if !newPlace(d) || !otherHead(d) || !previewAcrossSeam(d) || !seamShadow(d) || !besideGame(d) || !typing(d) { return false }
         io_println("timed passed for output moves, fullscreen changes and a 60 Hz window beside a 165 Hz game")
         return true
     }
     output = "screen"
     if lopix { output = "Lopix-0" }
+    if !localResize(d) || !resizeReadiness(d) || !manyDepartures(d,40) || !manyDepartures(d,72) { return false }
     if !churning(d) || !glassChain(d) || !wholeSize(d,false) || !wholeSize(d,true) || !newRate(d,lopix) ||
        !oldWait(d) || !lateNews(d) || !thereBefore(d) || !takesBack(d) ||
        !bypassHints(d) || !solidClaims(d) || !sameWhileMoving(d) || !smallStack(d) { return false }

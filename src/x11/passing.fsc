@@ -6,7 +6,7 @@ extern "libX11.so.6" fn XCheckIfEvent(d:Display,e:*Event,predicate:fn(Display,*E
 
 // Inspect without consuming, sorting or putting events back. Damage to
 // an existing picture cannot put a new window above the opening.
-struct News { base:i32, found:bool, root:Xid, floor:Xid }
+struct News { base:i32, found:bool, root:Xid, floor:Xid, onlyDestroy:Xid }
 fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     let news = data as *News
     // Changing the floor for a second output can itself cause Expose.
@@ -14,14 +14,23 @@ fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     if e.synthetic!=0 || e.kind==news.base || e.kind==12 { return 0 }
     let tree = (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26
     if tree && e.detail==news.floor && news.floor!=0 { return 0 }
-    if news.root==0 || (tree && e.window==news.root) { news.found = true }
+    if news.root==0 || (tree && e.window==news.root) {
+        // A late DestroyNotify may be the tail of an UnmapNotify that
+        // has already been imported. Leave mixed batches conservative.
+        if !news.found && e.kind==17 { news.onlyDestroy = e.detail }
+        else { news.onlyDestroy = 0 }
+        news.found = true
+    }
     return 0
 }
-fn sceneNews(d:Display,base:i32,root:Xid,floor:Xid) -> bool {
+fn pendingNews(d:Display,base:i32,root:Xid,floor:Xid) -> News {
     var news = News { base:base,root:root,floor:floor }
     var e:Event
     XCheckIfEvent(d,&e,checkNews,&news as *u8)
-    return news.found
+    return news
+}
+fn sceneNews(d:Display,base:i32,root:Xid,floor:Xid) -> bool {
+    return pendingNews(d,base,root,floor).found
 }
 
 extern "libXcomposite.so.1" fn XCompositeRedirectWindow(d:Display,w:Xid,mode:i32)

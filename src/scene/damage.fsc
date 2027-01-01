@@ -566,16 +566,22 @@ fn repairParts(d:Display,layers:*Stack,i:i64,visible:Rect,p:*Repairs,rects:*cons
 
 // ConfigureNotify.above names the sibling immediately below. If it
 // can't prove the visible order unchanged, query the tree as usual.
-fn queueMove(layers:*Stack,c:*Configure) -> bool {
+fn queueConfigure(layers:*Stack,c:*const Configure,resizing:*bool) -> bool {
     for i in 0..layers.len {
-        let l = layers.data[i]
+        let l = &layers.data[i]
         if l.window!=c.window { continue }
         let b = l.home
-        if c.above!=l.below || (c.overrideRedirect!=0)!=l.override || c.border!=l.border || c.width+2*c.border!=b.right-b.x
-            || c.height+2*c.border!=b.bottom-b.y { return false }
-        let r = Rect { x:c.x,y:c.y,right:c.x+c.width+2*c.border,bottom:c.y+c.height+2*c.border }
-        layers.data[i].destination = r
-        moves += 1
+        if c.above!=l.below || (c.overrideRedirect!=0)!=l.override || c.border!=l.border ||
+           c.width<=0 || c.height<=0 || l.stale || l.reparented || l.ghost { return false }
+        let w = c.width+2*c.border
+        let h = c.height+2*c.border
+        // Even a round trip to the original size replaced the backing.
+        if l.pendingResize || w!=b.right-b.x || h!=b.bottom-b.y {
+            if crowded || l.through || l.picture==0 || l.damage==0 || l.pixmap==0 { return false }
+            l.pendingResize = true
+            *resizing = true
+        } else { moves += 1 }
+        l.destination = Rect { x:c.x,y:c.y,right:c.x+w,bottom:c.y+h }
         return true
     }
     return false

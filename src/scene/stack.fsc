@@ -3,6 +3,7 @@ import x11.manager
 import x11.queries
 import x11.regions
 import x11.imports
+import x11.passing as passing
 import scene.damage
 import scene.revision
 import scene.through
@@ -35,7 +36,7 @@ struct Layer {
     shaped:bool, rectangles:*Rectangle, count:i32, hasAlpha:bool, visualId:u64,
     // Bounds is where it is shown, home where the server has it, wide and high
     // the size of its picture. The rest is its movement, see scene/motion.fsc.
-    home:Rect, before:Rect, wide:i32, high:i32,
+    home:Rect, before:Rect, wide:i32, high:i32, pendingResize:bool,
     // The window manager gave it another size, and its program has not drawn that yet.
     awaited:bool,
     animAlpha:u16, shade:u16, moving:bool, way:i64, change:i64,
@@ -245,6 +246,7 @@ fn sameStyle(a:*const Style,b:*const Style) -> bool {
 
 // Named pixmaps live independently of their windows.
 var importUs:i64 = 0
+var resizeImports:i64 = 0
 fn readBlurRegion(d:Display,w:Xid,atom:Xid,l:*Layer) -> bool {
     var actual:Xid
     var format:i32
@@ -345,7 +347,7 @@ fn leaveOut(c:*void,children:[]const Xid,overlay:Xid,floor:Xid) -> i64 {
 fn planImport(a:*ChildQuery,layers:*const Stack) -> Import {
     if a.prior>=0 {
         let old = &layers.data[a.prior]
-        if !old.stale && old.wide==a.width+2*a.border && old.high==a.height+2*a.border &&
+        if !old.stale && !old.pendingResize && old.wide==a.width+2*a.border && old.high==a.height+2*a.border &&
            old.border==a.border && old.visualId==a.visual && old.override==a.override {
             return Import { readStyle:old.pendingStyle,readGlass:old.pendingGlass }
         }
@@ -378,10 +380,146 @@ fn readGroup(d:Display,c:*void,queries:[]ChildQuery,imports:*Import,layers:*cons
     }
 }
 
+fn childPlace(a:*const ChildQuery) -> Rect {
+    return Rect { x:a.x,y:a.y,right:a.x+a.width+2*a.border,bottom:a.y+a.height+2*a.border }
+}
+
+// Drain every request, even on failure. A replacement owns only the new
+// resources until its caller commits it and transfers any animation.
+fn receiveLayer(c:*void,a:*ChildQuery,u:*Import,old:*const Layer,v:*Revision) -> Layer {
+    let w = a.window
+    var layer:Layer
+    var countRects:i32
+    let rects = finishPicture(c,a,u,&countRects)
+    var style:[STYLE_WORDS]u64
+    var words:i64 = 0
+    if u.readStyle { words = cardinals(c,u.style,w,&style[0],STYLE_WORDS as u32) }
+    var glass:u64
+    var n:i64 = 0
+    if u.readGlass { n = cardinals(c,u.glass,w,&glass,1) }
+    if words<0 || n<0 { u.gone = true }
+    if !u.replace {
+        layer = *old
+    } else {
+        layer.window = w
+        layer.border = a.border
+        layer.override = a.override
+        layer.through = u.through
+        layer.hasAlpha = u.format.kind==1 && u.format.direct[7]!=0
+        layer.visualId = a.visual
+        layer.shaped = u.shaped
+        layer.rectangles = rects
+        layer.count = countRects
+        layer.rectangularRGB = shapeOpcode>0 && !u.shaped && u.format.kind==1 && u.format.direct[7]==0
+        layer.pixmap = u.pixmap
+        layer.damage = u.damage
+        layer.picture = u.picture
+        layer.maskAlpha = 65535
+        layer.plain = u.bare
+        layer.pendingSolid = layer.hasAlpha
+        layer.glass = 65535
+        layer.wide = a.width+2*a.border
+        layer.high = a.height+2*a.border
+        layer.animAlpha = 65535
+        layer.shade = 65535
+    }
+    let blurChanged = setBlurRegion(&layer,&a.words[0],a.count)
+    if !u.replace {
+        if blurChanged || layer.alpha!=a.alpha { changedWindow(v,w,a.prior,old) }
+        if u.gone { v.whole = true }
+    }
+    layer.alpha = a.alpha
+    if u.readStyle {
+        layer.styled = false
+        layer.style = Style {}
+        if words==STYLE_WORDS { setStyle(&layer,&style[0]) }
+    }
+    layer.pendingStyle = false
+    if u.readGlass {
+        layer.glassAsked = 65535
+        if n==1 && glass>=1 && glass<=255 { layer.glassAsked = (glass*257) as u16 }
+    }
+    layer.pendingGlass = false
+    layer.pendingAlpha = false
+    layer.pendingBlur = false
+    layer.destination = Rect {}
+    return layer
+}
+
+fn placeLayer(d:Display,l:*Layer,r:Rect,glassOn:bool) {
+    if l.change!=Change.Appeared && !sameRect(l.home,r) { l.change = Change.Placed; l.before = l.home }
+    l.home = r
+    if l.change==Change.None && !l.moving { l.bounds = r }
+    syncMask(d,l)
+    setGlass(d,l,glassOn)
+}
+
 // The scene that is being read. It is too large to be made anew each time, so its
 // places are written before they are read, and only the first len of them count.
 var reading:Stack
-fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,blurAtom:Xid,plainAtom:Xid,styleAtom:Xid,glassAtom:Xid,glassOn:bool,keep:bool,v:*Revision) -> bool {
+
+// Only ConfigureNotify with the cached raw predecessor can get here. Read
+// the final size of each changed child once. Keep the old scene intact
+// until every name, picture and watch is ready and the tree is still quiet.
+fn reimport(d:Display,base:i32,root:Xid,floor:Xid,layers:*Stack,atoms:ImportAtoms,glassOn:bool,keep:bool,v:*Revision) -> bool {
+    reading.len = 0
+    defer clear(d,&reading)
+    XFlush(d)
+    let c = XGetXCBConnection(d)
+    var queries:[CHILD_BATCH]ChildQuery
+    var imports:[CHILD_BATCH]Import
+    var left:i64 = 0
+    var at:i64 = 0
+    while at<layers.len {
+        var n:i64 = 0
+        while at<layers.len && n<CHILD_BATCH {
+            let l = &layers.data[at]
+            if l.pendingResize {
+                queries[n] = ChildQuery { window:l.window,prior:at }
+                n += 1
+            }
+            at += 1
+        }
+        if n==0 { break }
+        let start = os_clock_ns()
+        readGroup(d,c,queries[0..n],&imports[0],layers,&left,atoms,v)
+        importUs += (os_clock_ns()-start)/1000
+        var ok = true
+        for j in 0..n {
+            let a = &queries[j]
+            if !a.viewable { ok = false; continue }
+            let old = &layers.data[a.prior]
+            let u = &imports[j]
+            reading.data[reading.len] = receiveLayer(c,a,u,old,v)
+            reading.len += 1
+            if u.failed || u.gone || a.visual!=old.visualId || a.override!=old.override ||
+               a.border!=old.border || !sameRect(childPlace(a),old.destination) { ok = false }
+        }
+        if !ok { return false }
+    }
+    if passing.sceneNews(d,base,root,floor) { return false }
+    var index:i64 = 0
+    for i in 0..layers.len {
+        let old = &layers.data[i]
+        // settleMoves can retire a different ghost or shot to stay in budget.
+        if old.ghost { changedWindow(v,old.was,i,old) }
+        else if old.pendingResize || old.shot.picture!=0 { changedWindow(v,old.window,i,old) }
+        if !old.pendingResize { continue }
+        let next = &reading.data[index]
+        index += 1
+        carry(next,old,keep)
+        next.below = old.below
+        placeLayer(d,next,old.destination,glassOn)
+        // Also retire any outstanding region cookies of the old pixmap.
+        releaseLayer(d,*old)
+        *old = *next
+    }
+    resizeImports += reading.len
+    reading.len = 0
+    return true
+}
+
+fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,atoms:ImportAtoms,glassOn:bool,keep:bool,v:*Revision) -> bool {
     // Root SubstructureNotify was selected before the first tree query.
     reading.len = 0
     defer { releaseShapes(&reading) reading.len = 0 }
@@ -403,7 +541,6 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
     }
     var queries:[CHILD_BATCH]ChildQuery
     var imports:[CHILD_BATCH]Import
-    let atoms = ImportAtoms { opacity:opacity,blur:blurAtom,plain:plainAtom,style:styleAtom,glass:glassAtom }
     let c = XGetXCBConnection(d)
     var parent:Xid
     var screen:Xid
@@ -426,50 +563,22 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         if !a.viewable { continue }
         let u = &imports[i%CHILD_BATCH]
         let w = a.window
-        let r = Rect { x:a.x,y:a.y,right:a.x+a.width+2*a.border,bottom:a.y+a.height+2*a.border }
-        var layer:Layer
+        let r = childPlace(a)
         let known = a.prior
         var old:*Layer
         if known>=0 { old = &layers.data[known] }
         matchWindow(v,w,known,old,r,!u.replace)
-        var countRects:i32
-        let rects = finishPicture(c,a,u,&countRects)
-        var style:[STYLE_WORDS]u64
-        var words:i64 = 0
-        if u.readStyle { words = cardinals(c,u.style,w,&style[0],STYLE_WORDS as u32) }
-        var glass:u64
-        var n:i64 = 0
-        if u.readGlass { n = cardinals(c,u.glass,w,&glass,1) }
-        if words<0 || n<0 { u.gone = true }
+        var layer = receiveLayer(c,a,u,old,v)
         if !u.replace {
-            layer = *old
+            *old = Layer {}
         } else {
-            layer.window = w
-            layer.border = a.border
-            layer.override = a.override
-            layer.through = u.through
-            layer.hasAlpha = u.format.kind==1 && u.format.direct[7]!=0
-            layer.visualId = a.visual
-            layer.shaped = u.shaped
-            layer.rectangles = rects
-            layer.count = countRects
-            layer.rectangularRGB = shapeOpcode>0 && !u.shaped && u.format.kind==1 && u.format.direct[7]==0
-            layer.pixmap = u.pixmap
-            layer.damage = u.damage
-            layer.picture = u.picture
-            layer.maskAlpha = 65535
-            layer.plain = u.bare
-            layer.pendingSolid = layer.hasAlpha
-            layer.glass = 65535
-            layer.wide = r.right-r.x
-            layer.high = r.bottom-r.y
-            layer.animAlpha = 65535
-            layer.shade = 65535
             if u.failed || u.gone {
                 releaseLayer(d,layer)
                 v.whole = true
                 if !u.gone && old!=null && old.picture!=0 && !old.reparented {
                     old.stale = true
+                    old.pendingResize = false
+                    old.destination = Rect {}
                     old.below = 0
                     if i>0 { old.below = children[i-1] }
                     reading.data[reading.len] = *old
@@ -497,36 +606,11 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
                 }
             }
         }
-        let blurChanged = setBlurRegion(&layer,&a.words[0],a.count)
-        if !u.replace {
-            if blurChanged || layer.alpha!=a.alpha { changedWindow(v,w,known,old) }
-            if u.gone { v.whole = true }
-            *old = Layer {}
-        }
-        layer.alpha = a.alpha
         // ConfigureNotify includes unmapped and InputOnly siblings. Refresh
         // the raw predecessor even when reusing a picture after a restack.
         layer.below = 0
         if i>0 { layer.below = children[i-1] }
-        if known>=0 && !sameRect(layer.home,r) { layer.change = Change.Placed; layer.before = layer.home }
-        layer.home = r
-        if layer.change==Change.None && !layer.moving { layer.bounds = r }
-        syncMask(d,&layer)
-        if u.readStyle {
-            layer.styled = false
-            layer.style = Style {}
-            if words==STYLE_WORDS { setStyle(&layer,&style[0]) }
-        }
-        layer.pendingStyle = false
-        if u.readGlass {
-            layer.glassAsked = 65535
-            if n==1 && glass>=1 && glass<=255 { layer.glassAsked = (glass*257) as u16 }
-        }
-        layer.pendingGlass = false
-        setGlass(d,&layer,glassOn)
-        layer.pendingAlpha = false
-        layer.pendingBlur = false
-        layer.destination = Rect {}
+        placeLayer(d,&layer,r,glassOn)
         reading.data[reading.len] = layer
         reading.len += 1
         if known>=0 { place[known] = reading.len }
@@ -538,13 +622,15 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,opacity:Xid,bl
         if place[i]>highest { highest = place[i] }
         if place[i]==0 && l.window!=0 { changedWindow(v,l.window,i,l) }
         if !l.ghost && (!keep || l.window==0 || place[i]!=0 || l.reparented || l.picture==0 || l.plain || l.full) { continue }
-        if count2==MOST_KEPT || reading.len+count2==LIMIT { break }
+        // The animation budget never limits repair of the remaining footprints.
+        if count2==MOST_KEPT || reading.len+count2==LIMIT { continue }
         if !l.ghost {
             l.ghost = true
             l.was = l.window
             l.window = 0
             l.change = Change.Left
             forgetDamage(d,l)
+            l.pendingResize = false
             l.destination = Rect {}
         }
         // Above everything that was below it.
@@ -596,9 +682,13 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
         to.minded = from.minded
         to.sort = from.sort
     }
-    // Its picture is not drawn yet either, so the one before stays.
-    if from.way==Way.Hold && from.shot.picture!=0 { to.shot = from.shot; from.shot = Shot {}; return }
-    if !(keep || from.awaited) || from.picture==0 || (from.wide==to.wide && from.high==to.high) { return }
+    // A preview can still be following the pointer after readiness. Only
+    // an outstanding wait owns a shot, even with ordinary animations on.
+    if from.way==Way.Hold {
+        if !from.awaited { return }
+        if from.shot.picture!=0 { to.shot = from.shot; from.shot = Shot {}; return }
+    } else if !keep || (from.wide==to.wide && from.high==to.high) { return }
+    if from.picture==0 { return }
     to.shot = Shot { pixmap:from.pixmap,glx:from.glx,picture:from.picture,wide:from.wide,high:from.high,x:from.home.x,y:from.home.y }
     from.glx = 0
     from.pixmap = 0

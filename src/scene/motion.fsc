@@ -260,6 +260,7 @@ fn startWay(l:*Layer,way:i64,from:Rect,to:Rect,strength:u16,end:u16,ns:i64,m:*co
 }
 fn endWay(d:Display,l:*Layer) {
     dropShot(d,&l.shot)
+    l.awaited = false
     l.moving = false
     l.way = Way.None
     l.shade = FULL
@@ -275,34 +276,44 @@ fn endWay(d:Display,l:*Layer) {
 // _LOPIX_RESIZING_V1 comes to the owner of the selection, about a window at the root:
 // x, y, width and height with the border, and then 2 before the program gets a new
 // size, 1 when it has drawn the last one, and 0 at the end.
-fn noteResize(d:Display,layers:*Stack,e:*const Event,dirty:*Repairs,m:*const Moves) {
+fn noteResize(d:Display,layers:*Stack,e:*const Event,dirty:*Repairs,m:*const Moves) -> bool {
     let v = &e.tail[1]
     let x = v[0] as i32
     let y = v[1] as i32
     let place = Rect { x:x,y:y,right:x+v[2] as i32,bottom:y+v[3] as i32 }
     let say = v[4]&0xffffffff
+    if say>2 { return false }
     for i in 0..layers.len {
         let l = &layers.data[i]
         if l.window!=e.window || e.window==0 { continue }
-        var on = say!=0 && valid(place) && l.picture!=0 && !l.plain && !l.full && !l.shaped && !l.through
+        // V1 echoes the latest preview rectangle on completion. An older
+        // size must not cancel the current wait or move the preview back.
+        if say==1 && l.awaited && !sameRect(place,l.toPlace) { return false }
+        let on = say!=0 && valid(place) && l.picture!=0 && !l.plain && !l.full && !l.shaped && !l.through
         l.awaited = on && say==2
-        if !on && l.way!=Way.Hold { return }
+        if !on && l.way!=Way.Hold { return false }
+        if !l.awaited || l.way!=Way.Hold { dropShot(d,&l.shot) }
+        if !on {
+            // Finish this turn, after any queued ConfigureNotify has set
+            // home. Releasing must not start a second resize animation.
+            l.lastNs = 0
+            l.stepAt = m.nowNs
+            return true
+        }
         let old = layerBounds(l,m.fx)
         touchBackdrops(d,i-1,old)
-        if on {
-            if !l.awaited || l.way!=Way.Hold { dropShot(d,&l.shot) }
-            startWay(l,Way.Hold,place,place,FULL,FULL,HOLD_NS,m)
-            syncMask(d,l)
-            l.shade = FULL
-            // Nothing changes by itself meanwhile, so no steps.
-            l.stepAt = m.nowNs+HOLD_NS
-        } else { endWay(d,l) }
+        startWay(l,Way.Hold,place,place,FULL,FULL,HOLD_NS,m)
+        syncMask(d,l)
+        l.shade = FULL
+        // Nothing changes by itself meanwhile, so no steps.
+        l.stepAt = m.nowNs+HOLD_NS
         let next = layerBounds(l,m.fx)
         touchBackdrops(d,i-1,next)
         add(dirty,next)
         exposeOld(dirty,old,next)
-        return
+        return true
     }
+    return false
 }
 // Its new place at once. One that is just appearing goes on doing so there.
 fn placeNow(d:Display,l:*Layer,m:*const Moves) {
