@@ -727,9 +727,13 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 let a = &e as *Expose
                 add(&dirty,Rect { x:a.x,y:a.y,right:a.x+a.width,bottom:a.y+a.height })
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
-                if !structural && e.kind==22 && e.detail!=root && queueConfigure(&layers,&e as *Configure,&sized) {
-                    incremental = true
-                    continue
+                if !structural && e.kind==22 && e.detail!=root {
+                    let change = &e as *Configure
+                    if inputGeometry(&layers.inputs,change) { continue }
+                    if queueConfigure(&layers,change,&sized) {
+                        incremental = true
+                        continue
+                    }
                 }
                 if e.kind==17 || e.kind==18 || e.kind==21 || e.kind==22 {
                     invalidate(&layers,&e)
@@ -824,7 +828,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // A lone destroy for an already absent window will still
             // recheck the tree in event order. Its unmap has already
             // repaired the footprint, so it need not force a full repaint.
-            let news = pendingNews(d,base,root,past.floor)
+            let news = pendingNews(d,base,root,past.floor,&layers.inputs)
             structural = news.found && (news.onlyDestroy==0 || layerOf(&layers,news.onlyDestroy)>=0)
             if errors+staleWindows!=failed { revision.whole = true }
             // DestroyNotify can trail an unmap that already removed the

@@ -4,9 +4,21 @@ import x11.manager
 
 extern "libX11.so.6" fn XCheckIfEvent(d:Display,e:*Event,predicate:fn(Display,*Event,*u8)->i32,data:*u8) -> i32
 
+// InputOnly children have no picture, but participate in the raw stacking
+// order. A known grip can follow its frame without invalidating the scene.
+// A restack, an unknown child or a full cache takes the usual tree path.
+struct InputSibling { window:Xid, below:Xid }
+struct Inputs { data:[4096]InputSibling, len:i64 }
+fn inputGeometry(inputs:*const Inputs,c:*const Configure) -> bool {
+    for &s in inputs.data[..inputs.len] {
+        if s.window==c.window { return s.below==c.above }
+    }
+    return false
+}
+
 // Inspect without consuming, sorting or putting events back. Damage to
 // an existing picture cannot put a new window above the opening.
-struct News { base:i32, found:bool, root:Xid, floor:Xid, onlyDestroy:Xid }
+struct News { base:i32, found:bool, root:Xid, floor:Xid, onlyDestroy:Xid, inputs:*const Inputs }
 fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     let news = data as *News
     // Changing the floor for a second output can itself cause Expose.
@@ -15,6 +27,9 @@ fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     let tree = (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26
     if tree && e.detail==news.floor && news.floor!=0 { return 0 }
     if news.root==0 || (tree && e.window==news.root) {
+        // A grip's ConfigureNotify may arrive while naming its frame.
+        // The queued event will be checked again in the main drain.
+        if e.kind==22 && news.inputs!=null && inputGeometry(news.inputs,e as *const Configure) { return 0 }
         // A late DestroyNotify may be the tail of an UnmapNotify that
         // has already been imported. Leave mixed batches conservative.
         if !news.found && e.kind==17 { news.onlyDestroy = e.detail }
@@ -23,14 +38,11 @@ fn checkNews(d:Display,e:*Event,data:*u8) -> i32 {
     }
     return 0
 }
-fn pendingNews(d:Display,base:i32,root:Xid,floor:Xid) -> News {
-    var news = News { base:base,root:root,floor:floor }
+fn pendingNews(d:Display,base:i32,root:Xid,floor:Xid,inputs:*const Inputs) -> News {
+    var news = News { base:base,root:root,floor:floor,inputs:inputs }
     var e:Event
     XCheckIfEvent(d,&e,checkNews,&news as *u8)
     return news
-}
-fn sceneNews(d:Display,base:i32,root:Xid,floor:Xid) -> bool {
-    return pendingNews(d,base,root,floor).found
 }
 
 extern "libXcomposite.so.1" fn XCompositeRedirectWindow(d:Display,w:Xid,mode:i32)

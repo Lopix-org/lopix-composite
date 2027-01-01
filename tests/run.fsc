@@ -157,6 +157,17 @@ fn checkChildReads() -> bool {
         e.detail = 10
         if passing.checkNews(null,&e,&news as *u8)!=0 || news.found { return false }
     }
+    // The grip can arrive between the geometry query and the final
+    // import check. Only the original sibling order is safe to skip.
+    layers.inputs.data[0] = passing.InputSibling { window:40,below:8 }
+    layers.inputs.len = 1
+    var pending = passing.News { root:1,base:91,inputs:&layers.inputs }
+    var grip = Configure { kind:22,parent:1,window:40,above:8 }
+    passing.checkNews(null,&grip as *Event,&pending as *u8)
+    if pending.found { return false }
+    grip.above = 9
+    passing.checkNews(null,&grip as *Event,&pending as *u8)
+    if !pending.found { return false }
     var error = ReplyError { code:8,major:135,minor:6,serial:240 }
     let saved = compositeOpcode
     compositeOpcode = 135

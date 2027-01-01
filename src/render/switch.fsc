@@ -79,7 +79,7 @@ fn openHole(d:Display,t:*Target,o:*Through,l:*Layer,base:i32) -> i64 {
     // event. Do not open on a cached classification of another role.
     if (a.overrideRedirect!=0)!=l.override { l.stale = true; return Passage.Changed }
     // The reply also delivers all news from before the grab.
-    if sceneNews(d,base,0,o.floor) { return Passage.News }
+    if pendingNews(d,base,0,o.floor,null).found { return Passage.News }
     holes(d,t,o,false)
     // The floor now owns a copy and all checks under the grab passed.
     // Release our name before unredirect so the server can keep its backing.

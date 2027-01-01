@@ -72,7 +72,7 @@ const CHILD_BATCH = 64
 const BLUR_WORDS = 32
 struct ChildQuery {
     window:Xid, prior:i64, attributes:u32, geometry:u32, opacity:u32, blur:u32,
-    viewable:bool, visual:Xid, override:bool, x:i32, y:i32, width:i32, height:i32, border:i32,
+    viewable:bool, inputOnly:bool, visual:Xid, override:bool, x:i32, y:i32, width:i32, height:i32, border:i32,
     alpha:u16, words:[BLUR_WORDS]u64, count:i64,
 }
 // One attributes/geometry pair per child examined by scene acquisition.
@@ -143,7 +143,9 @@ fn finishChild(c:*void,q:*ChildQuery) {
     defer XFree(a as *u8)
     defer XFree(g as *u8)
     // Drain both even when the child disappeared or is no longer viewable.
-    if a==null || g==null || a.mapped!=2 || a.kind!=1 { return }
+    if a==null || g==null || a.mapped!=2 { return }
+    if a.kind==2 { q.inputOnly = true; return }
+    if a.kind!=1 { return }
     q.viewable = true
     q.visual = a.visual as Xid
     q.override = a.override!=0

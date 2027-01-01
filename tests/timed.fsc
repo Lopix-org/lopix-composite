@@ -163,6 +163,9 @@ fn finishBatch(d:Display) -> bool {
 // dimensions), move another and change a property on a fourth. The
 // original named pixmaps must not receive the next damage.
 fn localResize(d:Display) -> bool {
+    // A real WM keeps an InputOnly resize grip immediately under the frame.
+    let grip = XCreateWindow(d,XRootWindow(d,0),12,12,176,106,0,0,2,null,0,null)
+    XMapWindow(d,grip)
     let a = solid(d,20,20,160,90,PLAIN_ROSE)
     let b = solid(d,180,80,60,100,PLAIN_LIME)
     let moved = solid(d,320,80,45,45,PLAIN_LIME)
@@ -178,6 +181,7 @@ fn localResize(d:Display) -> bool {
     XResizeWindow(d,a,190,110)
     XResizeWindow(d,b,70,120)
     XMoveResizeWindow(d,a,10,40,230,120)
+    XMoveResizeWindow(d,grip,2,32,246,136)
     XResizeWindow(d,b,60,100)
     XMoveWindow(d,moved,400,100)
     one(d,faded,"_NET_WM_WINDOW_OPACITY",0)
@@ -219,6 +223,11 @@ fn localResize(d:Display) -> bool {
     recolor(d,a,PLAIN_ROSE)
     if !finishBatch(d) || value(" rebuilds=")<=prior || value(" resize_imports=")!=0 ||
        !place32(200,90,PLAIN_ROSE,"restack during resize") { return false }
+    // The same grip changing its stacking order must invalidate the tree.
+    let ordered = value(" rebuilds=")
+    XRaiseWindow(d,grip)
+    if !idle(d) || value(" rebuilds=")<=ordered { return timedFail("missed a grip restack") }
+    XDestroyWindow(d,grip)
     for w in rest { XDestroyWindow(d,w) }
     for w in [a,b,moved,faded] { XDestroyWindow(d,w) }
     XSync(d,0)

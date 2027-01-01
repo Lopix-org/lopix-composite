@@ -63,7 +63,7 @@ struct Layer {
 // X and y is where the window was with that picture.
 struct Shot { pixmap:Xid, glx:Xid, picture:Xid, wide:i32, high:i32, x:i32, y:i32 }
 const LIMIT = 4096
-struct Stack { data:[LIMIT]Layer, len:i64 }
+struct Stack { data:[LIMIT]Layer, len:i64, inputs:passing.Inputs }
 
 // Client-side region storage outlives moves, but not the layer. At
 // disconnect the server releases the other resources on its own.
@@ -497,7 +497,7 @@ fn reimport(d:Display,base:i32,root:Xid,floor:Xid,layers:*Stack,atoms:ImportAtom
         }
         if !ok { return false }
     }
-    if passing.sceneNews(d,base,root,floor) { return false }
+    if passing.pendingNews(d,base,root,floor,&layers.inputs).found { return false }
     var index:i64 = 0
     for i in 0..layers.len {
         let old = &layers.data[i]
@@ -549,6 +549,7 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,atoms:ImportAt
     if XQueryTree(d,root,&screen,&parent,&children,&count)==0 { return false }
     defer XFree(children as *u8)
     var left = leaveOut(c,children[0..count as i64],overlay,floor)
+    layers.inputs.len = 0
     for i in 0..(count as i64) {
         if i%CHILD_BATCH==0 {
             var end = i+CHILD_BATCH
@@ -560,6 +561,12 @@ fn rebuild(d:Display,root:Xid,overlay:Xid,floor:Xid,layers:*Stack,atoms:ImportAt
             }
         }
         let a = &queries[i%CHILD_BATCH]
+        if a.inputOnly && layers.inputs.len<layers.inputs.data[..].len {
+            var input = passing.InputSibling { window:a.window }
+            if i>0 { input.below = children[i-1] }
+            layers.inputs.data[layers.inputs.len] = input
+            layers.inputs.len += 1
+        }
         if !a.viewable { continue }
         let u = &imports[i%CHILD_BATCH]
         let w = a.window
