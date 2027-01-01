@@ -81,6 +81,9 @@ fn openHole(d:Display,t:*Target,o:*Through,l:*Layer,base:i32) -> i64 {
     // The reply also delivers all news from before the grab.
     if sceneNews(d,base,0,o.floor) { return Passage.News }
     holes(d,t,o,false)
+    // The floor now owns a copy and all checks under the grab passed.
+    // Release our name before unredirect so the server can keep its backing.
+    dropPixels(d,l)
     XCompositeUnredirectWindow(d,l.window,1)
     return Passage.Open
 }
@@ -120,7 +123,6 @@ fn letThrough(d:Display,t:*Target,o:*Through,layers:*Stack,index:i64,fx:Effects,
     dropBackdrops(d)
     XRenderComposite(d,1,t.back,0,o.floorPicture,area.x,area.y,0,0,area.x,area.y,w,h)
     clearFloor(d,o,area)
-    dropPixels(d,l)
     l.through = true
     l.fitNs = 0
     return Passage.Open
