@@ -282,12 +282,24 @@ fn resizeReadiness(d:Display) -> bool {
 
     // A second wait spans several drains. The pointer runs ahead of the
     // configured size and an old completion must not release the picture.
+    // Mark the inside of the old picture. A solid fill cannot distinguish
+    // a fitted preview from repeating the last column or cropping the image.
+    XSetWindowBackground(d,w,PLAIN_ROSE)
+    XClearArea(d,w,280,40,16,24,0)
+    XSetWindowBackground(d,w,PLAIN_LIME)
+    if !after(d,50) || !place32(368,152,PLAIN_ROSE,"interior marker") { return false }
     if !pauseBatch() { return false }
     preview(d,w,80,100,340,180,2)
     XResizeWindow(d,w,340,180)
     recolor(d,w,PLAIN_ROSE)
     preview(d,w,80,100,400,180,2)
-    if !finishBatch(d) || !place32(470,160,PLAIN_LIME,"held edge") { return false }
+    if !finishBatch(d) || !place32(470,160,PLAIN_LIME,"held edge") ||
+       !place32(440,152,PLAIN_ROSE,"marker follows the wider preview") ||
+       !place32(368,152,PLAIN_LIME,"marker left its previous position") { return false }
+    preview(d,w,240,40,240,240,2)
+    if !after(d,50) || !place32(456,109,PLAIN_ROSE,"marker follows a top-left resize") ||
+       !place32(120,152,BACK,"old preview cleared") { return false }
+    preview(d,w,80,100,400,180,2)
     preview(d,w,80,100,320,180,1)
     if !after(d,50) || !place32(150,160,PLAIN_LIME,"old completion") || !place32(470,160,PLAIN_LIME,"old place") { return false }
     preview(d,w,80,100,400,180,1)

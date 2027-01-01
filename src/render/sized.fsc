@@ -22,22 +22,22 @@ fn fitPicture(d:Display,l:*Layer) {
     stretch(d,l.picture,l.wide,l.high,w,h)
     if l.shot.picture!=0 { stretch(d,l.shot.picture,l.shot.wide,l.shot.high,w,h) }
 }
-// In its own place, and its edge goes on around it.
+// The pointer can be several frames ahead of a slow client. Fit the last
+// complete picture to all four edges until the next one is ready. Padding
+// is just for the filter footprint at the outermost pixels.
 fn holdPicture(d:Display,l:*Layer) {
     var p = l.picture
-    var x = l.home.x
-    var y = l.home.y
-    if l.shot.picture!=0 { p = l.shot.picture; x = l.shot.x; y = l.shot.y }
-    x = l.bounds.x-x
-    y = l.bounds.y-y
-    if l.heldOf==p && l.heldX==x && l.heldY==y { return }
+    var wide = l.wide
+    var high = l.high
+    if l.shot.picture!=0 { p = l.shot.picture; wide = l.shot.wide; high = l.shot.high }
+    let w = l.bounds.right-l.bounds.x
+    let h = l.bounds.bottom-l.bounds.y
+    if l.heldOf==p && l.drawnWide==w && l.drawnHigh==h { return }
     if l.heldOf!=p { repeatPicture(d,p,2) }
     l.heldOf = p
-    l.heldX = x
-    l.heldY = y
-    let matrix:[9]i32 = [65536,0,x*65536,0,65536,y*65536,0,0,65536]
-    XRenderSetPictureTransform(d,p,&matrix[0])
-    XRenderSetPictureFilter(d,p,"nearest",null,0)
+    l.drawnWide = w
+    l.drawnHigh = h
+    stretch(d,p,wide,high,w,h)
 }
 fn repeatPicture(d:Display,p:Xid,how:i32) {
     let a = PictureAttributes { repeat:how }

@@ -48,8 +48,8 @@ struct Layer {
     sort:i64, maximized:i32, maxKnown:bool, watchingMax:bool, placedNs:i64, streak:i32, handNs:i64, handSized:bool,
     // The size that the pictures are drawn in now, for the RENDER backend.
     drawnWide:i32, drawnHigh:i32,
-    // Set up to be drawn in a hold: which picture, and how far from its own place.
-    heldOf:Xid, heldX:i32, heldY:i32,
+    // During a hold the cached size applies to this picture.
+    heldOf:Xid,
     blurRects:[MAX_BLUR_RECTS]Rect, blurCount:i64, pendingBlur:bool,
     // The server shows it by itself, so it has no pixmap here. See scene/through.fsc,
     // also for the rest: since when it could go, and what its program says.
@@ -60,8 +60,7 @@ struct Layer {
     // scene/solid.fsc. Minded: its program is heard when it says something else.
     solid:bool, pendingSolid:bool, minded:bool, fullscreenWish:bool,
 }
-// X and y is where the window was with that picture.
-struct Shot { pixmap:Xid, glx:Xid, picture:Xid, wide:i32, high:i32, x:i32, y:i32 }
+struct Shot { pixmap:Xid, glx:Xid, picture:Xid, wide:i32, high:i32 }
 const LIMIT = 4096
 struct Stack { data:[LIMIT]Layer, len:i64, inputs:passing.Inputs }
 
@@ -696,7 +695,7 @@ fn carry(to:*Layer,from:*Layer,keep:bool) {
         if from.shot.picture!=0 { to.shot = from.shot; from.shot = Shot {}; return }
     } else if !keep || (from.wide==to.wide && from.high==to.high) { return }
     if from.picture==0 { return }
-    to.shot = Shot { pixmap:from.pixmap,glx:from.glx,picture:from.picture,wide:from.wide,high:from.high,x:from.home.x,y:from.home.y }
+    to.shot = Shot { pixmap:from.pixmap,glx:from.glx,picture:from.picture,wide:from.wide,high:from.high }
     from.glx = 0
     from.pixmap = 0
     from.picture = 0
