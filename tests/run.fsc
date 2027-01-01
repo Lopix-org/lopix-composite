@@ -1310,6 +1310,13 @@ fn checkRefresh() -> bool {
     let slow = leadNs(s)
     noteCost(s,50*ms)
     if slow<=1600000 || leadNs(s)!=period/2 { return false }
+    // The blank comes on top of that, and a pointer that the server sends alone 1 ms
+    // before the blank never comes before a picture.
+    s.blank_ns = 500000
+    s.cost_ns = 0
+    if leadNs(s)<s.blank_ns+2*ms { return false }
+    s.blank_ns = 0
+    noteCost(s,50*ms)
     // An old answer is not used, and a frame without anything to show ends.
     s.last_present_ns = s.refresh_ns+20000*ms
     s.change_ns = s.last_present_ns

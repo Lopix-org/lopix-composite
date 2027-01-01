@@ -63,6 +63,8 @@ extern "libXrandr.so.2" fn XRRSelectInput(d:Display,w:Xid,mask:i32)
 
 struct OutputSlot {
     bounds:Rect, refresh_millihz:i64, period_ns:i64, last_present_ns:i64,
+    // How long the blank before a refresh takes, in which nothing new is taken.
+    blank_ns:i64,
     presented:i64, skipped:i64, pending:bool,
     busy:bool, cookie:u32, sent_ns:i64, held:Repairs,
     // When the frame that waits is due, a refresh of this monitor, zero when it
@@ -113,6 +115,20 @@ fn modeRefreshMillihz(res:*XRRScreenResources, modeId:u64) -> i64 {
     return 60000
 }
 
+// At most an eighth of a refresh: a scaled mode can name fewer lines than are sent.
+fn modeBlankNs(res:*XRRScreenResources, modeId:u64, periodNs:i64) -> i64 {
+    if res==null || res.modes==null { return 0 }
+    for i in 0..(res.nmode as i64) {
+        let m = &res.modes[i]
+        if m.id!=modeId { continue }
+        if m.vTotal<=m.height { return 0 }
+        let blank = periodNs*(m.vTotal-m.height) as i64/(m.vTotal as i64)
+        if blank>periodNs/8 { return periodNs/8 }
+        return blank
+    }
+    return 0
+}
+
 fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
     initPacer(p,fallback)
     if d==null || root==0 { activeOutputs = 1 return }
@@ -129,7 +145,10 @@ fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
                 // Xvfb reports a monitor larger than its screen.
                 let b = clip(Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 },fallback)
                 let mhz = modeRefreshMillihz(res,info.mode)
-                if setPacerOutput(p,n,b,mhz) { n += 1 }
+                if setPacerOutput(p,n,b,mhz) {
+                    p.slots[n].blank_ns = modeBlankNs(res,info.mode,p.slots[n].period_ns)
+                    n += 1
+                }
             }
             XRRFreeCrtcInfo(info)
         }
@@ -169,14 +188,17 @@ fn tellOutputs(p:*const OutputPacer,o:*Through,m:*Moves) {
     for i in 0..p.count { o.outputs[i] = p.slots[i].bounds; m.outputs[i] = p.slots[i].bounds }
 }
 
-// A frame is ready this long before the refresh that shows it: twice what frames
-// cost, and time for this process and the server to wake up.
-const WAKE_NS = 1000000i64
+// A frame is ready this long before the blank of the refresh that shows it: twice what frames
+// cost, and time for this process and the server to wake up, to paint and to send
+// the picture. The server sends a pointer that moves alone 1 ms before the blank,
+// and nothing else can go out after that. So a picture has to be there earlier, or
+// a window that is dragged loses every second refresh.
+const WAKE_NS = 2500000i64
 fn leadNs(s:*const OutputSlot) -> i64 {
     var lead = 2*s.cost_ns+WAKE_NS
     if lead<s.period_ns/8 { lead = s.period_ns/8 }
     if lead>s.period_ns/2 { lead = s.period_ns/2 }
-    return lead
+    return lead+s.blank_ns
 }
 
 // The next good time for a frame that cannot be shown at once: as late as is
