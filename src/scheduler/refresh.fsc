@@ -1,9 +1,10 @@
 // When each monitor refreshes, from the Present extension. Without it frames
-// only keep their distance. It is asked while frames come faster than the
-// monitor shows them, and never while nothing changes.
+// use the nominal period. Ask on a stale animation start or while frames
+// come faster than the monitor shows them, never while nothing changes.
 import x11.api
 import x11.queries
 import scene.stack
+import scene.damage
 import scheduler.pacing
 import std.dynlib
 
@@ -42,23 +43,42 @@ fn openRefresh(d:Display,parent:Xid,r:*Refresh) {
     r.c = XGetXCBConnection(d)
 }
 
-// One small window on each output, never shown: Present answers for the output
-// that a window is on. The parent is in the corner of the screen.
+// Present chooses the output by window position. Use a pixel unique to
+// this head. Exact mirrors have none, so keep their independent RandR rates
+// instead of assigning one monitor's phase to both.
+fn probeArea(p:*const OutputPacer,index:i64) -> Rect {
+    let s = &p.slots[index]
+    if s.shared { return Rect {} }
+    var others:[MAX_OUTPUTS]Rect
+    var n:i64 = 0
+    for i in 0..p.count {
+        if i!=index { others[n] = p.slots[i].bounds; n += 1 }
+    }
+    var parts:[MOST_PARTS]Rect
+    if leftOver(s.bounds,&others[0],n,&parts[0])<=0 { return Rect {} }
+    return parts[0]
+}
+
+// One small window per probe, never shown. The parent is in the corner.
 fn watchOutputs(d:Display,r:*Refresh,p:*OutputPacer) {
     if r.c==null { return }
-    for i in 0..r.count { XDestroyWindow(d,r.windows[i]) }
+    for i in 0..r.count {
+        if r.windows[i]!=0 { XDestroyWindow(d,r.windows[i]); r.windows[i] = 0 }
+    }
     r.count = p.count
     knownRefreshes = 0
     r.round += 1
     for i in 0..p.count {
-        let b = p.slots[i].bounds
-        r.windows[i] = XCreateSimpleWindow(d,r.parent,b.x+(b.right-b.x)/2,b.y+(b.bottom-b.y)/2,1,1,0,0,0)
+        r.asked[i] = 0
+        let b = probeArea(p,i)
+        if !valid(b) { continue }
         if r.queue[i]==null {
             let id = xcb_generate_id(r.c)
             r.queue[i] = xcb_register_for_special_xge(r.c,r.id,id,null)
+            if r.queue[i]==null { continue }
             r.ids[i] = id
         }
-        r.asked[i] = 0
+        r.windows[i] = XCreateSimpleWindow(d,r.parent,b.x+(b.right-b.x)/2,b.y+(b.bottom-b.y)/2,1,1,0,0,0)
         // PresentCompleteNotify
         r.select(r.c,r.ids[i],r.windows[i] as u32,2)
     }
@@ -67,13 +87,14 @@ fn watchOutputs(d:Display,r:*Refresh,p:*OutputPacer) {
 
 fn serialOf(r:*const Refresh,second:u32) -> u32 { return r.round*2+second }
 
-// A frame has to wait for this output. Its refreshes are asked for in two steps:
+// Coalesce animation starts with any pending frame. Ask in two steps,
 // the count now, then the time when the next refresh begins.
-fn askRefresh(r:*Refresh,p:*OutputPacer,nowNs:i64) {
+fn askRefresh(r:*Refresh,p:*const OutputPacer,nowNs:i64,samples:u64) {
     if r.c==null { return }
     var asked = false
     for i in 0..r.count {
-        if !p.slots[i].pending || (r.asked[i]!=0 && nowNs-r.asked[i]<ASK_NS) { continue }
+        if r.windows[i]==0 || (!p.slots[i].pending && (samples & (1u64<<i))==0) { continue }
+        if r.asked[i]!=0 && nowNs-r.asked[i]<ASK_NS { continue }
         r.asked[i] = nowNs
         r.notify(r.c,r.windows[i] as u32,serialOf(r,0),0,0,0)
         asked = true

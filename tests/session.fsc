@@ -119,6 +119,9 @@ fn host(lopix:bool) -> bool {
         let args = ["Xvfb",":73","-auth",AUTH,"-nolisten","tcp","-noreset","-screen","0","640x480x24","-screen","1","640x480x24",null as Arg]
         pid = spawn(args[..],-1,"/tmp/server")
     }
+    return hostReady(pid)
+}
+fn hostReady(pid:i32) -> bool {
     if pid<=0 { return false }
     serverPid = pid
     let probe = ["./observer","probe",null as Arg]
@@ -129,6 +132,86 @@ fn host(lopix:bool) -> bool {
     io_println("private X server did not become ready")
     dump("/tmp/server")
     return false
+}
+
+// The last display keeps the root at its original size when an earlier
+// output moves or switches off. Both footprints are readable on the overlay.
+fn manyOutputs() -> bool {
+    var args:[72]Arg
+    let base = ["build/lopix-server",":73","--headless","--software","--no-reset","--auth-out",AUTH]
+    for i,arg in base { args[i] = arg }
+    var n = base[..].len
+    var names:[32][64]u8
+    for i in 0..32 {
+        snprintf(&names[i][0],64,"M%d,320x240+%d+0,90x65",i as i32,(i*320) as i32,0)
+        args[n] = "--output"
+        args[n+1] = &names[i][0]
+        n += 2
+    }
+    return hostReady(spawn(args[..n+1],-1,"/tmp/server"))
+}
+fn overlayPixel(d:Display,overlay:Xid,head:i32) -> i64 {
+    let image = XGetImage(d,overlay,head*320+150,120,1,1,4294967295,2)
+    if image==null { return -1 }
+    defer XDestroyImage(image)
+    return (XGetPixel(image,0,0)&0xffffff) as i64
+}
+// A single fade, with no other damage to trigger pacing. Leave the test
+// clock still until the server has answered the two Present requests.
+fn quietFade(d:Display) -> bool {
+    let w = solid(d,31i32*320+100,70,100,100,PLAIN_ROSE)
+    XSync(d,0)
+    if !start(d,"v2 backdrop=basic fade_ms=140\n"[..],"xrender",true) ||
+       !later(d,11000) || value(" refresh_known=")!=0 { return false }
+    XUnmapWindow(d,w)
+    if !idle(d) || value(" moving=")!=1 { return timedFail("no quiet fade") }
+    for i in 0..200 {
+        if value(" refresh_known=")>0 { break }
+        if !asks() { return false }
+    }
+    if value(" refresh_known=")!=1 || value(" paced_skips=")!=0 { return timedFail("quiet refresh sample") }
+    if !later(d,200) || value(" moving=")!=0 { return timedFail("fade did not finish") }
+    let frames = value("frames=")
+    if !later(d,11000) || value("frames=")!=frames || !stop() { return timedFail("fade did not rest") }
+    XDestroyWindow(d,w)
+    XSync(d,0)
+    return true
+}
+fn outputPixels() -> bool {
+    let d = XOpenDisplay(":73")
+    if d==null { return false }
+    defer XCloseDisplay(d)
+    if !at(1000) { return false }
+    defer { os_close(clockFd) clockFd = -1 }
+    if !quietFade(d) || !start(d,NONE[..],"xrender",true) { return false }
+    let root = XRootWindow(d,0)
+    let overlay = XCompositeGetOverlayWindow(d,root)
+    defer XCompositeReleaseOverlayWindow(d,root)
+    let middle = solid(d,16i32*320+100,70,100,100,PLAIN_ROSE)
+    let last = solid(d,31i32*320+100,70,100,100,PLAIN_ROSE)
+    if !idle(d) || !later(d,100) || value(" outputs=")!=32 ||
+       overlayPixel(d,overlay,16)!=PLAIN_ROSE || overlayPixel(d,overlay,31)!=PLAIN_ROSE { return timedFail("missing output") }
+    for w in [middle,last] { recolor(d,w,PLAIN_LIME) }
+    if !idle(d) || !later(d,100) || overlayPixel(d,overlay,16)!=PLAIN_LIME ||
+       overlayPixel(d,overlay,31)!=PLAIN_LIME { return timedFail("stale output") }
+    let mode = ["xrandr","--newmode","fast","16.500","320","328","360","400","240","241","244","250",null as Arg]
+    let add = ["xrandr","--addmode","M0","fast",null as Arg]
+    let mirror = ["xrandr","--output","M0","--mode","fast","--pos","5120x0",null as Arg]
+    if !command(mode[..],5) || !command(add[..],5) || !command(mirror[..],5) || !idle(d) || !later(d,100) { return false }
+    let before = value(" pixels=")
+    recolor(d,middle,PLAIN_ROSE)
+    if !idle(d) || !later(d,100) || value(" outputs=")!=32 || overlayPixel(d,overlay,16)!=PLAIN_ROSE ||
+       value(" pixels=")-before!=10000 { return timedFail("mirror painted twice") }
+    let gap = solid(d,100,70,100,100,PLAIN_ROSE)
+    if !idle(d) || !later(d,100) || overlayPixel(d,overlay,0)!=PLAIN_ROSE { return timedFail("gap") }
+    // Remove the faster head. Its former mirror must take over the queue.
+    let off = ["xrandr","--output","M0","--off",null as Arg]
+    if !command(off[..],5) || !idle(d) || !later(d,100) || value(" outputs=")!=31 { return timedFail("output removal") }
+    for w in [middle,gap] { recolor(d,w,PLAIN_LIME) }
+    if !idle(d) || !later(d,100) || overlayPixel(d,overlay,16)!=PLAIN_LIME ||
+       overlayPixel(d,overlay,0)!=PLAIN_LIME { return timedFail("stale after removal") }
+    io_println("quiet fade, heads 17 and 32, a 60/165 Hz mirror, a gap and output removal passed")
+    return stop()
 }
 
 fn windowManager() -> bool {
@@ -266,6 +349,11 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if strcmp(argv[1],"split-lopix")==0 || strcmp(argv[1],"split-xvfb")==0 {
         if !host(strcmp(argv[1],"split-lopix")==0) { return 2 }
         if !splits() { dump(LOG) dump(CLIENT) return 24 }
+        return 0
+    }
+    if strcmp(argv[1],"timed-outputs")==0 {
+        if !manyOutputs() { return 2 }
+        if !outputPixels() { dump(HERE) return 25 }
         return 0
     }
     if strcmp(argv[1],"timed-lopix")==0 || strcmp(argv[1],"timed-xvfb")==0 || strcmp(argv[1],"timed-heads")==0 {

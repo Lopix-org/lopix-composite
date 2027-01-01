@@ -9,7 +9,9 @@ import scene.stack
 import scene.damage
 import scene.motion
 
-const MOST_OPEN = 16
+// One opening per output, up to the 32 supported by Lopix Server. The
+// scheduler, Through and Moves must all have room for the same layout.
+const MOST_OPEN = 32
 // So long nothing may change before a window goes. One that asks goes sooner.
 const STEADY_NS = 200000000i64
 const ASKED_NS = 50000000i64

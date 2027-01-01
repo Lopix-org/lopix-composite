@@ -35,7 +35,8 @@ var pacedSkips:i64 = 0
 var activeOutputs:i64 = 1
 var knownRefreshes:i64 = 0
 
-const MAX_OUTPUTS = 16
+const MAX_OUTPUTS = MOST_OPEN
+const MAX_QUEUES = MAX_OUTPUTS+1 // also the uncovered parts of the root
 const DEFAULT_PERIOD_NS = 16666666i64 // 60 Hz fallback
 
 struct XRRModeInfo {
@@ -64,6 +65,8 @@ extern "libXrandr.so.2" fn XRRSelectInput(d:Display,w:Xid,mask:i32)
 
 struct OutputSlot {
     bounds:Rect, refresh_millihz:i64, period_ns:i64, last_present_ns:i64,
+    // Exact mirrors share one repair queue on the fastest of their clocks.
+    shared:bool, mirror:bool,
     // How long the blank before a refresh takes, in which nothing new is taken.
     blank_ns:i64,
     presented:i64, skipped:i64, pending:bool,
@@ -75,7 +78,16 @@ struct OutputSlot {
     // was last shown early to get out of waiting, and when that did not help.
     asked_ns:i64, change_ns:i64, early_ns:i64, failed_ns:i64,
 }
-struct OutputPacer { count:i64, slots:[MAX_OUTPUTS]OutputSlot }
+struct OutputPacer {
+    count:i64, slots:[MAX_QUEUES]OutputSlot,
+    gaps:[MOST_PARTS]Rect, gapCount:i64,
+}
+
+// The last queue, when needed, has no monitor, opening or Present probe.
+fn queueCount(p:*const OutputPacer) -> i64 {
+    if p.gapCount>0 { return p.count+1 }
+    return p.count
+}
 
 fn rateToPeriodNs(millihz:i64) -> i64 {
     if millihz < 20000 || millihz > 1000000 { return DEFAULT_PERIOD_NS }
@@ -93,6 +105,15 @@ fn initPacer(p:*OutputPacer, fallback:Rect) {
 fn setPacerOutput(p:*OutputPacer, idx:i64, bounds:Rect, millihz:i64) -> bool {
     if p==null || idx<0 || idx>=MAX_OUTPUTS || !valid(bounds) { return false }
     p.slots[idx] = OutputSlot { bounds:bounds, refresh_millihz:millihz, period_ns:rateToPeriodNs(millihz) }
+    let s = &p.slots[idx]
+    for i in 0..idx {
+        let other = &p.slots[i]
+        if !sameRect(bounds,other.bounds) { continue }
+        s.shared = true
+        other.shared = true
+        if s.period_ns<other.period_ns { other.mirror = true }
+        else { s.mirror = true }
+    }
     if idx+1 > p.count { p.count = idx+1 }
     return true
 }
@@ -130,31 +151,45 @@ fn modeBlankNs(res:*XRRScreenResources, modeId:u64, periodNs:i64) -> i64 {
     return 0
 }
 
-fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
-    initPacer(p,fallback)
-    if d==null || root==0 { activeOutputs = 1 return }
+fn readOutputs(d:Display,root:Xid,screen:Rect,p:*OutputPacer) -> bool {
+    if d==null || root==0 { return false }
     let res = XRRGetScreenResourcesCurrent(d,root)
-    if res==null { activeOutputs = 1 return }
+    if res==null { return false }
     defer XRRFreeScreenResources(res)
-    var n:i64 = 0
-    if res.crtcs!=null {
-        for i in 0..(res.ncrtc as i64) {
-            if n>=MAX_OUTPUTS { break }
-            let info = XRRGetCrtcInfo(d,res,res.crtcs[i])
-            if info==null { continue }
-            if info.mode!=0 && info.width>0 && info.height>0 {
-                // Xvfb reports a monitor larger than its screen.
-                let b = clip(Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 },fallback)
-                let mhz = modeRefreshMillihz(res,info.mode)
-                if setPacerOutput(p,n,b,mhz) {
-                    p.slots[n].blank_ns = modeBlankNs(res,info.mode,p.slots[n].period_ns)
-                    n += 1
-                }
-            }
-            XRRFreeCrtcInfo(info)
+    if res.crtcs==null { return false }
+    for i in 0..(res.ncrtc as i64) {
+        let info = XRRGetCrtcInfo(d,res,res.crtcs[i])
+        if info==null { return false }
+        defer XRRFreeCrtcInfo(info)
+        if info.mode==0 { continue }
+        // Xvfb reports a monitor larger than its screen.
+        let b = clip(Rect { x:info.x,y:info.y,right:info.x+info.width as i32,bottom:info.y+info.height as i32 },screen)
+        let n = p.count
+        if !setPacerOutput(p,n,b,modeRefreshMillihz(res,info.mode)) { return false }
+        p.slots[n].blank_ns = modeBlankNs(res,info.mode,p.slots[n].period_ns)
+    }
+    return p.count>0
+}
+
+// A partial RandR reply must never turn the last known output into a clip
+// for the desktop. A complete layout can still have gaps, e.g. below a
+// shorter monitor. Keep those pixels current without pacing either monitor.
+fn finishOutputs(p:*OutputPacer,screen:Rect,complete:bool) {
+    if complete {
+        var bounds:[MAX_OUTPUTS]Rect
+        for i in 0..p.count { bounds[i] = p.slots[i].bounds }
+        p.gapCount = leftOver(screen,&bounds[0],p.count,&p.gaps[0])
+        if p.gapCount>0 {
+            p.slots[p.count] = OutputSlot { bounds:screen, period_ns:DEFAULT_PERIOD_NS }
         }
     }
-    if n==0 { initPacer(p,fallback) }
+    if !complete || p.gapCount<0 { initPacer(p,screen) }
+}
+
+fn refreshOutputs(d:Display,root:Xid,fallback:Rect,p:*OutputPacer) {
+    *p = OutputPacer {}
+    let complete = readOutputs(d,root,fallback,p)
+    finishOutputs(p,fallback,complete)
     activeOutputs = p.count
 }
 
@@ -180,7 +215,9 @@ fn samePlaces(a:*const OutputPacer,b:*const OutputPacer) -> bool {
 }
 fn sameRates(a:*const OutputPacer,b:*const OutputPacer) -> bool {
     if a.count!=b.count { return false }
-    for i in 0..a.count { if a.slots[i].period_ns!=b.slots[i].period_ns { return false } }
+    for i in 0..a.count {
+        if a.slots[i].period_ns!=b.slots[i].period_ns || a.slots[i].blank_ns!=b.slots[i].blank_ns { return false }
+    }
     return true
 }
 fn tellOutputs(p:*const OutputPacer,o:*Through,m:*Moves) {
@@ -205,13 +242,12 @@ fn leadNs(s:*const OutputSlot) -> i64 {
 // The next good time for a frame that cannot be shown at once: as late as is
 // safe before a refresh, so that it has the newest contents.
 fn freshRefresh(s:*const OutputSlot,after:i64) -> bool {
-    return s.refresh_ns!=0 && after-s.refresh_ns<=TRUST_NS
+    return s.refresh_ns>0 && s.refresh_ns<=after && after-s.refresh_ns<=TRUST_NS
 }
 fn pacedNs(s:*const OutputSlot,after:i64) -> i64 {
     if !freshRefresh(s,after) { return s.last_present_ns+s.period_ns }
     let from = after+leadNs(s)
-    var ahead = (from-s.refresh_ns)/s.period_ns
-    if from<s.refresh_ns { ahead = -((s.refresh_ns-from)/s.period_ns)-1 }
+    let ahead = (from-s.refresh_ns)/s.period_ns
     return s.refresh_ns+(ahead+1)*s.period_ns-leadNs(s)
 }
 
@@ -237,14 +273,14 @@ fn pacerShouldPresent(p:*OutputPacer, r:Rect, nowNs:i64) -> bool {
     var touched = false
     for i in 0..p.count {
         let s = &p.slots[i]
-        if !valid(clip(r,s.bounds)) { continue }
+        if s.mirror || !valid(clip(r,s.bounds)) { continue }
         touched = true
         if !s.busy && pacerDue(s,nowNs)<=nowNs { return true }
     }
     if !touched { return true }
     for i in 0..p.count {
         let s = &p.slots[i]
-        if valid(clip(r,s.bounds)) { waitForOutput(s,nowNs) }
+        if !s.mirror && valid(clip(r,s.bounds)) { waitForOutput(s,nowNs) }
     }
     return false
 }
@@ -272,8 +308,22 @@ fn pacerMarkPresented(p:*OutputPacer, r:Rect, nowNs:i64) {
         let s = &p.slots[i]
         // Another output may be ready for a repair that spans both.
         // Keep this output's deadline for changes still waiting on the server.
-        if s.busy || (s.pending && nowNs<s.due_ns) { continue }
-        if valid(clip(r,s.bounds)) { markOutput(s,nowNs) }
+        if s.mirror || s.busy || (s.pending && nowNs<s.due_ns) { continue }
+        if valid(clip(r,s.bounds)) { markGroup(p,i,nowNs) }
+    }
+}
+
+// The shared root picture is already current. Account for the other
+// displays at their own rates without queuing the same damage again.
+fn markGroup(p:*OutputPacer,index:i64,nowNs:i64) {
+    let s = &p.slots[index]
+    markOutput(s,nowNs)
+    if !s.shared { return }
+    for i in 0..p.count {
+        let other = &p.slots[i]
+        if other.mirror && sameRect(s.bounds,other.bounds) && pacerDue(other,nowNs)<=nowNs {
+            markOutput(other,nowNs)
+        }
     }
 }
 
@@ -288,12 +338,12 @@ fn markOutput(s:*OutputSlot,nowNs:i64) {
 
 // The frame that waited had nothing to show after all.
 fn pacerSettle(p:*OutputPacer,nowNs:i64) {
-    for i in 0..p.count { if !p.slots[i].busy && p.slots[i].due_ns<=nowNs { p.slots[i].pending = false } }
+    for i in 0..queueCount(p) { if !p.slots[i].busy && p.slots[i].due_ns<=nowNs { p.slots[i].pending = false } }
 }
 
 fn pacerHasPending(p:*const OutputPacer) -> bool {
     if p==null { return false }
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         if p.slots[i].pending { return true }
     }
     return false
@@ -303,7 +353,7 @@ fn pacerHasPending(p:*const OutputPacer) -> bool {
 fn pacerTimeout(p:*const OutputPacer, nowNs:i64) -> i64 {
     if p==null { return -1 }
     var best:i64 = -1
-    for i in 0..p.count {
+    for i in 0..queueCount(p) {
         let s = &p.slots[i]
         if !s.pending || s.busy { continue }
         var rem = s.due_ns-nowNs
@@ -314,32 +364,36 @@ fn pacerTimeout(p:*const OutputPacer, nowNs:i64) -> i64 {
     return best
 }
 
-// The same until the next step of an animation, which was at atNs the last time.
-fn stepTimeout(p:*const OutputPacer,atNs:i64,nowNs:i64,area:Rect) -> i64 {
-    var best:i64 = 50000000
+// Advance from the previous deadline. A late wake costs only this step,
+// and missing several steps never starts a burst of catch-up frames.
+fn nextStep(p:*const OutputPacer,previous:i64,now:i64,area:Rect,samples:*u64) -> i64 {
+    var at = previous
+    if at==0 { at = now }
+    var best:i64 = 0
     for i in 0..p.count {
         let s = &p.slots[i]
         if valid(area) && !valid(clip(area,s.bounds)) { continue }
-        var due = atNs+s.period_ns
-        // A clipped step can leave the last presentation far behind.
-        // Only consult the presentation clock for a trusted sample.
-        let after = atNs+s.period_ns/2
+        var due = at+((now-at)/s.period_ns+1)*s.period_ns
+        let after = now+s.period_ns/2
         if freshRefresh(s,after) { due = pacedNs(s,after) }
-        if due-nowNs<best { best = due-nowNs }
+        else if previous==0 { samples[0] |= 1u64<<i }
+        if best==0 || due<best { best = due }
     }
-    if best<0 { return 0 }
+    if best==0 { return at+((now-at)/50000000+1)*50000000 }
     return best
 }
 
 // Keep separate deadlines even when two animations run together. A
 // movement wholly off screen still advances and retires its resources.
-fn scheduleSteps(p:*const OutputPacer,layers:*Stack,fx:Effects,now:i64) {
+fn scheduleSteps(p:*const OutputPacer,layers:*Stack,fx:Effects,now:i64) -> u64 {
+    var samples:u64
     for i in 0..layers.len {
         let l = &layers.data[i]
         if !l.moving || l.stepAt>now { continue }
         let area = around(layerBounds(l,fx),footprint(l,l.toPlace,fx))
-        l.stepAt = now+stepTimeout(p,now,now,area)
+        l.stepAt = nextStep(p,l.stepAt,now,area,&samples)
     }
+    return samples
 }
 
 fn animationWait(layers:*const Stack,now:i64) -> i64 {
@@ -726,7 +780,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             else {
                 discardFrames(d,&before)
                 if !moved {
-                    for i in 0..before.count {
+                    for i in 0..queueCount(&before) {
                         let held = &before.slots[i].held
                         for j in 0..held.len { add(&dirty,held.items[j]) }
                     }
@@ -776,9 +830,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }
         if other { hearAgain(d,&layers,0,&m) }
         let steps = animationWait(&layers,nowNs)==0
+        var samples:u64
         if steps {
             advanceAnims(d,&layers,&dirty,p.fx,nowNs)
-            scheduleSteps(&pacer,&layers,p.fx,nowNs)
+            samples = scheduleSteps(&pacer,&layers,p.fx,nowNs)
         }
         if past.able && (changed || otherwise) && (filled || past.count>0 || past.waiting>0) &&
            look(d,&past,&layers,&atoms,p.fx,everything,nowNs)>0 {
@@ -790,7 +845,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // and any existing deadline on the other output.
             pollFrames(d,&pacer)
             removeRepaired(&dirty,repaired)
-            for i in 0..pacer.count { removeRepaired(&pacer.slots[i].held,repaired) }
+            for i in 0..queueCount(&pacer) { removeRepaired(&pacer.slots[i].held,repaired) }
             pacerMarkPresented(&pacer,repaired,nowNs)
             frames += 1
         }
@@ -834,7 +889,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             frames += 1
         }
         pacerSettle(&pacer,nowNs)
-        if pacerHasPending(&pacer) { askRefresh(&refresh,&pacer,nowNs) }
+        if samples!=0 || pacerHasPending(&pacer) { askRefresh(&refresh,&pacer,nowNs,samples) }
         if past.waiting==0 { wakeNs = 0 continue }
         let due = nextDue(&past,&layers,p.fx,nowNs,&wakeNs)
         if due>=0 && !structural {

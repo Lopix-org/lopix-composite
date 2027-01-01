@@ -60,9 +60,9 @@ split-lopix split-xvfb: all $(TOOLS)
 	build/run $@
 .PHONY: split-lopix split-xvfb
 # What depends on a moment, by a clock of the test.
-timed-lopix timed-xvfb timed-heads: all $(TOOLS)
+timed-lopix timed-xvfb timed-heads timed-outputs: all $(TOOLS)
 	build/run $@
-.PHONY: timed-lopix timed-xvfb timed-heads
+.PHONY: timed-lopix timed-xvfb timed-heads timed-outputs
 .PHONY: through-lopix through-xvfb through-heads
 strict: check | build
 	mkdir -p build/strict

@@ -17,6 +17,7 @@ import render.skin
 import render.glx
 import scheduler.pacing
 import scheduler.output
+import scheduler.refresh
 import std.io
 
 extern "libc.so.6" fn strstr(s:Arg,part:Arg) -> Arg
@@ -84,7 +85,7 @@ fn begin(mode:Arg,server:Arg,fixture:Arg,rate:Arg) -> i32 {
     }
     let live = strcmp(mode,"live")==0
     let delivery = !live && rate!=null
-    if live || delivery || panel || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"timed-heads")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
+    if live || delivery || panel || strcmp(mode,"lopix")==0 || strcmp(mode,"controls-lopix")==0 || strcmp(mode,"effects-lopix")==0 || strcmp(mode,"effects-gles")==0 || strcmp(mode,"pacing-lopix")==0 || strcmp(mode,"through-lopix")==0 || strcmp(mode,"split-lopix")==0 || strcmp(mode,"timed-lopix")==0 || strcmp(mode,"timed-heads")==0 || strcmp(mode,"timed-outputs")==0 || strcmp(mode,"motion-lopix")==0 || strcmp(mode,"through-heads")==0 || strcmp(mode,"backend-lopix-hw")==0 {
         let host = ["--ro-bind",server,"/work/build/lopix-server"]
         for arg in host { args[n] = arg n += 1 }
     }
@@ -322,12 +323,47 @@ fn checkAnimationOutput() -> bool {
     let a = &layers.data[0]
     *a = Layer { bounds:Rect { x:800,right:900,bottom:120 },moving:true }
     a.toPlace = a.bounds
-    scheduleSteps(&p,&layers,Effects {},1000)
+    if scheduleSteps(&p,&layers,Effects {},1000)!=2 { return false }
     if nextWake(&p,&layers,1000,0)!=p.slots[1].period_ns { return false }
     layers.len = 2
     layers.data[1] = Layer { bounds:fast,toPlace:fast,moving:true }
-    scheduleSteps(&p,&layers,Effects {},1000)
+    if scheduleSteps(&p,&layers,Effects {},1000)!=1 { return false }
     return nextWake(&p,&layers,1000,0)==p.slots[0].period_ns && a.stepAt==1000+p.slots[1].period_ns
+}
+
+// The only activity after eleven seconds of idle is an animation. A half
+// millisecond of wake lateness on every turn must not accumulate.
+fn checkStepClock() -> bool {
+    let area = Rect { right:640,bottom:480 }
+    let start = 12000000000i64
+    let late = 500000i64
+    var layers = Stack { len:1 }
+    let l = &layers.data[0]
+    for rate in [60000i64,165000] {
+        var p:OutputPacer
+        if !setPacerOutput(&p,0,area,rate) { return false }
+        let s = &p.slots[0]
+        s.refresh_ns = start-11000000000
+        let period = s.period_ns
+        *l = Layer { bounds:area,toPlace:area,moving:true }
+        if scheduleSteps(&p,&layers,Effects {},start)!=1 || pacerHasPending(&p) { return false }
+        for n in 1..81 {
+            let due = start+n*period
+            if l.stepAt!=due || nextWake(&p,&layers,due,0)!=0 { return false }
+            if scheduleSteps(&p,&layers,Effects {},due+late)!=0 ||
+               nextWake(&p,&layers,due+late,0)!=period-late { return false }
+        }
+        // Miss three deadlines. Resume on the same phase without spinning.
+        let now = start+83*period+late
+        if scheduleSteps(&p,&layers,Effects {},now)!=0 || l.stepAt!=start+84*period { return false }
+        // A trusted phase supersedes the fallback and suppresses another probe.
+        l.stepAt = 0
+        s.refresh_ns = now
+        if scheduleSteps(&p,&layers,Effects {},now)!=0 || l.stepAt!=now+period-leadNs(s) { return false }
+        l.moving = false
+        if nextWake(&p,&layers,now,0)!=-1 || scheduleSteps(&p,&layers,Effects {},now)!=0 { return false }
+    }
+    return true
 }
 
 fn checkRevision() -> bool {
@@ -1281,7 +1317,7 @@ fn checkSpanning() -> bool {
     // an expired deadline to spin while waiting for the acknowledgement.
     let screen = Rect { right:4480,bottom:1440 }
     var dirty = Repairs { screen:screen }
-    var jobs:[MAX_OUTPUTS]OutputWork
+    var jobs:[MAX_QUEUES]OutputWork
     add(&dirty,screen)
     let now = start+50000000
     p.slots[1].busy = true
@@ -1293,10 +1329,91 @@ fn checkSpanning() -> bool {
        later.len!=1 || !sameRect(later.items[0],fast) || !pacerHasPending(&p) || pacerTimeout(&p,now)!=-1 { return false }
     p.slots[1].busy = false
     if pacerTimeout(&p,now)!=0 || !pacerShouldPresent(&p,fast,now) { return false }
-    var next:[MAX_OUTPUTS]OutputWork
+    var next:[MAX_QUEUES]OutputWork
     dirty.len = 0
     splitOutputs(&p,&dirty,&next[0],now)
     return next[0].pixels==0 && next[1].pixels==size(fast) && later.len==0
+}
+
+// A failed query or a 33rd active CRTC must leave the whole root paintable.
+// In a complete layout only the uncovered part uses the extra queue.
+fn checkCoverage() -> bool {
+    let root = Rect { right:10240,bottom:240 }
+    var p:OutputPacer
+    for i in 0..32 {
+        let x = i as i32*320
+        if !setPacerOutput(&p,i,Rect { x:x,right:x+320,bottom:240 },60000) { return false }
+    }
+    finishOutputs(&p,root,true)
+    var o:Through
+    var m:Moves
+    tellOutputs(&p,&o,&m)
+    if o.outputCount!=32 || m.outputCount!=32 || queueCount(&p)!=32 ||
+       o.outputs[16].x!=5120 || m.outputs[31].right!=root.right { return false }
+    if setPacerOutput(&p,32,root,60000) { return false }
+    finishOutputs(&p,root,false)
+    if p.count!=1 || !sameRect(p.slots[0].bounds,root) { return false }
+
+    let left = Rect { right:640,bottom:240 }
+    let right = Rect { x:640,right:10240,bottom:180 }
+    p = OutputPacer {}
+    if !setPacerOutput(&p,0,left,165000) || !setPacerOutput(&p,1,right,60000) { return false }
+    finishOutputs(&p,root,true)
+    if p.count!=2 || queueCount(&p)!=3 { return false }
+    var dirty = Repairs { screen:root }
+    add(&dirty,Rect { x:600,y:160,right:700,bottom:200 })
+    var jobs:[MAX_QUEUES]OutputWork
+    splitOutputs(&p,&dirty,&jobs[0],1000000000)
+    if jobs[0].pixels!=1600 || jobs[1].pixels!=1200 || jobs[2].pixels!=1200 { return false }
+    var single:OutputPacer
+    if !setPacerOutput(&single,0,left,165000) { return false }
+    finishOutputs(&single,root,true)
+    if samePlaces(&p,&single) || single.count!=1 || single.gapCount!=1 ||
+       !sameRect(single.gaps[0],Rect { x:640,right:10240,bottom:240 }) { return false }
+    finishOutputs(&single,root,false)
+    return queueCount(&single)==1 && sameRect(single.slots[0].bounds,root)
+}
+
+fn checkMirrors() -> bool {
+    let area = Rect { right:640,bottom:480 }
+    let patch = Rect { x:10,y:20,right:110,bottom:120 }
+    let now = 1000000000i64
+    for fast in 0..2 {
+        var p:OutputPacer
+        let rates = [60000i64,165000]
+        if !setPacerOutput(&p,0,area,rates[1-fast]) || !setPacerOutput(&p,1,area,rates[fast]) { return false }
+        finishOutputs(&p,area,true)
+        if p.count!=2 || p.gapCount!=0 || valid(probeArea(&p,0)) || valid(probeArea(&p,1)) { return false }
+        var dirty = Repairs { screen:area }
+        add(&dirty,patch)
+        var jobs:[MAX_QUEUES]OutputWork
+        splitOutputs(&p,&dirty,&jobs[0],now)
+        if jobs[fast].pixels!=10000 || jobs[1-fast].pixels!=0 { return false }
+        markGroup(&p,fast,now)
+        let s = &p.slots[fast]
+        let other = &p.slots[1-fast]
+        // A second update while busy is held just once, even after the
+        // faster deadline. The slower head never needs a duplicate frame.
+        s.busy = true
+        var held:[MAX_QUEUES]OutputWork
+        splitOutputs(&p,&dirty,&held[0],now+1000000)
+        if s.held.len!=1 || other.held.len!=0 || !s.pending || other.pending ||
+           pacerTimeout(&p,now)!=-1 || s.due_ns!=now+rateToPeriodNs(165000) { return false }
+        s.busy = false
+        dirty.len = 0
+        splitOutputs(&p,&dirty,&held[0],s.due_ns)
+        if held[fast].pixels!=10000 || held[1-fast].pixels!=0 { return false }
+        markGroup(&p,fast,s.due_ns)
+        if s.presented!=2 || other.presented!=1 || pacerHasPending(&p) || pacerTimeout(&p,now)!=-1 { return false }
+    }
+    // Overlapping heads whose centers coincide with the other display
+    // can still be sampled where only one monitor is present.
+    var p:OutputPacer
+    let shifted = Rect { x:200,right:840,bottom:480 }
+    if !setPacerOutput(&p,0,area,60000) || !setPacerOutput(&p,1,shifted,165000) { return false }
+    let a = probeArea(&p,0)
+    let b = probeArea(&p,1)
+    return valid(a) && valid(b) && !valid(clip(a,shifted)) && !valid(clip(b,area))
 }
 
 // Known refreshes: one frame for each, shortly before it, however fast a program
@@ -1372,12 +1489,13 @@ fn checkRefresh() -> bool {
     // Offscreen steps advance, the last presentation stays fixed. The
     // 144 Hz clock has expired and the slower output has no sample.
     if !setPacerOutput(&p,1,all,60000) { return false }
+    var samples:u64
     for i in 1..12 {
         let at = later+i*period
-        if stepTimeout(&p,at,at,all)!=period || stepTimeout(&p,at,at+ms,all)!=period-ms ||
-           stepTimeout(&p,at,at+period,all)!=0 { return false }
+        if nextStep(&p,at,at,all,&samples)!=at+period || nextStep(&p,at,at+ms,all,&samples)!=at+period ||
+           nextStep(&p,at,at+period,all,&samples)!=at+2*period { return false }
     }
-    return true
+    return samples==0
 }
 
 // A crowded screen leaves out the lowest windows and never ends the compositor.
@@ -1390,6 +1508,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkDamageBatch() { io_println("damage group regression") return 1 }
     if !checkSeam() { io_println("seam damage regression") return 1 }
     if !checkAnimationOutput() { io_println("animation output regression") return 1 }
+    if !checkStepClock() { io_println("animation phase regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
     if !checkResizePlan() { io_println("resize import regression") return 1 }
@@ -1409,6 +1528,8 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkWake() { io_println("reply wake regression") return 1 }
     if !checkPacing() { io_println("pacing regression") return 1 }
     if !checkSpanning() { io_println("spanning window pacing regression") return 1 }
+    if !checkCoverage() { io_println("output coverage regression") return 1 }
+    if !checkMirrors() { io_println("mirrored output regression") return 1 }
     if argc==2 && strcmp(argv[1],"quick")==0 { return 0 }
     var server = getenv("LOPIX_SERVER")
     if server==null { server = "../lopix-server/build/lopix-server" }
@@ -1521,6 +1642,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
             return 1
         }
         if strcmp(argv[1],"pacing")==0 {
+            if !isolate("timed-outputs",server,null,null) { return 1 }
             // The server is there, or main has ended already.
             // The long sessions of both servers go together.
             let xvfb = access("/usr/bin/Xvfb",1)==0
