@@ -3,6 +3,7 @@ import control.profile
 import x11.api
 import x11.manager
 import x11.queries
+import x11.imports
 import scene.stack
 import scene.damage
 import scene.revision
@@ -382,6 +383,8 @@ fn report(o:*const Through,layers:*const Stack,frames:i64,events:i64,damages:i64
     io_print(" events=") io_print_i64(events)
     io_print(" damage=") io_print_i64(damages)
     io_print(" rebuilds=") io_print_i64(rebuilds)
+    io_print(" resize_imports=") io_print_i64(resizeImports)
+    io_print(" child_queries=") io_print_i64(childQueries)
     io_print(" pixels=") io_print_i64(pixels)
     io_print(" repairs=") io_print_i64(repairs)
     io_print(" direct=") io_print_i64(directCopies)
@@ -505,6 +508,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
     let glassAtom = XInternAtom(d,"_LOPIX_GLASS_V1",0)
     let resizing = XInternAtom(d,"_LOPIX_RESIZING_V1",0)
     let plainAtom = XInternAtom(d,"_NET_WM_BYPASS_COMPOSITOR",0)
+    let imports = ImportAtoms { opacity:opacity,blur:blurAtom,plain:plainAtom,style:styleAtom,glass:glassAtom }
     let solidAtom = XInternAtom(d,"_NET_WM_OPAQUE_REGION",0)
     // At exit XCloseDisplay releases remaining named pixmaps, pictures and
     // Damage IDs atomically with disconnect. Individual destroys would race
@@ -595,6 +599,8 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         }
         if (fds[0].ready & 56)!=0 { return 1 }
         var incremental = false
+        var sized = false
+        var preview = false
         var otherwise = false
         var batch:i64 = 0
         var lost = false
@@ -606,7 +612,10 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             XNextEvent(d,&e)
             batch += 1
             events += 1
-            if e.kind==33 && e.detail==resizing { noteResize(d,&layers,&e,&dirty,&m); continue }
+            if e.kind==33 && e.detail==resizing {
+                if noteResize(d,&layers,&e,&dirty,&m) { preview = true }
+                continue
+            }
             if e.synthetic!=0 { continue }
             if e.kind==29 { lost = true break }
             if e.kind==base {
@@ -656,7 +665,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
                 let a = &e as *Expose
                 add(&dirty,Rect { x:a.x,y:a.y,right:a.x+a.width,bottom:a.y+a.height })
             } else if (e.kind>=17 && e.kind<=19) || e.kind==21 || e.kind==22 || e.kind==26 {
-                if !structural && e.kind==22 && e.detail!=root && queueMove(&layers,&e as *Configure) {
+                if !structural && e.kind==22 && e.detail!=root && queueConfigure(&layers,&e as *Configure,&sized) {
                     incremental = true
                     continue
                 }
@@ -673,7 +682,7 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
         if lost { break }
         // A frame reply or another client's damage must not keep moving
         // the animation deadline or invalidating blur caches between steps.
-        let changed = structural || incremental || resized || reloaded ||
+        let changed = structural || incremental || preview || resized || reloaded ||
             animationWait(&layers,nowNs)==0
         let everything = resized
         if resized || reloaded { dropBackdrops(d) }
@@ -714,22 +723,38 @@ fn run(d:Display,root:Xid,overlay:Xid,base:i32,stop:i32,stats:bool,backendReq:i3
             // A window that fills a monitor has nothing around it, another has.
             if moved { dropBackdrops(d) add(&dirty,target.bounds) }
         }
-        if structural {
+        if structural || sized {
             // What is open already does not appear: at a start it only gets
             // another painter, and must not let through what is below.
             dirty.screen = target.bounds
             var revision = Revision { fx:p.fx,whole:uncertainTree || everything || outputs || reloaded ||
                 otherwise || other || past.busy || frames==0 }
             let failed = errors+staleWindows
-            if !rebuild(d,root,overlay,past.floor,&layers,opacity,blurAtom,plainAtom,styleAtom,glassAtom,drawsStyles && blurEnabled(p.fx),anyMoves(p.fx),&revision) { return 1 }
+            let glassOn = drawsStyles && blurEnabled(p.fx)
+            let keep = anyMoves(p.fx)
+            if !structural && !reimport(d,base,root,past.floor,&layers,imports,glassOn,keep,&revision) {
+                structural = true
+                revision.whole = true
+            }
+            if structural {
+                if !rebuild(d,root,overlay,past.floor,&layers,imports,glassOn,keep,&revision) { return 1 }
+            } else {
+                // Unrelated moves and property changes shared this batch.
+                settlePlaces(d,&layers,&m)
+                applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx)
+            }
             settleMoves(d,&layers,&atoms,rebuilds==0,&m)
             settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx)
-            rebuilds += 1
+            if structural { rebuilds += 1 }
             filled = markFull(&layers,&pacer)
             // Even a ConfigureNotify that now looks like a pure move
             // can have replaced the pixmap during the unlocked import.
             // Force a fresh tree on the next turn. Events stay in order.
-            structural = sceneNews(d,base,root,past.floor)
+            // A lone destroy for an already absent window will still
+            // recheck the tree in event order. Its unmap has already
+            // repaired the footprint, so it need not force a full repaint.
+            let news = pendingNews(d,base,root,past.floor)
+            structural = news.found && (news.onlyDestroy==0 || layerOf(&layers,news.onlyDestroy)>=0)
             if errors+staleWindows!=failed { revision.whole = true }
             repairRevision(d,&revision,&layers,&dirty)
         } else if incremental { settlePlaces(d,&layers,&m); applyChanges(d,&layers,opacity,blurAtom,styleAtom,glassAtom,&dirty,p.fx); settleSolid(d,&layers,solidAtom,&atoms,&dirty,p.fx); filled = markFull(&layers,&pacer) }

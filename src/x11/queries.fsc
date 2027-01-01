@@ -75,7 +75,10 @@ struct ChildQuery {
     viewable:bool, visual:Xid, override:bool, x:i32, y:i32, width:i32, height:i32, border:i32,
     alpha:u16, words:[BLUR_WORDS]u64, count:i64,
 }
+// One attributes/geometry pair per child examined by scene acquisition.
+var childQueries:i64 = 0
 fn askChild(c:*void,q:*ChildQuery) {
+    childQueries += 1
     let w = q.window as u32
     q.attributes = xcb_get_window_attributes(c,w)
     q.geometry = xcb_get_geometry(c,w)

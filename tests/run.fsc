@@ -148,6 +148,10 @@ fn checkChildReads() -> bool {
         var news = passing.News { root:1,floor:10,base:91 }
         var e = Event { kind:kind,window:1,detail:9 }
         if passing.checkNews(null,&e,&news as *u8)!=0 || !news.found { return false }
+        if (news.onlyDestroy==9)!=(kind==17) { return false }
+        var another = Event { kind:22,window:1,detail:12 }
+        passing.checkNews(null,&another,&news as *u8)
+        if news.onlyDestroy!=0 { return false }
         news.found = false
         e.detail = 10
         if passing.checkNews(null,&e,&news as *u8)!=0 || news.found { return false }
@@ -161,6 +165,45 @@ fn checkChildReads() -> bool {
     let region = [1u64,2,3,4]
     return setBlurRegion(&l,&region[0],4) && l.blurCount==1 && l.blurRects[0].bottom==6 &&
         !setBlurRegion(&l,&region[0],4) && setBlurRegion(&l,&region[0],3) && l.blurCount==0
+}
+
+fn checkResizePlan() -> bool {
+    var layers = Stack { len:1 }
+    let l = &layers.data[0]
+    let home = Rect { right:100,bottom:80 }
+    *l = Layer { window:7,below:4,home:home,bounds:home,wide:100,high:80,pixmap:1,picture:2,glx:3,
+        damage:5,fetching:true,region:RegionCookies { fetch:10 } }
+    var c = Configure { window:7,above:4,x:20,width:120,height:80 }
+    var sized = false
+    for i in 0..6 {
+        var bad = c
+        match i {
+            0 => { bad.above = 0 }
+            1 => { bad.window = 8 }
+            2 => { bad.overrideRedirect = 1 }
+            3 => { bad.border = 1 }
+            4 => { l.stale = true }
+            5 => { l.through = true }
+        }
+        if queueConfigure(&layers,&bad,&sized) || sized || valid(l.destination) { return false }
+        l.stale = false
+        l.through = false
+    }
+    if !queueConfigure(&layers,&c,&sized) || !sized || !l.pendingResize || l.destination.right!=140 { return false }
+    c.width = 100
+    var q = ChildQuery { window:7,prior:0,width:100,height:80 }
+    if !queueConfigure(&layers,&c,&sized) || l.destination.right!=120 || !planImport(&q,&layers).replace { return false }
+    // An already-ready hold cannot recapture a picture for animation.
+    l.way = Way.Hold
+    var next = Layer { wide:120,high:80 }
+    carry(&next,l,true)
+    if next.shot.picture!=0 || l.picture!=2 { return false }
+    // A new wait keeps the last complete picture even with effects off.
+    // Neither the watch nor the pending region ever travels with it.
+    l.awaited = true
+    carry(&next,l,false)
+    return next.shot.picture==2 && next.shot.glx==3 && next.shot.pixmap==1 && l.picture==0 &&
+        !next.fetching && next.damage==0 && l.fetching && l.damage==5 && l.region.fetch==10
 }
 
 fn checkSwaps() -> bool {
@@ -1349,6 +1392,7 @@ fn main(argc:i64,argv:**u8) -> i64 {
     if !checkAnimationOutput() { io_println("animation output regression") return 1 }
     if !checkRevision() { io_println("structural repair regression") return 1 }
     if !checkChildReads() { io_println("child query regression") return 1 }
+    if !checkResizePlan() { io_println("resize import regression") return 1 }
     if !checkCrowd() { io_println("crowded screen regression") return 1 }
     if !checkRepairs(false) || !checkRepairs(true) { io_println("move repair regression") return 1 }
     if !checkJoin() { io_println("joined repair regression") return 1 }
